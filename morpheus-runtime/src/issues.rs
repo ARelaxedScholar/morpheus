@@ -238,7 +238,11 @@ fn gh_binary() -> Option<PathBuf> {
 
 fn gh_token() -> Option<String> {
     let binary = gh_binary()?;
-    let mut child = Command::new(binary)
+    let mut cmd = Command::new(binary);
+    // Strip host provider API keys and unrelated secrets before invoking `gh`.
+    crate::hooks::strip_sensitive_env(&mut cmd);
+    crate::hooks::spawn_in_own_process_group(&mut cmd);
+    let mut child = cmd
         .args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -253,8 +257,7 @@ fn gh_token() -> Option<String> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = crate::hooks::kill_process_tree(&mut child);
                 return None;
             }
         }

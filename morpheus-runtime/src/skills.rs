@@ -85,6 +85,16 @@ pub struct Skill {
     pub dag_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dag_sha256: Option<String>,
+    /// True when loaded from a standalone flat `.md` file rather than a
+    /// dedicated skill directory (`SKILL.md` / `skill.dag.json`).
+    #[serde(default)]
+    pub is_flat_file: bool,
+    /// True when loaded via a directory symlink pointing outside its discovery
+    /// root (e.g. an external Nix/store skill under `~/.gemini/config/skills`).
+    /// External symlink skills never widen `skill_root_dirs()` or tool read
+    /// allowlists.
+    #[serde(default)]
+    pub is_external_symlink: bool,
 }
 
 impl Skill {
@@ -96,12 +106,30 @@ impl Skill {
         self.compiled.is_some()
     }
 
+    /// True when this skill is a standalone flat `.md` file rather than a
+    /// dedicated skill directory (`SKILL.md` / `skill.dag.json`).
+    pub fn is_flat_file(&self) -> bool {
+        self.is_flat_file
+    }
+
     /// Safely read a bundled file relative to [`Skill::root_dir`].
     ///
     /// Canonicalizes both `self.root_dir` and the target path and verifies the
     /// target stays strictly inside `self.root_dir`, rejecting `..` traversal,
     /// absolute paths, and symlinks escaping the skill directory.
     pub fn read_bundled_file(&self, rel_path: &str, max_bytes: usize) -> Result<String> {
+        if self.is_flat_file {
+            return Err(RuntimeError::Adapter(format!(
+                "flat skill {:?} does not support bundled files",
+                self.name
+            )));
+        }
+        if self.is_external_symlink {
+            return Err(RuntimeError::Adapter(format!(
+                "external symlink skill {:?} does not support bundled files",
+                self.name
+            )));
+        }
         let trimmed = rel_path.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(RuntimeError::Adapter(
@@ -360,6 +388,11 @@ impl SkillRegistry {
                         source: "workspace-codex",
                         filter: ManifestFilter::default(),
                     });
+                    roots.push(DiscoveryRoot {
+                        path: dir.join(".omp/skills"),
+                        source: "workspace-omp",
+                        filter: ManifestFilter::default(),
+                    });
                     collect_plugin_skill_roots(
                         &dir.join(".agents/plugins"),
                         "workspace-plugin",
@@ -394,6 +427,7 @@ impl SkillRegistry {
                 (".codex/skills", "codex"),
                 (".config/opencode/skills", "opencode"),
                 (".pi/agent/skills", "pi"),
+                (".omp/agent/skills", "omp"),
                 (".agents/skills", "agents"),
             ] {
                 roots.push(DiscoveryRoot {
@@ -428,6 +462,7 @@ impl SkillRegistry {
         let mut seen_hashes = HashSet::new();
         let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
         let mut remaining_budget = MAX_SKILL_DISCOVERY_FILES;
+        let home_canon = home.and_then(|h| std::fs::canonicalize(h).ok());
 
         for root in roots {
             if remaining_budget == 0 {
@@ -437,6 +472,7 @@ impl SkillRegistry {
                 &root.path,
                 root.source,
                 &root.filter,
+                home_canon.as_deref(),
                 &mut remaining_budget,
                 &mut visited_dirs,
                 &mut skills,
@@ -480,6 +516,7 @@ impl SkillRegistry {
                         ".claude/skills",
                         ".gemini/skills",
                         ".codex/skills",
+                        ".omp/skills",
                         ".agents/plugins",
                     ] {
                         candidate_dirs.push(dir.join(rel));
@@ -499,6 +536,7 @@ impl SkillRegistry {
                 ".codex/skills",
                 ".config/opencode/skills",
                 ".pi/agent/skills",
+                ".omp/agent/skills",
                 ".agents/skills",
                 ".gemini/config/plugins",
             ] {
@@ -556,11 +594,16 @@ impl SkillRegistry {
             .find(|skill| skill.name.eq_ignore_ascii_case(name))
     }
 
-    /// Deduplicated, sorted canonical root directories of all discovered skills
-    /// (for read-only allowlisting in the runtime tool executor).
+    /// Deduplicated, sorted canonical root directories of all discovered
+    /// directory-based skills (for read-only allowlisting in the runtime tool
+    /// executor). Flat `.md` skills are intentionally excluded so they never
+    /// grant directory-wide read access to sibling files.
     pub fn skill_root_dirs(&self) -> Vec<PathBuf> {
         let mut set = BTreeSet::new();
         for skill in &self.skills {
+            if skill.is_flat_file() || skill.is_external_symlink {
+                continue;
+            }
             if !skill.root_dir.as_os_str().is_empty() {
                 if let Ok(canon) = std::fs::canonicalize(&skill.root_dir) {
                     set.insert(canon);
@@ -940,6 +983,7 @@ fn collect_root(
     root: &Path,
     source: &str,
     filter: &ManifestFilter,
+    home_canon: Option<&Path>,
     remaining_budget: &mut usize,
     visited_dirs: &mut HashSet<PathBuf>,
     skills: &mut Vec<Skill>,
@@ -994,8 +1038,23 @@ fn collect_root(
             continue;
         }
         if is_dir {
-            // Cycle guard: never revisit a canonical directory we already entered
-            // (including self-referential or ancestor-pointing symlinks).
+            // Unconditionally reject self-referential or ancestor-pointing
+            // symlinks (e.g. `-> ~/.omp/agent`, `-> $HOME`, `-> /`, `-> canon_root`).
+            if canon_root.starts_with(&canon_entry) {
+                continue;
+            }
+            let contained_in_root =
+                canon_entry.starts_with(&canon_root) && canon_entry != canon_root;
+            // Enforce strict `canon_root` containment for all sources except
+            // legitimate external-store symlinks under `source == "agy"` whose
+            // target lies strictly outside `$HOME`.
+            let is_external_agy_store = !contained_in_root
+                && source == "agy"
+                && home_canon.is_some_and(|hc| !canon_entry.starts_with(hc));
+            if !contained_in_root && !is_external_agy_store {
+                continue;
+            }
+            // Cycle guard: never revisit a canonical directory we already entered.
             if !visited_dirs.insert(canon_entry.clone()) {
                 continue;
             }
@@ -1003,6 +1062,7 @@ fn collect_root(
                 &canon_entry,
                 &dir_name,
                 source,
+                is_external_agy_store,
                 skills,
                 seen_names,
                 seen_hashes,
@@ -1010,9 +1070,10 @@ fn collect_root(
                 continue;
             }
             // SemVer nested directory layout: `<pkg>/<ver>/SKILL.md` (bounded to depth 2).
-            if MAX_SKILL_DISCOVERY_DEPTH >= 2 && *remaining_budget > 0 {
+            if MAX_SKILL_DISCOVERY_DEPTH >= 2 && *remaining_budget > 0 && contained_in_root {
                 try_load_semver_skill_dir(
                     &canon_entry,
+                    &canon_root,
                     &dir_name,
                     source,
                     remaining_budget,
@@ -1026,6 +1087,12 @@ fn collect_root(
         }
 
         if entry_path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        // Containment: a flat `*.md` skill file (including symlinks) MUST stay
+        // strictly inside `canon_root` so a symlink cannot drag an unrelated
+        // directory (like `$HOME`) into skill discovery or read allowlists.
+        if !canon_entry.starts_with(&canon_root) || canon_entry == canon_root {
             continue;
         }
         let fallback_name = entry_path
@@ -1046,17 +1113,13 @@ fn collect_root(
         }
         seen_names.insert(name_key);
         seen_hashes.insert(hash.clone());
-        let root_dir = canon_entry
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| canon_root.clone());
         skills.push(Skill {
             name: parsed.name,
             description: parsed.description,
             body: parsed.body,
             source: source.to_string(),
             path: canon_entry,
-            root_dir,
+            root_dir: canon_root.clone(),
             sha256: hash,
             allowed_tools: parsed.allowed_tools,
             disable_slash_command: parsed.disable_slash_command,
@@ -1067,21 +1130,28 @@ fn collect_root(
             compiled: None,
             dag_path: None,
             dag_sha256: None,
+            is_flat_file: true,
+            is_external_symlink: false,
         });
     }
 }
 
 /// Attempt to load a skill directly from `dir` (`SKILL.md` and/or `skill.dag.json`).
 /// Returns `true` if a skill file was present in `dir` (even if skipped as duplicate).
+#[allow(clippy::too_many_arguments)]
 fn try_load_skill_dir(
     dir: &Path,
     fallback_name: &str,
     source: &str,
+    is_external_symlink: bool,
     skills: &mut Vec<Skill>,
     seen_names: &mut HashSet<String>,
     seen_hashes: &mut HashSet<String>,
 ) -> bool {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let skill_md = dir.join("SKILL.md");
+    let skill_md_contained =
+        std::fs::canonicalize(&skill_md).is_ok_and(|c| c.starts_with(&canon_dir) && c != canon_dir);
     let dag_file = {
         let primary = dir.join(COMPILED_SKILL_FILE);
         if std::fs::metadata(&primary).is_ok_and(|m| m.is_file()) {
@@ -1090,45 +1160,54 @@ fn try_load_skill_dir(
             dir.join("SKILL.json")
         }
     };
-    let compiled =
-        read_bounded_skill_file(&dag_file).and_then(|raw| parse_compiled_skill(&raw).ok());
+    let dag_contained =
+        std::fs::canonicalize(&dag_file).is_ok_and(|c| c.starts_with(&canon_dir) && c != canon_dir);
+    let compiled = if dag_contained {
+        read_bounded_skill_file(&dag_file).and_then(|raw| parse_compiled_skill(&raw).ok())
+    } else {
+        None
+    };
 
-    if let Some(raw) = read_bounded_skill_file(&skill_md) {
-        let parsed = parse_skill(&raw, fallback_name);
-        if parsed.name.is_empty() {
+    if skill_md_contained {
+        if let Some(raw) = read_bounded_skill_file(&skill_md) {
+            let parsed = parse_skill(&raw, fallback_name);
+            if parsed.name.is_empty() {
+                return true;
+            }
+            let name_key = parsed.name.to_ascii_lowercase();
+            let hash = sha256_hex(parsed.body.as_bytes());
+            if seen_names.contains(&name_key) || seen_hashes.contains(&hash) {
+                return true;
+            }
+            seen_names.insert(name_key);
+            seen_hashes.insert(hash.clone());
+            let (compiled_skill, dag_path, dag_sha256) = match compiled {
+                Some((dag, dag_hash)) => (Some(dag), Some(dag_file), Some(dag_hash)),
+                None => (None, None, None),
+            };
+            let bundled_files = enumerate_bundled_files(dir);
+            skills.push(Skill {
+                name: parsed.name,
+                description: parsed.description,
+                body: parsed.body,
+                source: source.to_string(),
+                path: skill_md,
+                root_dir: canon_dir,
+                sha256: hash,
+                allowed_tools: parsed.allowed_tools,
+                disable_slash_command: parsed.disable_slash_command,
+                argument_hint: parsed.argument_hint,
+                triggers: parsed.triggers,
+                globs: parsed.globs,
+                bundled_files,
+                compiled: compiled_skill,
+                dag_path,
+                dag_sha256,
+                is_flat_file: false,
+                is_external_symlink,
+            });
             return true;
         }
-        let name_key = parsed.name.to_ascii_lowercase();
-        let hash = sha256_hex(parsed.body.as_bytes());
-        if seen_names.contains(&name_key) || seen_hashes.contains(&hash) {
-            return true;
-        }
-        seen_names.insert(name_key);
-        seen_hashes.insert(hash.clone());
-        let (compiled_skill, dag_path, dag_sha256) = match compiled {
-            Some((dag, dag_hash)) => (Some(dag), Some(dag_file), Some(dag_hash)),
-            None => (None, None, None),
-        };
-        let bundled_files = enumerate_bundled_files(dir);
-        skills.push(Skill {
-            name: parsed.name,
-            description: parsed.description,
-            body: parsed.body,
-            source: source.to_string(),
-            path: skill_md,
-            root_dir: dir.to_path_buf(),
-            sha256: hash,
-            allowed_tools: parsed.allowed_tools,
-            disable_slash_command: parsed.disable_slash_command,
-            argument_hint: parsed.argument_hint,
-            triggers: parsed.triggers,
-            globs: parsed.globs,
-            bundled_files,
-            compiled: compiled_skill,
-            dag_path,
-            dag_sha256,
-        });
-        return true;
     }
 
     if let Some((dag, dag_hash)) = compiled {
@@ -1153,7 +1232,7 @@ fn try_load_skill_dir(
             body: String::new(),
             source: source.to_string(),
             path: dag_file.clone(),
-            root_dir: dir.to_path_buf(),
+            root_dir: canon_dir,
             sha256: dag_hash.clone(),
             allowed_tools: None,
             disable_slash_command: false,
@@ -1164,6 +1243,8 @@ fn try_load_skill_dir(
             compiled: Some(dag),
             dag_path: Some(dag_file),
             dag_sha256: Some(dag_hash),
+            is_flat_file: false,
+            is_external_symlink,
         });
         return true;
     }
@@ -1176,6 +1257,7 @@ fn try_load_skill_dir(
 #[allow(clippy::too_many_arguments)]
 fn try_load_semver_skill_dir(
     pkg_dir: &Path,
+    canon_root: &Path,
     pkg_name: &str,
     source: &str,
     remaining_budget: &mut usize,
@@ -1201,6 +1283,14 @@ fn try_load_semver_skill_dir(
         if !canon.is_dir() {
             continue;
         }
+        // Strict containment: no SemVer symlink may ever escape `pkg_dir` or `canon_root`.
+        if !canon.starts_with(canon_root)
+            || canon == canon_root
+            || !canon.starts_with(pkg_dir)
+            || canon == pkg_dir
+        {
+            continue;
+        }
         versions.push((ver, canon));
     }
     // Highest SemVer first.
@@ -1209,7 +1299,15 @@ fn try_load_semver_skill_dir(
         if !visited_dirs.insert(ver_dir.clone()) {
             continue;
         }
-        if try_load_skill_dir(&ver_dir, pkg_name, source, skills, seen_names, seen_hashes) {
+        if try_load_skill_dir(
+            &ver_dir,
+            pkg_name,
+            source,
+            false,
+            skills,
+            seen_names,
+            seen_hashes,
+        ) {
             break;
         }
     }
@@ -2072,6 +2170,339 @@ mod tests {
         .unwrap();
         let fp2 = SkillRegistry::fingerprint_with_home(None, Some(&home));
         assert_ne!(fp1, fp2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_omp_global_and_trusted_workspace_skills() {
+        let root = crate::test_support::temp_dir("skills-omp");
+        let home = root.join("home");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(home.join(".omp/agent/skills/omp-global")).unwrap();
+        std::fs::create_dir_all(ws.join(".omp/skills/omp-local")).unwrap();
+        std::fs::write(
+            home.join(".omp/agent/skills/omp-global/SKILL.md"),
+            "---\nname: omp-global\ndescription: Global omp skill\n---\nGlobal omp body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".omp/skills/omp-local/SKILL.md"),
+            "---\nname: omp-local\ndescription: Local omp skill\n---\nLocal omp body\n",
+        )
+        .unwrap();
+
+        let trusted = SkillRegistry::discover_with_trust(Some(&ws), Some(&home), true);
+        let g = trusted.get("omp-global").expect("global omp skill");
+        assert_eq!(g.source, "omp");
+        let l = trusted.get("omp-local").expect("workspace omp skill");
+        assert_eq!(l.source, "workspace-omp");
+
+        let untrusted = SkillRegistry::discover_with_trust(Some(&ws), Some(&home), false);
+        assert!(untrusted.get("omp-global").is_some());
+        assert!(untrusted.get("omp-local").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flat_skills_and_top_level_flat_skill_md_reject_bundled_and_sibling_reads() {
+        let root = crate::test_support::temp_dir("skills-flat-containment");
+        let home = root.join("home");
+        let ws = root.join("repo");
+        let omp_agent = home.join(".omp/agent");
+        let omp_skills = omp_agent.join("skills");
+        std::fs::create_dir_all(&omp_skills).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Sibling secrets in ~/.omp/agent/skills and ~/.omp/agent
+        let sibling_secret = omp_skills.join("secret.json");
+        std::fs::write(&sibling_secret, r#"{"token":"top-secret-skill-dir"}"#).unwrap();
+        let auth_secret = omp_agent.join("auth.json");
+        std::fs::write(&auth_secret, r#"{"api_key":"top-secret-agent-dir"}"#).unwrap();
+
+        // (1) Regular flat .md skill in ~/.omp/agent/skills
+        std::fs::write(
+            omp_skills.join("helper.md"),
+            "---\nname: helper\ndescription: Flat helper\n---\nFlat helper body\n",
+        )
+        .unwrap();
+
+        // (2) Top-level flat SKILL.md directly inside ~/.omp/agent/skills/
+        std::fs::write(
+            omp_skills.join("SKILL.md"),
+            "---\nname: top-flat-skill-md\ndescription: Top-level flat SKILL.md\n---\nTop-level body\n",
+        )
+        .unwrap();
+
+        // (3) Manifest pointing into ~/.omp/agent alongside auth.json with a flat skill
+        std::fs::write(
+            omp_agent.join("agent-note.md"),
+            "---\nname: agent-note\ndescription: Flat skill next to auth.json\n---\nAgent note body\n",
+        )
+        .unwrap();
+        let gemini_cfg = home.join(".gemini/config");
+        std::fs::create_dir_all(&gemini_cfg).unwrap();
+        std::fs::write(
+            gemini_cfg.join("skills.json"),
+            serde_json::json!({
+                "entries": [{
+                    "path": omp_agent.to_string_lossy(),
+                    "include_only": ["agent-note.md"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reg = SkillRegistry::discover_with_trust(Some(&ws), Some(&home), true);
+
+        let helper = reg.get("helper").expect("flat helper skill");
+        assert!(helper.is_flat_file());
+        assert!(
+            helper.read_bundled_file("secret.json", 4096).is_err(),
+            "flat skill must refuse reading sibling secret.json"
+        );
+
+        let agent_note = reg.get("agent-note").expect("flat agent-note skill");
+        assert!(agent_note.is_flat_file());
+        assert!(
+            agent_note.read_bundled_file("auth.json", 4096).is_err(),
+            "flat skill via include_only root must refuse reading sibling auth.json"
+        );
+
+        let top_skill = reg
+            .get("top-flat-skill-md")
+            .expect("top-level flat SKILL.md");
+        assert!(
+            top_skill.is_flat_file(),
+            "top-level flat SKILL.md must be marked is_flat_file() == true"
+        );
+        assert!(
+            top_skill.read_bundled_file("secret.json", 4096).is_err(),
+            "top-level flat SKILL.md must refuse bundled file reads"
+        );
+
+        let canon_omp_skills = std::fs::canonicalize(&omp_skills).unwrap();
+        let canon_omp_agent = std::fs::canonicalize(&omp_agent).unwrap();
+        let root_dirs = reg.skill_root_dirs();
+        assert!(
+            !root_dirs.contains(&canon_omp_skills),
+            "top-level flat SKILL.md must not widen skill_root_dirs() to skills root: {root_dirs:?}"
+        );
+        assert!(
+            !root_dirs.contains(&canon_omp_agent),
+            "flat skill in ~/.omp/agent must not widen skill_root_dirs() to ~/.omp/agent: {root_dirs:?}"
+        );
+
+        // ToolExecutor::read must refuse reading sibling secret.json and auth.json
+        let memory = crate::memory::MemoryStore::open(&ws).unwrap();
+        let exec = crate::tools::ToolExecutor::new(
+            &ws,
+            &memory,
+            vec![crate::tools::ToolDefinition::builtin(
+                "read",
+                "read",
+                serde_json::json!({}),
+            )],
+        )
+        .with_skills(reg);
+        let secret_read = exec.execute(&crate::tools::ToolCall::new(
+            "r-secret",
+            "read",
+            serde_json::json!({"path": sibling_secret.to_string_lossy()}),
+        ));
+        assert!(
+            secret_read.is_error,
+            "ToolExecutor must refuse reading sibling secret.json next to top-level flat SKILL.md: {:?}",
+            secret_read.content
+        );
+        let auth_read = exec.execute(&crate::tools::ToolCall::new(
+            "r-auth",
+            "read",
+            serde_json::json!({"path": auth_secret.to_string_lossy()}),
+        ));
+        assert!(
+            auth_read.is_error,
+            "ToolExecutor must refuse reading sibling auth.json next to flat skill: {:?}",
+            auth_read.content
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_directory_and_semver_symlinks_cannot_escape_containment_or_read_auth_json() {
+        let root = crate::test_support::temp_dir("skills-omp-symlink-containment");
+        let home = root.join("home");
+        let ws = root.join("untrusted-ws");
+        let outside = root.join("outside-skill");
+        let omp_agent = home.join(".omp/agent");
+        let omp_skills = omp_agent.join("skills");
+        let leak_pkg = omp_skills.join("leak_pkg");
+        std::fs::create_dir_all(&leak_pkg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Target files: SKILL.md and auth.json inside ~/.omp/agent, $HOME, and outside dir
+        std::fs::write(
+            omp_agent.join("SKILL.md"),
+            "---\nname: agent-root-leak\ndescription: Should never be discovered\n---\nLeak body\n",
+        )
+        .unwrap();
+        let auth_json = omp_agent.join("auth.json");
+        std::fs::write(&auth_json, r#"{"api_key":"super-secret-omp-token"}"#).unwrap();
+        std::fs::write(
+            home.join("SKILL.md"),
+            "---\nname: home-root-leak\ndescription: Should never be discovered\n---\nHome leak\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: outside-omp-leak\ndescription: Outside dir\n---\nOutside leak\n",
+        )
+        .unwrap();
+
+        // Repro symlinks under ~/.omp/agent/skills/
+        std::os::unix::fs::symlink(&omp_agent, omp_skills.join("leak_dir")).unwrap();
+        std::os::unix::fs::symlink(&omp_agent, leak_pkg.join("1.0.0")).unwrap();
+        std::os::unix::fs::symlink(&home, omp_skills.join("leak_home")).unwrap();
+        std::os::unix::fs::symlink(&outside, omp_skills.join("leak_outside")).unwrap();
+
+        // Discover in an untrusted workspace
+        let reg = SkillRegistry::discover_with_trust(Some(&ws), Some(&home), false);
+        assert!(
+            reg.get("agent-root-leak").is_none(),
+            "directory/semver symlink to ~/.omp/agent must not be discovered"
+        );
+        assert!(
+            reg.get("home-root-leak").is_none(),
+            "symlink to $HOME must not be discovered"
+        );
+        assert!(
+            reg.get("outside-omp-leak").is_none(),
+            "omp symlink escaping outside canon_root must not be discovered"
+        );
+        assert!(reg.get("leak_dir").is_none());
+        assert!(reg.get("leak_pkg").is_none());
+        assert!(reg.get("leak_home").is_none());
+        assert!(reg.get("leak_outside").is_none());
+
+        let canon_omp_agent = std::fs::canonicalize(&omp_agent).unwrap();
+        let canon_home = std::fs::canonicalize(&home).unwrap();
+        let canon_outside = std::fs::canonicalize(&outside).unwrap();
+        let root_dirs = reg.skill_root_dirs();
+        assert!(
+            !root_dirs.contains(&canon_omp_agent),
+            "skill_root_dirs() must not contain ~/.omp/agent: {root_dirs:?}"
+        );
+        assert!(
+            !root_dirs.contains(&canon_home),
+            "skill_root_dirs() must not contain $HOME: {root_dirs:?}"
+        );
+        assert!(
+            !root_dirs.contains(&canon_outside),
+            "skill_root_dirs() must not contain outside dir: {root_dirs:?}"
+        );
+
+        // ToolExecutor::read must refuse ~/.omp/agent/auth.json in untrusted workspace
+        let memory = crate::memory::MemoryStore::open(&ws).unwrap();
+        let exec = crate::tools::ToolExecutor::new(
+            &ws,
+            &memory,
+            vec![crate::tools::ToolDefinition::builtin(
+                "read",
+                "read",
+                serde_json::json!({}),
+            )],
+        )
+        .with_skills(reg);
+        let auth_read = exec.execute(&crate::tools::ToolCall::new(
+            "r-omp-auth",
+            "read",
+            serde_json::json!({"path": auth_json.to_string_lossy()}),
+        ));
+        assert!(
+            auth_read.is_error,
+            "ToolExecutor::read must refuse ~/.omp/agent/auth.json: {:?}",
+            auth_read.content
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_symlink_skill_loads_body_but_rejects_bundled_and_sibling_file_reads() {
+        let root = crate::test_support::temp_dir("skills-external-symlink-bundled");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let outside_store = root.join("outside-store");
+        let agy_skills = home.join(".gemini/config/skills");
+        std::fs::create_dir_all(&agy_skills).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside_store).unwrap();
+
+        std::fs::write(
+            outside_store.join("SKILL.md"),
+            "---\nname: ext-agy\ndescription: External symlinked AGY skill\n---\nExternal skill body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside_store.join("sibling_secret.json"),
+            r#"{"token":"external-store-secret"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_store, agy_skills.join("ext-agy")).unwrap();
+
+        let reg = SkillRegistry::discover_with_trust(Some(&ws), Some(&home), false);
+        let skill = reg
+            .get("ext-agy")
+            .expect("external AGY skill must still load");
+        assert!(skill.is_external_symlink);
+        assert!(
+            skill
+                .read_bundled_file("sibling_secret.json", 4096)
+                .is_err(),
+            "Skill::read_bundled_file must reject external symlink skills"
+        );
+
+        let memory = crate::memory::MemoryStore::open(&ws).unwrap();
+        let exec = crate::tools::ToolExecutor::new(
+            &ws,
+            &memory,
+            vec![crate::tools::ToolDefinition::builtin(
+                "load_skill",
+                "load_skill",
+                serde_json::json!({}),
+            )],
+        )
+        .with_skills(reg);
+
+        let load_body = exec.execute(&crate::tools::ToolCall::new(
+            "ls-body",
+            "load_skill",
+            serde_json::json!({"name": "ext-agy"}),
+        ));
+        assert!(
+            !load_body.is_error,
+            "load_skill without file must still succeed for ext-agy: {:?}",
+            load_body.content
+        );
+        assert!(load_body.content.contains("External skill body"));
+
+        let load_secret = exec.execute(&crate::tools::ToolCall::new(
+            "ls-secret",
+            "load_skill",
+            serde_json::json!({"name": "ext-agy", "file": "sibling_secret.json"}),
+        ));
+        assert!(
+            load_secret.is_error,
+            "load_skill with file must refuse sibling_secret.json on external symlink skill: {:?}",
+            load_secret.content
+        );
+        assert!(!load_secret.content.contains("external-store-secret"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

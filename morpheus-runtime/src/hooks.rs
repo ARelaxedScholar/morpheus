@@ -38,6 +38,10 @@ pub const MAX_HOOKS_CONFIG_BYTES: u64 = 512 * 1024;
 const MAX_HOOK_OUTPUT_BYTES: usize = 256 * 1024;
 /// Maximum compiled NFA states allowed for a single tool matcher regex.
 const MAX_REGEX_STATES: usize = 2048;
+/// Maximum compiler traversal steps allowed when lowering an AST to an NFA.
+/// Prevents exponential compile-time hangs on zero-state nested quantifiers
+/// such as `(){64}{64}{64}{64}{64}{64}`.
+const MAX_REGEX_COMPILE_STEPS: usize = 8_192;
 
 // ---------------------------------------------------------------------------
 // Zero-dependency linear-time Thompson NFA Regex
@@ -111,15 +115,36 @@ impl CharMatcher {
                 let hit = ranges.iter().any(|item| match *item {
                     ClassItem::Single(t) => {
                         if *ci {
-                            c.eq_ignore_ascii_case(&t)
+                            c == t
+                                || c.eq_ignore_ascii_case(&t)
+                                || c.to_lowercase().eq(t.to_lowercase())
+                                || c.to_uppercase().eq(t.to_uppercase())
                         } else {
                             c == t
                         }
                     }
                     ClassItem::Range(lo, hi) => {
                         if *ci {
-                            let lc = c.to_ascii_lowercase();
-                            lc >= lo.to_ascii_lowercase() && lc <= hi.to_ascii_lowercase()
+                            let in_range = |ch: char| ch >= lo && ch <= hi;
+                            if in_range(c)
+                                || in_range(c.to_ascii_lowercase())
+                                || in_range(c.to_ascii_uppercase())
+                            {
+                                true
+                            } else {
+                                let mut lower = c.to_lowercase();
+                                let lower_hit = lower
+                                    .next()
+                                    .is_some_and(|ch| lower.next().is_none() && in_range(ch));
+                                if lower_hit {
+                                    true
+                                } else {
+                                    let mut upper = c.to_uppercase();
+                                    upper
+                                        .next()
+                                        .is_some_and(|ch| upper.next().is_none() && in_range(ch))
+                                }
+                            }
                         } else {
                             c >= lo && c <= hi
                         }
@@ -173,10 +198,16 @@ enum Ast {
     },
 }
 
+const MAX_REGEX_PATTERN_BYTES: usize = 16_384;
+const MAX_REGEX_NESTING_DEPTH: usize = 64;
+const MAX_REGEX_AST_NODES: usize = 2_048;
+
 struct RegexParser {
     chars: Vec<char>,
     pos: usize,
     ci: bool,
+    depth: usize,
+    ast_nodes: usize,
 }
 
 impl RegexParser {
@@ -185,7 +216,19 @@ impl RegexParser {
             chars: pattern.chars().collect(),
             pos: 0,
             ci: false,
+            depth: 0,
+            ast_nodes: 0,
         }
+    }
+
+    fn bump_node(&mut self) -> std::result::Result<(), String> {
+        self.ast_nodes += 1;
+        if self.ast_nodes > MAX_REGEX_AST_NODES {
+            return Err(format!(
+                "regex AST exceeds maximum node limit ({MAX_REGEX_AST_NODES})"
+            ));
+        }
+        Ok(())
     }
 
     fn peek(&self) -> Option<char> {
@@ -207,6 +250,7 @@ impl RegexParser {
         if branches.len() == 1 {
             Ok(branches.pop().unwrap_or(Ast::Empty))
         } else {
+            self.bump_node()?;
             Ok(Ast::Alt(branches))
         }
     }
@@ -224,7 +268,10 @@ impl RegexParser {
         match items.len() {
             0 => Ok(Ast::Empty),
             1 => Ok(items.pop().unwrap_or(Ast::Empty)),
-            _ => Ok(Ast::Concat(items)),
+            _ => {
+                self.bump_node()?;
+                Ok(Ast::Concat(items))
+            }
         }
     }
 
@@ -233,20 +280,38 @@ impl RegexParser {
             return Ok(Ast::Empty);
         };
         match c {
-            '^' => Ok(Ast::StartAnchor),
-            '$' => Ok(Ast::EndAnchor),
-            '.' => Ok(Ast::Matcher(CharMatcher::AnyExceptNewline)),
-            '\\' => self.parse_escape(),
-            '[' => self.parse_char_class(),
+            '^' => {
+                self.bump_node()?;
+                Ok(Ast::StartAnchor)
+            }
+            '$' => {
+                self.bump_node()?;
+                Ok(Ast::EndAnchor)
+            }
+            '.' => {
+                self.bump_node()?;
+                Ok(Ast::Matcher(CharMatcher::AnyExceptNewline))
+            }
+            '\\' => {
+                self.bump_node()?;
+                self.parse_escape()
+            }
+            '[' => {
+                self.bump_node()?;
+                self.parse_char_class()
+            }
             '(' => self.parse_group(),
             '*' | '+' | '?' => Err(format!(
                 "unexpected quantifier '{c}' at position {}",
                 self.pos
             )),
-            other => Ok(Ast::Matcher(CharMatcher::Literal {
-                ch: other,
-                ci: self.ci,
-            })),
+            other => {
+                self.bump_node()?;
+                Ok(Ast::Matcher(CharMatcher::Literal {
+                    ch: other,
+                    ci: self.ci,
+                }))
+            }
         }
     }
 
@@ -296,6 +361,19 @@ impl RegexParser {
     }
 
     fn parse_group(&mut self) -> std::result::Result<Ast, String> {
+        self.depth += 1;
+        if self.depth > MAX_REGEX_NESTING_DEPTH {
+            self.depth -= 1;
+            return Err(format!(
+                "regex nesting depth exceeds limit ({MAX_REGEX_NESTING_DEPTH})"
+            ));
+        }
+        let result = self.parse_group_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_group_inner(&mut self) -> std::result::Result<Ast, String> {
         let saved_ci = self.ci;
         if self.peek() == Some('?') {
             self.next();
@@ -412,9 +490,17 @@ impl RegexParser {
     }
 
     fn parse_quantifiers(&mut self, mut atom: Ast) -> std::result::Result<Ast, String> {
+        let mut quant_depth = 0usize;
         loop {
             match self.peek() {
                 Some('*') => {
+                    quant_depth += 1;
+                    if self.depth + quant_depth > MAX_REGEX_NESTING_DEPTH {
+                        return Err(format!(
+                            "regex quantifier nesting depth exceeds limit ({MAX_REGEX_NESTING_DEPTH})"
+                        ));
+                    }
+                    self.bump_node()?;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -426,6 +512,13 @@ impl RegexParser {
                     };
                 }
                 Some('+') => {
+                    quant_depth += 1;
+                    if self.depth + quant_depth > MAX_REGEX_NESTING_DEPTH {
+                        return Err(format!(
+                            "regex quantifier nesting depth exceeds limit ({MAX_REGEX_NESTING_DEPTH})"
+                        ));
+                    }
+                    self.bump_node()?;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -437,6 +530,13 @@ impl RegexParser {
                     };
                 }
                 Some('?') => {
+                    quant_depth += 1;
+                    if self.depth + quant_depth > MAX_REGEX_NESTING_DEPTH {
+                        return Err(format!(
+                            "regex quantifier nesting depth exceeds limit ({MAX_REGEX_NESTING_DEPTH})"
+                        ));
+                    }
+                    self.bump_node()?;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -450,6 +550,13 @@ impl RegexParser {
                 Some('{') => {
                     let saved = self.pos;
                     if let Some((min, max)) = self.try_parse_brace_quantifier()? {
+                        quant_depth += 1;
+                        if self.depth + quant_depth > MAX_REGEX_NESTING_DEPTH {
+                            return Err(format!(
+                                "regex quantifier nesting depth exceeds limit ({MAX_REGEX_NESTING_DEPTH})"
+                            ));
+                        }
+                        self.bump_node()?;
                         if self.peek() == Some('?') {
                             self.next();
                         }
@@ -527,11 +634,23 @@ impl RegexParser {
 
 struct NfaCompiler {
     states: Vec<NfaState>,
+    steps: usize,
 }
 
 impl NfaCompiler {
     fn new() -> Self {
-        Self { states: Vec::new() }
+        Self {
+            states: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn bump_step(&mut self) -> std::result::Result<(), String> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_REGEX_COMPILE_STEPS {
+            return Err("regex exceeds maximum compile complexity limit".into());
+        }
+        Ok(())
     }
 
     fn push(&mut self, state: NfaState) -> std::result::Result<usize, String> {
@@ -545,6 +664,7 @@ impl NfaCompiler {
 
     /// Compile `ast` so that its exit jumps to `target`, returning the entry state index.
     fn compile(&mut self, ast: &Ast, target: usize) -> std::result::Result<usize, String> {
+        self.bump_step()?;
         match ast {
             Ast::Empty => Ok(target),
             Ast::Matcher(m) => self.push(NfaState::Char {
@@ -591,6 +711,7 @@ impl NfaCompiler {
                     Some(max_count) => {
                         let mut opt_next = target;
                         for _ in *min..*max_count {
+                            self.bump_step()?;
                             let body_start = self.compile(inner, opt_next)?;
                             opt_next = self.push(NfaState::Split {
                                 a: body_start,
@@ -601,6 +722,7 @@ impl NfaCompiler {
                     }
                 };
                 for _ in 0..*min {
+                    self.bump_step()?;
                     next = self.compile(inner, next)?;
                 }
                 Ok(next)
@@ -609,9 +731,58 @@ impl NfaCompiler {
     }
 }
 
+/// Reusable scratch buffers for zero-allocation [`Regex`] matching across many lines.
+#[derive(Debug, Clone)]
+pub struct RegexScratch {
+    chars: Vec<char>,
+    current_mark: Vec<u32>,
+    next_mark: Vec<u32>,
+    current_list: Vec<usize>,
+    next_list: Vec<usize>,
+    stack: Vec<usize>,
+    generation: u32,
+}
+
+impl RegexScratch {
+    fn with_states(num_states: usize) -> Self {
+        Self {
+            chars: Vec::with_capacity(128),
+            current_mark: vec![0; num_states],
+            next_mark: vec![0; num_states],
+            current_list: Vec::with_capacity(num_states.min(64)),
+            next_list: Vec::with_capacity(num_states.min(64)),
+            stack: Vec::with_capacity(num_states.min(64)),
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    fn next_generation(&mut self, num_states: usize) -> u32 {
+        if self.current_mark.len() < num_states {
+            self.current_mark.resize(num_states, 0);
+            self.next_mark.resize(num_states, 0);
+        }
+        let next_gen = self.generation.wrapping_add(1);
+        if next_gen == 0 {
+            self.current_mark.fill(0);
+            self.next_mark.fill(0);
+            self.generation = 1;
+            1
+        } else {
+            self.generation = next_gen;
+            next_gen
+        }
+    }
+}
+
 impl Regex {
     /// Compile a regular expression pattern into a linear-time NFA.
     pub fn new(pattern: &str) -> std::result::Result<Self, String> {
+        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(format!(
+                "regex pattern exceeds maximum length ({MAX_REGEX_PATTERN_BYTES} bytes)"
+            ));
+        }
         let mut parser = RegexParser::new(pattern);
         let ast = parser.parse_alt()?;
         if parser.pos < parser.chars.len() {
@@ -634,108 +805,98 @@ impl Regex {
         &self.pattern
     }
 
+    /// Allocate reusable scratch state sized for this compiled regex so callers
+    /// scanning many lines incur zero inner-loop heap allocations.
+    pub fn new_scratch(&self) -> RegexScratch {
+        RegexScratch::with_states(self.states.len())
+    }
+
     /// True when the pattern matches anywhere inside `text` (standard unanchored
     /// regex semantics; use `^` and `$` to anchor).
     pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let n = self.states.len();
-        let mut current = vec![false; n];
-        let mut next = vec![false; n];
-        let mut stack = Vec::with_capacity(n.min(64));
+        let mut scratch = self.new_scratch();
+        self.is_match_with_scratch(text, &mut scratch)
+    }
 
-        for pos in 0..=chars.len() {
+    /// Like [`Self::is_match`], reusing caller-provided scratch buffers for
+    /// zero-allocation inner-loop line scanning.
+    pub fn is_match_with_scratch(&self, text: &str, scratch: &mut RegexScratch) -> bool {
+        scratch.chars.clear();
+        scratch.chars.extend(text.chars());
+        let n = self.states.len();
+        let len = scratch.chars.len();
+        scratch.next_list.clear();
+
+        for pos in 0..=len {
+            let stamp = scratch.next_generation(n);
+            scratch.current_list.clear();
+            scratch.stack.clear();
             // Unanchored search: allow a fresh match to begin at every position.
             // `StartAnchor` only advances when `pos == 0`, so anchored patterns
             // still strictly require matching from index 0.
-            self.add_epsilon_closure(self.start, &chars, pos, &mut current, &mut stack);
-            // Expand epsilon closures for states already in `current` too.
-            let existing: Vec<usize> = current
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, active)| active.then_some(idx))
-                .collect();
-            for state_idx in existing {
-                self.add_epsilon_closure(state_idx, &chars, pos, &mut current, &mut stack);
-            }
-            if current
-                .iter()
-                .enumerate()
-                .any(|(idx, &active)| active && matches!(self.states[idx], NfaState::Match))
-            {
-                return true;
-            }
-            if pos == chars.len() {
-                break;
-            }
-            let ch = chars[pos];
-            next.fill(false);
-            for (idx, &active) in current.iter().enumerate() {
-                if !active {
+            scratch.stack.push(self.start);
+            scratch.stack.extend(scratch.next_list.iter().copied());
+
+            while let Some(idx) = scratch.stack.pop() {
+                if scratch.current_mark[idx] == stamp {
                     continue;
                 }
-                if let NfaState::Char { matcher, next: dst } = &self.states[idx] {
-                    if matcher.matches(ch) {
-                        next[*dst] = true;
+                scratch.current_mark[idx] = stamp;
+                match &self.states[idx] {
+                    NfaState::Match => return true,
+                    NfaState::Char { .. } => {
+                        scratch.current_list.push(idx);
+                    }
+                    NfaState::Split { a, b } => {
+                        if scratch.current_mark[*a] != stamp {
+                            scratch.stack.push(*a);
+                        }
+                        if scratch.current_mark[*b] != stamp {
+                            scratch.stack.push(*b);
+                        }
+                    }
+                    NfaState::Jump { next } => {
+                        if scratch.current_mark[*next] != stamp {
+                            scratch.stack.push(*next);
+                        }
+                    }
+                    NfaState::StartAnchor { next } => {
+                        if pos == 0 && scratch.current_mark[*next] != stamp {
+                            scratch.stack.push(*next);
+                        }
+                    }
+                    NfaState::EndAnchor { next } => {
+                        if pos == len && scratch.current_mark[*next] != stamp {
+                            scratch.stack.push(*next);
+                        }
+                    }
+                    NfaState::WordBoundary { negated, next } => {
+                        let prev_word = pos > 0 && is_word_char(scratch.chars[pos - 1]);
+                        let next_word = pos < len && is_word_char(scratch.chars[pos]);
+                        let is_boundary = prev_word != next_word;
+                        let ok = if *negated { !is_boundary } else { is_boundary };
+                        if ok && scratch.current_mark[*next] != stamp {
+                            scratch.stack.push(*next);
+                        }
                     }
                 }
             }
-            std::mem::swap(&mut current, &mut next);
+
+            if pos == len {
+                break;
+            }
+            let ch = scratch.chars[pos];
+            scratch.next_list.clear();
+            for &idx in &scratch.current_list {
+                if let NfaState::Char { matcher, next: dst } = &self.states[idx] {
+                    if matcher.matches(ch) && scratch.next_mark[*dst] != stamp {
+                        scratch.next_mark[*dst] = stamp;
+                        scratch.next_list.push(*dst);
+                    }
+                }
+            }
         }
         false
-    }
-
-    fn add_epsilon_closure(
-        &self,
-        start_state: usize,
-        chars: &[char],
-        pos: usize,
-        visited: &mut [bool],
-        stack: &mut Vec<usize>,
-    ) {
-        stack.clear();
-        stack.push(start_state);
-        while let Some(idx) = stack.pop() {
-            let already = visited[idx];
-            visited[idx] = true;
-            if already && idx != start_state {
-                continue;
-            }
-            match &self.states[idx] {
-                NfaState::Split { a, b } => {
-                    if !visited[*a] {
-                        stack.push(*a);
-                    }
-                    if !visited[*b] {
-                        stack.push(*b);
-                    }
-                }
-                NfaState::Jump { next } => {
-                    if !visited[*next] {
-                        stack.push(*next);
-                    }
-                }
-                NfaState::StartAnchor { next } => {
-                    if pos == 0 && !visited[*next] {
-                        stack.push(*next);
-                    }
-                }
-                NfaState::EndAnchor { next } => {
-                    if pos == chars.len() && !visited[*next] {
-                        stack.push(*next);
-                    }
-                }
-                NfaState::WordBoundary { negated, next } => {
-                    let prev_word = pos > 0 && is_word_char(chars[pos - 1]);
-                    let next_word = pos < chars.len() && is_word_char(chars[pos]);
-                    let is_boundary = prev_word != next_word;
-                    let ok = if *negated { !is_boundary } else { is_boundary };
-                    if ok && !visited[*next] {
-                        stack.push(*next);
-                    }
-                }
-                NfaState::Char { .. } | NfaState::Match => {}
-            }
-        }
     }
 }
 
@@ -2124,11 +2285,15 @@ pub fn is_hook_stripped_env(key: &str) -> bool {
         return true;
     }
     let upper = key.to_ascii_uppercase();
+    if crate::providers::is_provider_secret_env(&upper) {
+        return true;
+    }
     if upper.starts_with("HERDR_") {
         return true;
     }
+    let upper_base = crate::providers::strip_numbered_key_suffix(&upper);
     matches!(
-        upper.as_str(),
+        upper_base,
         "ANTHROPIC_API_KEY"
             | "ANTHROPIC_AUTH_TOKEN"
             | "OPENAI_API_KEY"
@@ -2145,6 +2310,8 @@ pub fn is_hook_stripped_env(key: &str) -> bool {
             | "FIREWORKS_API_KEY"
             | "PERPLEXITY_API_KEY"
             | "COHERE_API_KEY"
+            | "MORPHEUS_API_KEY"
+            | "UNSLOTH_STUDIO_AUTH_TOKEN"
             | "AWS_ACCESS_KEY_ID"
             | "AWS_SECRET_ACCESS_KEY"
             | "AWS_SESSION_TOKEN"
@@ -2158,15 +2325,15 @@ pub fn is_hook_stripped_env(key: &str) -> bool {
             | "HUGGING_FACE_HUB_TOKEN"
             | "AZURE_CLIENT_SECRET"
             | "DOCKER_PASSWORD"
-    ) || upper.ends_with("_API_KEY")
-        || upper.ends_with("_SECRET_KEY")
-        || upper.ends_with("_AUTH_TOKEN")
-        || upper.ends_with("_ACCESS_TOKEN")
-        || upper.ends_with("_REFRESH_TOKEN")
-        || upper.ends_with("_API_TOKEN")
-        || upper.ends_with("_PRIVATE_KEY")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_PASSWORD")
+    ) || upper_base.ends_with("_API_KEY")
+        || upper_base.ends_with("_SECRET_KEY")
+        || upper_base.ends_with("_AUTH_TOKEN")
+        || upper_base.ends_with("_ACCESS_TOKEN")
+        || upper_base.ends_with("_REFRESH_TOKEN")
+        || upper_base.ends_with("_API_TOKEN")
+        || upper_base.ends_with("_PRIVATE_KEY")
+        || upper_base.ends_with("_SECRET")
+        || upper_base.ends_with("_PASSWORD")
 }
 
 /// Remove all sensitive secret env vars (matching [`is_hook_stripped_env`])
@@ -2368,13 +2535,13 @@ fn drain_bounded(mut handle: impl Read) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-pub(crate) fn spawn_in_own_process_group(command: &mut Command) {
+pub fn spawn_in_own_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
 #[cfg(not(unix))]
-pub(crate) fn spawn_in_own_process_group(_command: &mut Command) {}
+pub fn spawn_in_own_process_group(_command: &mut Command) {}
 
 /// Terminate any surviving background descendants in the dedicated process
 /// group `pid` after the leader exits, escalating from `SIGTERM` to `SIGKILL`
@@ -2407,7 +2574,7 @@ pub(crate) fn terminate_process_group(_pid: u32) {}
 
 /// Terminate the child and every process in its dedicated process group
 /// (`SIGTERM`, brief grace window, then `SIGKILL`) and reap the direct child.
-pub(crate) fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
+pub fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -2479,6 +2646,43 @@ mod tests {
         let claude_session = Regex::new("^(startup|resume|clear|compact|fork)$").unwrap();
         assert!(claude_session.is_match("startup"));
         assert!(!claude_session.is_match("shutdown"));
+    }
+
+    #[test]
+    fn regex_linear_time_on_pathological_pattern_and_scratch_reuse() {
+        // Classic exponential-backtracking killer: `a?` x 25 + `a` x 25 against 25 `a`s.
+        let pattern = format!("{}{}", "a?".repeat(25), "a".repeat(25));
+        let re = Regex::new(&pattern).unwrap();
+        let text = "a".repeat(25);
+        let started = Instant::now();
+        assert!(re.is_match(&text));
+        assert!(!re.is_match(&"a".repeat(24)));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "NFA regex took too long on pathological pattern: {:?}",
+            started.elapsed()
+        );
+
+        // Reuse one RegexScratch across many diverse lines (word boundaries,
+        // case-insensitive groups, non-matching lines, empty lines).
+        let line_re = Regex::new(r"(?i:\bfn\s+[a-z_][a-z0-9_]*)\s*\(").unwrap();
+        let mut scratch = line_re.new_scratch();
+        let mut matched_count = 0usize;
+        for i in 0..500 {
+            let line = if i % 5 == 0 {
+                format!("pub FN handle_req_{i}(x: usize) -> bool {{")
+            } else if i % 5 == 1 {
+                String::new()
+            } else {
+                format!("let afn_not_a_boundary_{i} = {i};")
+            };
+            let hit = line_re.is_match_with_scratch(&line, &mut scratch);
+            assert_eq!(hit, line_re.is_match(&line));
+            if hit {
+                matched_count += 1;
+            }
+        }
+        assert_eq!(matched_count, 100);
     }
 
     #[test]
@@ -2634,6 +2838,15 @@ mod tests {
         for secret in [
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
+            "OPENAI_API_KEY_0",
+            "OPENAI_API_KEY_01",
+            "OPENAI_API_KEY_1",
+            "OPENAI_API_KEY_16",
+            "OPENAI_API_KEY_17",
+            "OPENAI_API_KEY_999",
+            "MORPHEUS_API_KEY",
+            "MORPHEUS_API_KEY_2",
+            "UNSLOTH_STUDIO_AUTH_TOKEN_1",
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
@@ -2714,5 +2927,72 @@ mod tests {
             "background sleep child (pid {bg_pid}) leaked as orphan"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regex_compile_rejects_nested_empty_quantifiers_in_bounded_time() {
+        for pat in ["(){64}{64}{64}{64}{64}{64}", "(|){64}{64}{64}{64}"] {
+            let started = Instant::now();
+            let res = Regex::new(pat);
+            let elapsed = started.elapsed();
+            assert!(res.is_err(), "expected {pat} to be rejected");
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "compiling {pat} took {:?}, exceeding 50ms bound",
+                elapsed
+            );
+        }
+    }
+
+    #[test]
+    fn regex_case_insensitive_char_class_handles_mixed_ascii_range_and_unicode() {
+        let range_re = Regex::new("^(?i:[Z-a])$").unwrap();
+        for hit in ["Z", "z", "a", "A", "["] {
+            assert!(
+                range_re.is_match(hit),
+                "expected (?i:[Z-a]) to match {hit:?}"
+            );
+        }
+        assert!(
+            !range_re.is_match("B"),
+            "expected (?i:[Z-a]) to reject \"B\""
+        );
+
+        let unicode_re = Regex::new("^(?i:[é])$").unwrap();
+        assert!(unicode_re.is_match("É"));
+        assert!(unicode_re.is_match("é"));
+        assert!(!unicode_re.is_match("e"));
+    }
+
+    #[test]
+    fn regex_compile_rejects_deeply_chained_quantifiers_and_nested_groups_without_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .name("regex-depth-bound".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let chained_huge = format!("a{}", "*".repeat(50_000));
+                assert!(
+                    Regex::new(&chained_huge).is_err(),
+                    "expected 50k chained quantifiers to be rejected"
+                );
+                let nested_huge = format!("{}{}", "(".repeat(20_000), ")".repeat(20_000));
+                assert!(
+                    Regex::new(&nested_huge).is_err(),
+                    "expected 20k nested groups to be rejected"
+                );
+                // Also verify depth bounds below MAX_REGEX_PATTERN_BYTES:
+                let chained_deep = format!("a{}", "*".repeat(100));
+                assert!(
+                    Regex::new(&chained_deep).is_err(),
+                    "expected >64 chained quantifiers to be rejected"
+                );
+                let nested_deep = format!("{}{}", "(".repeat(100), ")".repeat(100));
+                assert!(
+                    Regex::new(&nested_deep).is_err(),
+                    "expected >64 nested groups to be rejected"
+                );
+            })
+            .expect("spawn bounded-stack thread");
+        handle.join().expect("thread must not overflow stack");
     }
 }

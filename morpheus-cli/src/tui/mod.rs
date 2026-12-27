@@ -16,12 +16,15 @@ mod markdown;
 mod math;
 mod mermaid;
 mod onboard_ui;
+mod palette_ui;
 mod selection;
 mod skills_ui;
 mod slash_complete;
 mod table;
 #[cfg(test)]
 mod tests;
+mod triage_ui;
+mod tty_input;
 mod voice_ui;
 mod welcome_ui;
 mod wrap;
@@ -33,17 +36,31 @@ use self::ask_ui::{
 use self::clipboard::*;
 use self::emblem::*;
 use self::failover_ui::{draw_failover_banner, FailoverBanner, FailoverBannerAction};
-use self::gitview::{draw_gitview_modal, resolve_editor_command, GitViewAction, GitViewModal};
+use self::gitview::{
+    draw_gitview_modal, format_annotations_prompt, resolve_editor_command,
+    sanitize_annotation_text, validate_annotation_path_in_repo, DiffAnnotation, GitViewAction,
+    GitViewModal,
+};
 use self::herdr::{HerdrAgentState, HerdrReporter};
 use self::layout::*;
 use self::markdown::{Markdown, MarkdownStreamState};
 use self::onboard_ui::*;
+use self::palette_ui::{
+    draw_command_palette, slash_requires_argument, slash_shortcut_hint, CommandPaletteModal,
+    PaletteAction, PaletteCategory, PaletteItem, PaletteTarget,
+};
 use self::selection::*;
 use self::skills_ui::{
     render_skills_modal, SkillModalItem, SkillsModalAction, SkillsModalState,
     DEFAULT_PREVIEW_BODY_BYTES,
 };
 use self::slash_complete::*;
+use self::triage_ui::{
+    collapse_single_line, compose_idle_footer_line, draw_inbox_modal,
+    format_terminal_notification_sequence, InboxAction, InboxFilter, InboxItem, InboxModal,
+    InboxTarget, TabTriageMeta, TabTriageStatus,
+};
+use self::tty_input::TtyEventReader;
 use self::voice_ui::{
     draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
 };
@@ -62,14 +79,13 @@ use crate::tui_theme::{available_themes, TuiPalette};
 use crate::App;
 use crossterm::cursor;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
     MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
-    LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use morpheus_core::{
     AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
@@ -1472,6 +1488,11 @@ enum WorkerMsg {
         request: AcpPermissionRequest,
         reply: Sender<AcpPermissionAnswer>,
     },
+    /// The built-in `ask_user` tool is waiting for operator answers.
+    AskUser {
+        request: morpheus_runtime::AskUserRequest,
+        reply: Sender<morpheus_runtime::AskUserAnswer>,
+    },
     /// A validated plan finished executing through real child dispatches.
     PlanDone(Box<PlanCompletion>),
     /// One live sub-agent event (plan step or built-in `dispatch` child).
@@ -1917,7 +1938,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter(mouse_capture: bool) -> io::Result<Self> {
+    fn enter(mouse_capture: bool) -> io::Result<(Self, TtyEventReader)> {
         install_terminal_panic_hook();
         #[cfg(unix)]
         capture_original_termios();
@@ -1934,7 +1955,8 @@ impl TerminalGuard {
             #[cfg(unix)]
             prev_signals,
         };
-        let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
+        let mut event_reader = TtyEventReader::new()?;
+        let enhanced_keys = event_reader.query_keyboard_enhancement();
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         if mouse_capture {
@@ -1953,7 +1975,7 @@ impl TerminalGuard {
                 )
             );
         }
-        Ok(guard)
+        Ok((guard, event_reader))
     }
 }
 
@@ -2267,6 +2289,7 @@ struct SavedBranch {
     usage_ledger: SessionUsageLedger,
     context_usage: Option<ContextUsage>,
     last_handoff: Option<HandoffSnapshot>,
+    triage: TabTriageMeta,
 }
 
 struct TreeModal {
@@ -2375,6 +2398,139 @@ struct ApprovalModal {
     selected: usize,
     /// `None` once an answer was sent (or the turn was cancelled).
     reply: Option<Sender<AcpPermissionAnswer>>,
+}
+
+/// Interactive keyboard card for the built-in `ask_user` tool.
+struct AskUserModal {
+    request: morpheus_runtime::AskUserRequest,
+    active_q: usize,
+    cursors: Vec<usize>,
+    checked: Vec<Vec<usize>>,
+    custom_text: Vec<String>,
+    editing_other: bool,
+    reply: Option<Sender<morpheus_runtime::AskUserAnswer>>,
+}
+
+const MAX_ASK_USER_LABEL_CHARS: usize = 256;
+const MAX_ASK_USER_TEXT_CHARS: usize = 1024;
+
+fn sanitize_ask_user_request(
+    mut request: morpheus_runtime::AskUserRequest,
+) -> morpheus_runtime::AskUserRequest {
+    for q in &mut request.questions {
+        q.header = q
+            .header
+            .take()
+            .map(|h| morpheus_runtime::advisor::sanitize_single_line(&h, MAX_ASK_USER_LABEL_CHARS))
+            .filter(|h| !h.is_empty());
+        q.question =
+            morpheus_runtime::advisor::sanitize_single_line(&q.question, MAX_ASK_USER_TEXT_CHARS);
+        for opt in &mut q.options {
+            opt.label = morpheus_runtime::advisor::sanitize_single_line(
+                &opt.label,
+                MAX_ASK_USER_LABEL_CHARS,
+            );
+            opt.description = opt
+                .description
+                .take()
+                .map(|d| {
+                    morpheus_runtime::advisor::sanitize_single_line(&d, MAX_ASK_USER_LABEL_CHARS)
+                })
+                .filter(|d| !d.is_empty());
+        }
+    }
+    request
+}
+
+impl AskUserModal {
+    fn new(
+        request: morpheus_runtime::AskUserRequest,
+        reply: Option<Sender<morpheus_runtime::AskUserAnswer>>,
+    ) -> Self {
+        let request = sanitize_ask_user_request(request);
+        let mut cursors = Vec::with_capacity(request.questions.len());
+        let mut checked = Vec::with_capacity(request.questions.len());
+        let custom_text = vec![String::new(); request.questions.len()];
+        for q in &request.questions {
+            let default_idx = q
+                .options
+                .iter()
+                .position(|opt| opt.recommended)
+                .unwrap_or(0);
+            cursors.push(default_idx);
+            if q.multi_select {
+                let rec: Vec<usize> = q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, opt)| opt.recommended.then_some(i))
+                    .collect();
+                checked.push(rec);
+            } else {
+                checked.push(Vec::new());
+            }
+        }
+        Self {
+            request,
+            active_q: 0,
+            cursors,
+            checked,
+            custom_text,
+            editing_other: false,
+            reply,
+        }
+    }
+
+    fn build_answer(&self) -> morpheus_runtime::AskUserAnswer {
+        let mut answers = std::collections::HashMap::with_capacity(self.request.questions.len());
+        for (idx, q) in self.request.questions.iter().enumerate() {
+            let cursor = self.cursors.get(idx).copied().unwrap_or(0);
+            let custom = self
+                .custom_text
+                .get(idx)
+                .map(|s| {
+                    morpheus_runtime::advisor::sanitize_single_line(s, MAX_ASK_USER_TEXT_CHARS)
+                })
+                .unwrap_or_default();
+            let mut vals = Vec::new();
+            if q.multi_select {
+                if let Some(indices) = self.checked.get(idx) {
+                    for &i in indices {
+                        if let Some(opt) = q.options.get(i) {
+                            vals.push(morpheus_runtime::advisor::sanitize_single_line(
+                                &opt.label,
+                                MAX_ASK_USER_LABEL_CHARS,
+                            ));
+                        }
+                    }
+                }
+                if !custom.is_empty() {
+                    vals.push(custom.clone());
+                }
+                if vals.is_empty() {
+                    if let Some(opt) = q.options.get(cursor).or_else(|| q.options.first()) {
+                        vals.push(morpheus_runtime::advisor::sanitize_single_line(
+                            &opt.label,
+                            MAX_ASK_USER_LABEL_CHARS,
+                        ));
+                    }
+                }
+            } else if cursor == q.options.len() && !custom.is_empty() {
+                vals.push(custom);
+            } else if let Some(opt) = q.options.get(cursor).or_else(|| q.options.first()) {
+                vals.push(morpheus_runtime::advisor::sanitize_single_line(
+                    &opt.label,
+                    MAX_ASK_USER_LABEL_CHARS,
+                ));
+            }
+            answers.insert(q.id.clone(), vals);
+        }
+        morpheus_runtime::AskUserAnswer {
+            answers,
+            cancelled: false,
+            headless_fallback: false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3936,6 +4092,8 @@ struct TuiPrefs {
     #[serde(default)]
     auto_failover: Option<bool>,
     #[serde(default)]
+    terminal_notifications: Option<bool>,
+    #[serde(default)]
     mouse_capture: Option<bool>,
     /// True only once the user has explicitly chosen a mouse-capture mode.
     /// Older builds persisted `mouse_capture: false` before capture was on by
@@ -4650,6 +4808,8 @@ struct UiHitMap {
     orchestrator_strip_agents_pill: Option<Rect>,
     top_bar_team_pill: Option<Rect>,
     top_bar_auth_pill: Option<Rect>,
+    top_bar_git_pill: Option<Rect>,
+    top_bar_inbox_pill: Option<Rect>,
 }
 
 const MAX_PROMPT_HISTORY: usize = 500;
@@ -4726,6 +4886,9 @@ struct MetaRefreshResult {
     adapter_tier: Option<AdapterTier>,
     mark: Option<MarkState>,
     inspector: Option<InspectorSnapshot>,
+    git_head: Option<morpheus_runtime::GitHeadFast>,
+    git_dirty: Option<morpheus_runtime::GitDirtySummary>,
+    worktrees: Option<Vec<morpheus_runtime::WorktreeInfo>>,
 }
 
 /// The prompt currently in flight, so quota failover re-dispatches the same
@@ -4769,6 +4932,7 @@ struct TuiState {
     naked_archive: bool,
     show_hints: bool,
     auto_failover: bool,
+    terminal_notifications: bool,
     mouse_capture: bool,
     mouse_capture_explicit: bool,
     permission: PermissionPosture,
@@ -4779,6 +4943,20 @@ struct TuiState {
     failover_tried: Vec<String>,
     /// Active `/goal <objective>` verification gate for built-in turns.
     goal_mode: Option<String>,
+    /// Active `--hashlines` / `/hashlines` toggle for built-in `read`/`search`.
+    hashlines: bool,
+    /// Active `/advisor` opt-in shadow watcher toggle for built-in turns.
+    advisor_enabled: bool,
+    /// Active `--lsp` / `/lsp` opt-in lazy post-edit stdio LSP diagnostics toggle.
+    lsp_enabled: bool,
+    /// Shared session-scoped lazy LSP manager (torn down on `/lsp off`, `/new`, or TUI exit).
+    lsp_manager: Option<Arc<morpheus_runtime::LazyLspManager>>,
+    /// Line-pinned diff review annotations shared between `/annotate` and `/gitview`.
+    diff_annotations: Vec<DiffAnnotation>,
+    /// One-shot read-only enforcement for `/review` turns.
+    pending_review_read_only: bool,
+    /// True while the currently active worker turn is a read-only `/review` turn.
+    active_turn_is_review: bool,
     /// Active `--sandbox` posture (`off`, `auto`, `strict`) for built-in `bash`.
     sandbox_mode: SandboxMode,
     /// Cached host OS sandbox probe (`bwrap` / `sandbox-exec` / `unsupported`).
@@ -4813,7 +4991,14 @@ struct TuiState {
     voice_overlay: Option<VoiceOverlay>,
     stash_modal: Option<StashModal>,
     gitview_modal: Option<GitViewModal>,
+    palette_modal: Option<CommandPaletteModal>,
+    inbox_modal: Option<InboxModal>,
+    tab_triage: TabTriageMeta,
+    git_head_fast: Option<morpheus_runtime::GitHeadFast>,
+    git_dirty: Option<morpheus_runtime::GitDirtySummary>,
+    cached_worktrees: Vec<morpheus_runtime::WorktreeInfo>,
     approval_modal: Option<ApprovalModal>,
+    ask_user_modal: Option<AskUserModal>,
     auth_modal: Option<AuthModal>,
     team_modal: Option<TeamModal>,
     /// Diagnostic issue review pane (`/bug`, `/git_issue`).
@@ -5248,6 +5433,7 @@ impl TuiState {
         let naked_archive = prefs.naked_archive.unwrap_or(false);
         let show_hints = prefs.show_hints.unwrap_or(true);
         let auto_failover = prefs.auto_failover.unwrap_or(false);
+        let terminal_notifications = prefs.terminal_notifications.unwrap_or(true);
         let mouse_capture = prefs.mouse_capture_enabled();
         let mouse_capture_explicit = prefs.mouse_capture_explicit;
         let permission = app
@@ -5400,6 +5586,7 @@ impl TuiState {
             naked_archive,
             show_hints,
             auto_failover,
+            terminal_notifications,
             mouse_capture,
             mouse_capture_explicit,
             permission,
@@ -5407,6 +5594,13 @@ impl TuiState {
             failover_banner: None,
             failover_tried: Vec::new(),
             goal_mode: None,
+            hashlines: app.hashlines,
+            advisor_enabled: false,
+            lsp_enabled: app.lsp && morpheus_runtime::is_workspace_trusted(&app.dir),
+            lsp_manager: None,
+            diff_annotations: Vec::new(),
+            pending_review_read_only: false,
+            active_turn_is_review: false,
             sandbox_mode: crate::cli::effective_sandbox_mode(),
             sandbox_probe: SandboxProbe::detect(),
             harness_commands,
@@ -5432,7 +5626,14 @@ impl TuiState {
             voice_overlay: None,
             stash_modal: None,
             gitview_modal: None,
+            palette_modal: None,
+            inbox_modal: None,
+            tab_triage: TabTriageMeta::default(),
+            git_head_fast: morpheus_runtime::read_git_head_fast(&app.dir),
+            git_dirty: None,
+            cached_worktrees: Vec::new(),
             approval_modal: None,
+            ask_user_modal: None,
             auth_modal: None,
             team_modal: None,
             report_pane: None,
@@ -5529,7 +5730,7 @@ impl TuiState {
             next_turn_id: 0,
             input: restored_draft.text.clone(),
             slash_selection: 0,
-            cursor: restored_draft.text.chars().count(),
+            cursor: restored_draft.text.len(),
             composer_scroll: 0,
             composer_wrap_width: 76,
             desired_col: None,
@@ -5871,6 +6072,14 @@ impl TuiState {
     }
 
     fn refresh_meta(&mut self) {
+        self.refresh_meta_inner(false);
+    }
+
+    fn refresh_meta_with_git(&mut self) {
+        self.refresh_meta_inner(true);
+    }
+
+    fn refresh_meta_inner(&mut self, query_git_subprocesses: bool) {
         self.meta_gen = self.meta_gen.wrapping_add(1);
         let gen = self.meta_gen;
         let tx = self.meta_tx.clone();
@@ -5885,6 +6094,15 @@ impl TuiState {
         let show_inspector = self.show_inspector;
         let model_catalog = self.model_catalog.clone();
         std::thread::spawn(move || {
+            let git_head = morpheus_runtime::read_git_head_fast(&dir);
+            let (git_dirty, worktrees) = if query_git_subprocesses || show_inspector {
+                (
+                    morpheus_runtime::summarize_git_dirty(&dir),
+                    morpheus_runtime::list_worktrees(&dir).ok(),
+                )
+            } else {
+                (None, None)
+            };
             let Ok(engine) =
                 MorpheusEngine::open_with_profile(&dir, &state_dir, &memory_profile, &host, &tab)
             else {
@@ -5953,6 +6171,9 @@ impl TuiState {
                 adapter_tier,
                 mark,
                 inspector,
+                git_head,
+                git_dirty,
+                worktrees,
             });
         });
     }
@@ -5985,6 +6206,19 @@ impl TuiState {
         }
         if let Some(inspector) = res.inspector {
             self.inspector = inspector;
+        }
+        self.git_head_fast = res.git_head;
+        if let Some(dirty) = res.git_dirty {
+            self.git_dirty = Some(dirty);
+        }
+        if let Some(wts) = res.worktrees {
+            self.cached_worktrees = wts;
+            if self.inbox_modal.is_some() {
+                let refreshed = self.build_inbox_items();
+                if let Some(inbox) = self.inbox_modal.as_mut() {
+                    inbox.set_items(refreshed);
+                }
+            }
         }
         true
     }
@@ -6282,6 +6516,11 @@ impl TuiState {
         self.last_prompt_images.clear();
         self.queued_prompts.clear();
         self.pending_compact = None;
+        self.hashlines = false;
+        self.diff_annotations.clear();
+        if let Some(gv) = self.gitview_modal.as_mut() {
+            gv.annotations.clear();
+        }
     }
 
     fn clear_undelivered_handoff(&mut self) -> bool {
@@ -6352,6 +6591,7 @@ impl TuiState {
         // Drop the card first: the worker's reply channel closes and its
         // resolver answers `cancelled` instead of blocking forever.
         self.approval_modal = None;
+        self.ask_user_modal = None;
         let elapsed = self
             .busy_since
             .map(|t| t.elapsed().as_secs_f64())
@@ -6366,6 +6606,7 @@ impl TuiState {
             }
         }
         if preserve_partial
+            && !self.active_turn_is_review
             && (!partial_text.trim().is_empty()
                 || !partial_tools.is_empty()
                 || partial_thought.is_some())
@@ -6457,9 +6698,12 @@ impl TuiState {
         // The worker channel is being dropped before a completed reply was
         // observed: restore any in-flight handoff so the replacement or next
         // turn still delivers the resumed context.
-        self.restore_pending_handoff();
+        if !self.active_turn_is_review {
+            self.restore_pending_handoff();
+        }
 
         self.worker_rx = None;
+        self.active_turn_is_review = false;
         self.busy_since = None;
         self.live_status = None;
         self.plan_mode = PlanMode::Off;
@@ -6493,7 +6737,11 @@ impl TuiState {
                 .plan_thread
                 .as_ref()
                 .is_none_or(|handle| handle.is_finished());
-            if builtin_running && msg.images.is_empty() && self.steers().is_empty() {
+            if builtin_running
+                && !self.active_turn_is_review
+                && msg.images.is_empty()
+                && self.steers().is_empty()
+            {
                 self.steer_prompt(msg.display, msg.text, msg.images);
                 return;
             }
@@ -6581,6 +6829,16 @@ impl TuiState {
             self.toast_seen = None;
             self.failover_used_for_turn = false;
             self.dispatch_prompt_with_images(display, text, images);
+            return;
+        }
+        if self.active_turn_is_review {
+            self.queued_prompts.push_back(QueuedPrompt {
+                display,
+                text,
+                images,
+            });
+            self.role_toast = Some("review in progress · prompt queued".into());
+            self.toast_seen = None;
             return;
         }
         match morpheus_runtime::turn_machine::classify_busy_steer(
@@ -6958,6 +7216,7 @@ impl TuiState {
             naked_archive: Some(self.naked_archive),
             show_hints: Some(self.show_hints),
             auto_failover: Some(self.auto_failover),
+            terminal_notifications: Some(self.terminal_notifications),
             mouse_capture: Some(self.mouse_capture),
             mouse_capture_explicit: self.mouse_capture_explicit,
             permission: Some(self.permission.label().to_string()),
@@ -6990,7 +7249,7 @@ impl TuiState {
             .cloned()
             .unwrap_or_default();
         self.input = draft.text;
-        self.cursor = self.input.chars().count();
+        self.cursor = self.input.len();
         self.attached_images = draft.images;
         self.next_image_id = self
             .attached_images
@@ -7007,6 +7266,7 @@ impl TuiState {
 
     fn any_modal_open(&self) -> bool {
         self.approval_modal.is_some()
+            || self.ask_user_modal.is_some()
             || self.auth_modal.is_some()
             || self.model_picker.is_some()
             || self.team_modal.is_some()
@@ -7015,6 +7275,11 @@ impl TuiState {
             || self.settings_modal.is_some()
             || self.onboard_modal.is_some()
             || self.skills_modal.is_some()
+            || self.palette_modal.is_some()
+            || self.inbox_modal.is_some()
+            || self.gitview_modal.is_some()
+            || self.voice_overlay.is_some()
+            || self.stash_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
             || self.ask_overlay.is_some()
@@ -7027,7 +7292,7 @@ impl TuiState {
             busy: self.is_busy(),
             dry_run: self.dry_run,
             orchestrator: self.role == "orchestrator",
-            composer_empty: self.input.trim().is_empty(),
+            composer_empty: self.input.is_empty(),
         }
     }
 
@@ -7095,6 +7360,21 @@ impl TuiState {
                 self.open_ask_overlay(None);
                 true
             }
+            "app.palette" => {
+                self.open_command_palette("");
+                true
+            }
+            "app.inbox" => {
+                self.open_inbox_modal(InboxFilter::All);
+                true
+            }
+            "app.gitview" => {
+                self.gitview_modal = Some(GitViewModal::open_with_annotations(
+                    &self.dir,
+                    self.diff_annotations.clone(),
+                ));
+                true
+            }
             other => {
                 self.push_system(
                     "keybinding",
@@ -7133,12 +7413,743 @@ impl TuiState {
             || self.settings_modal.is_some()
             || self.onboard_modal.is_some()
             || self.skills_modal.is_some()
+            || self.palette_modal.is_some()
+            || self.inbox_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
             || self.ask_overlay.is_some();
         if !other_modal_open {
             self.agents_pane.auto_open();
         }
+    }
+
+    fn latest_assistant_preview(&self) -> String {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                EntryKind::Assistant { text, .. } | EntryKind::ReplayedAssistant { text, .. } => {
+                    let s = collapse_single_line(text, 96);
+                    (!s.is_empty()).then_some(s)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "turn completed".to_string())
+    }
+
+    fn on_turn_settled(&mut self) {
+        if self.approval_modal.is_some()
+            || self.pending_plan.is_some()
+            || self.failover_banner.is_some()
+        {
+            return;
+        }
+        let preview = self.latest_assistant_preview();
+        self.tab_triage.mark_settled(&preview, false);
+        self.git_head_fast = morpheus_runtime::read_git_head_fast(&self.dir);
+        self.refresh_meta_with_git();
+    }
+
+    /// Count background items in `(needs_you, working)` across saved branches,
+    /// sub-agents, and isolated-worktree `/ask` fix jobs (zero disk/subprocess I/O).
+    fn background_attention_counts(&self) -> (usize, usize) {
+        let mut needs_you = 0usize;
+        let mut working = 0usize;
+        for br in &self.branches {
+            match br.triage.status {
+                TabTriageStatus::NeedsYou => needs_you += 1,
+                TabTriageStatus::Working => working += 1,
+                _ => {}
+            }
+        }
+        for agent in &self.agents_pane.agents {
+            match &agent.state {
+                AgentRunState::Starting { .. } | AgentRunState::Running { .. } => working += 1,
+                AgentRunState::Done { is_error: true, .. } => needs_you += 1,
+                _ => {}
+            }
+        }
+        if let Some(job) = &self.ask_fix_job {
+            if job.is_running() {
+                working += 1;
+            } else {
+                needs_you += 1;
+            }
+        }
+        (needs_you, working)
+    }
+
+    fn open_command_palette(&mut self, initial_query: &str) {
+        if self.cached_worktrees.is_empty() {
+            self.refresh_meta_with_git();
+        }
+        let items = self.build_palette_items();
+        self.palette_modal = Some(CommandPaletteModal::open(items, initial_query));
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        let mut items = Vec::with_capacity(96);
+
+        if let Some(banner) = &self.failover_banner {
+            let cand = banner.selected();
+            items.push(PaletteItem {
+                category: PaletteCategory::Suggested,
+                priority: 1,
+                title: format!("Hotswap & retry on {}", cand.harness),
+                subtitle: "1-keystroke sealed handoff failover for active quota/429 error".into(),
+                shortcut: Some("Enter".into()),
+                keywords: "failover 429 quota hotswap retry swap".into(),
+                target: PaletteTarget::TriggerFailover,
+            });
+        }
+
+        if let Some(dirty) = self.git_dirty.and_then(|d| d.compact_badge()) {
+            items.push(PaletteItem {
+                category: PaletteCategory::Suggested,
+                priority: 2,
+                title: format!("Review Git changes ({dirty})"),
+                subtitle: "stage, unstage, word-diff, commit, or open in $EDITOR".into(),
+                shortcut: Some("Alt+G".into()),
+                keywords: "git diff commit stage review changes".into(),
+                target: PaletteTarget::RunKeyCommand("app.gitview"),
+            });
+        }
+
+        let (needs_you, bg_working) = self.background_attention_counts();
+        if needs_you > 0 || bg_working > 0 {
+            items.push(PaletteItem {
+                category: PaletteCategory::Suggested,
+                priority: 3,
+                title: format!(
+                    "Open Attention & Triage Inbox ({needs_you} needs you, {bg_working} active)"
+                ),
+                subtitle: "triage blocked approvals, sub-agents, branches, and worktrees".into(),
+                shortcut: Some("Alt+N".into()),
+                keywords: "inbox triage attention needs you working settled snoozed".into(),
+                target: PaletteTarget::RunKeyCommand("app.inbox"),
+            });
+        }
+
+        struct CuratedAction {
+            title: &'static str,
+            sub: &'static str,
+            sc: Option<&'static str>,
+            kw: &'static str,
+            target: PaletteTarget,
+            prio: u16,
+        }
+        // Curated top cockpit actions
+        let curated: &[CuratedAction] = &[
+            CuratedAction {
+                title: "Switch model or harness",
+                sub: "fuzzy-find across Claude, Codex, AGY, OpenCode, Pi, and local LLMs",
+                sc: Some("Ctrl+P"),
+                kw: "model swap harness switch provider llm",
+                target: PaletteTarget::RunKeyCommand("app.models"),
+                prio: 5,
+            },
+            CuratedAction {
+                title: "Open Git review drawer",
+                sub: "grouped status, word-level diff, stage/commit, branch log, $EDITOR",
+                sc: Some("Alt+G"),
+                kw: "git diff commit stage status log editor",
+                target: PaletteTarget::RunKeyCommand("app.gitview"),
+                prio: 6,
+            },
+            CuratedAction {
+                title: "Open Attention & Triage Inbox",
+                sub: "triage tabs, branches, sub-agents, worktrees, and stash items",
+                sc: Some("Alt+N"),
+                kw: "inbox triage working settled snoozed needs you",
+                target: PaletteTarget::RunKeyCommand("app.inbox"),
+                prio: 7,
+            },
+            CuratedAction {
+                title: "Configure orchestrator team",
+                sub: "assign implementer and reviewer harnesses/models",
+                sc: Some("Ctrl+G"),
+                kw: "team orchestrator implementer reviewer multi-agent",
+                target: PaletteTarget::RunKeyCommand("app.team"),
+                prio: 8,
+            },
+            CuratedAction {
+                title: "Toggle X-Ray inspector drawer",
+                sub: "live policy grant, Sight ledger, Harness Tax, and prompt cache hits",
+                sc: Some("Ctrl+I"),
+                kw: "inspector xray ledger grant cache tax tokens",
+                target: PaletteTarget::RunKeyCommand("app.inspector"),
+                prio: 9,
+            },
+            CuratedAction {
+                title: "Browse & pin Agent Skills",
+                sub: "interactive cross-harness skill picker and session pins",
+                sc: None,
+                kw: "skills browse pin claude codex agy",
+                target: PaletteTarget::SubmitSlash("/skills".into()),
+                prio: 10,
+            },
+            CuratedAction {
+                title: "Resume any conversation",
+                sub: "search sessions across Morpheus, Claude, Codex, AGY, Pi, Reasonix",
+                sc: None,
+                kw: "resume history sessions search load",
+                target: PaletteTarget::SubmitSlash("/resume".into()),
+                prio: 11,
+            },
+            CuratedAction {
+                title: "Open 4D Pentachoron voice overlay",
+                sub: "push-to-talk or tap-to-talk voice prompt and stash dispatch",
+                sc: Some("Ctrl+Space"),
+                kw: "voice speech microphone stt pentachoron",
+                target: PaletteTarget::RunKeyCommand("app.voice"),
+                prio: 12,
+            },
+            CuratedAction {
+                title: "Ask side-thread & bug-to-PR",
+                sub: "ephemeral read-only side-thread with isolated-worktree fix launcher",
+                sc: None,
+                kw: "ask side thread help bug fix worktree",
+                target: PaletteTarget::RunKeyCommand("app.ask"),
+                prio: 13,
+            },
+        ];
+        for action in curated {
+            items.push(PaletteItem {
+                category: PaletteCategory::Suggested,
+                priority: action.prio,
+                title: action.title.into(),
+                subtitle: action.sub.into(),
+                shortcut: action.sc.map(str::to_string),
+                keywords: action.kw.into(),
+                target: action.target.clone(),
+            });
+        }
+
+        // Tabs, branches, worktrees, and sub-agents
+        items.push(PaletteItem {
+            category: PaletteCategory::TabsAndGit,
+            priority: 20,
+            title: "New isolated Git worktree (/worktree new)".into(),
+            subtitle: "spin up a new branch morpheus/<name> in its own worktree".into(),
+            shortcut: None,
+            keywords: "worktree new create branch parallel git isolate".into(),
+            target: PaletteTarget::PrefillComposer("/worktree new ".into()),
+        });
+        items.push(PaletteItem {
+            category: PaletteCategory::TabsAndGit,
+            priority: 21,
+            title: "Fork conversation branch".into(),
+            subtitle: format!("branch active tab '{}' without losing history", self.tab),
+            shortcut: None,
+            keywords: "fork branch tab clone history".into(),
+            target: PaletteTarget::SubmitSlash("/fork".into()),
+        });
+        items.push(PaletteItem {
+            category: PaletteCategory::TabsAndGit,
+            priority: 22,
+            title: "Jump to next item needing attention".into(),
+            subtitle: "focus next blocked approval, failed worker, or unread branch".into(),
+            shortcut: None,
+            keywords: "next attention blocked inbox jump".into(),
+            target: PaletteTarget::SubmitSlash("/next".into()),
+        });
+
+        for br in &self.branches {
+            let preview = if br.triage.preview.is_empty() {
+                "saved conversation branch in /tree".to_string()
+            } else {
+                br.triage.preview.clone()
+            };
+            items.push(PaletteItem {
+                category: PaletteCategory::TabsAndGit,
+                priority: 24,
+                title: format!(
+                    "Switch branch: {} ({} {})",
+                    br.tab,
+                    br.triage.status.glyph(),
+                    br.triage.status.label()
+                ),
+                subtitle: preview,
+                shortcut: None,
+                keywords: format!("branch tab switch {}", br.tab),
+                target: PaletteTarget::SwitchBranch(br.tab.clone()),
+            });
+        }
+
+        for wt in &self.cached_worktrees {
+            if wt.path == self.dir {
+                continue;
+            }
+            let name = wt
+                .branch
+                .as_deref()
+                .unwrap_or(if wt.is_main { "main" } else { "detached" });
+            let switch_arg = if wt.is_main {
+                "main".to_string()
+            } else {
+                name.strip_prefix("morpheus/").unwrap_or(name).to_string()
+            };
+            items.push(PaletteItem {
+                category: PaletteCategory::TabsAndGit,
+                priority: 25,
+                title: format!("Switch worktree: {name}"),
+                subtitle: wt.path.display().to_string(),
+                shortcut: None,
+                keywords: format!("worktree switch git branch {name}"),
+                target: PaletteTarget::SwitchWorktree(switch_arg),
+            });
+        }
+
+        for (idx, agent) in self.agents_pane.agents.iter().enumerate() {
+            let label = if agent.role.is_empty() {
+                agent.id.as_str()
+            } else {
+                agent.role.as_str()
+            };
+            items.push(PaletteItem {
+                category: PaletteCategory::TabsAndGit,
+                priority: 26,
+                title: format!("Inspect sub-agent: {} ({})", label, agent.state.glyph()),
+                subtitle: collapse_single_line(&agent.task, 80),
+                shortcut: Some("Alt+A".into()),
+                keywords: format!("subagent worker agent {} {}", agent.id, agent.role),
+                target: PaletteTarget::FocusAgent(idx),
+            });
+        }
+
+        // All built-in slash commands
+        for (idx, &(cmd, desc)) in SLASH_COMMANDS.iter().enumerate() {
+            let target = if slash_requires_argument(cmd, desc) {
+                PaletteTarget::PrefillComposer(format!("{cmd} "))
+            } else {
+                PaletteTarget::SubmitSlash(cmd.to_string())
+            };
+            items.push(PaletteItem {
+                category: PaletteCategory::Commands,
+                priority: 40 + (idx as u16).min(50),
+                title: cmd.to_string(),
+                subtitle: desc.to_string(),
+                shortcut: slash_shortcut_hint(cmd).map(str::to_string),
+                keywords: format!("{} {}", cmd.trim_start_matches('/'), desc),
+                target,
+            });
+        }
+
+        // Custom project commands
+        for custom in &self.custom_commands {
+            let slash = format!("/{}", custom.name);
+            let desc = if custom.description.trim().is_empty() {
+                "project prompt command".into()
+            } else {
+                custom.description.clone()
+            };
+            let target = if custom.argument_hint.is_some() {
+                PaletteTarget::PrefillComposer(format!("{slash} "))
+            } else {
+                PaletteTarget::SubmitSlash(slash.clone())
+            };
+            items.push(PaletteItem {
+                category: PaletteCategory::Commands,
+                priority: 65,
+                title: slash,
+                subtitle: desc.clone(),
+                shortcut: None,
+                keywords: format!("custom project command {} {}", custom.name, desc),
+                target,
+            });
+        }
+
+        // Discovered Agent Skills
+        for skill in self.cached_skills.skills() {
+            if skill.disable_slash_command {
+                continue;
+            }
+            let pinned = self.pinned_skills.iter().any(|s| s == &skill.name);
+            let pin_tag = if pinned { " [pinned]" } else { "" };
+            let slash = format!("/{}", skill.name);
+            items.push(PaletteItem {
+                category: PaletteCategory::Skills,
+                priority: if pinned { 75 } else { 85 },
+                title: format!("{slash}{pin_tag}"),
+                subtitle: skill.description.clone(),
+                shortcut: None,
+                keywords: format!("skill {} {}", skill.name, skill.description),
+                target: PaletteTarget::PrefillComposer(format!("{slash} ")),
+            });
+        }
+
+        items
+    }
+
+    fn execute_palette_target(&mut self, target: PaletteTarget) {
+        match target {
+            PaletteTarget::RunKeyCommand(cmd) => {
+                let _ = self.run_keybinding(cmd);
+            }
+            PaletteTarget::SubmitSlash(cmd) => {
+                let stripped = cmd.trim().trim_start_matches('/').to_string();
+                self.handle_slash(&stripped);
+            }
+            PaletteTarget::PrefillComposer(prefix) => {
+                self.input = prefix;
+                self.cursor = self.input.len();
+                self.composer_scroll = 0;
+                self.slash_selection = 0;
+            }
+            PaletteTarget::SwitchBranch(tab_name) => {
+                if let Some(pos) = self.branches.iter().position(|b| b.tab == tab_name) {
+                    switch_tree_branch(self, pos);
+                    self.role_toast = Some(format!("switched to branch {}", self.tab));
+                }
+            }
+            PaletteTarget::SwitchWorktree(wt_arg) => {
+                self.handle_worktree(&["switch", &wt_arg]);
+                self.git_head_fast = morpheus_runtime::read_git_head_fast(&self.dir);
+                self.refresh_meta_with_git();
+            }
+            PaletteTarget::FocusAgent(index) => {
+                if index < self.agents_pane.agents.len() {
+                    self.agents_pane.selected = index;
+                    self.agents_pane.open_manual();
+                }
+            }
+            PaletteTarget::TriggerFailover => {
+                let action = self
+                    .failover_banner
+                    .as_mut()
+                    .map(|b| b.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true))
+                    .unwrap_or(FailoverBannerAction::None);
+                if let FailoverBannerAction::HotswapAndRetry(req) = action {
+                    self.execute_failover_hotswap(
+                        &req.failed_harness,
+                        &req.target,
+                        req.reason,
+                        req.prompt,
+                        req.internal,
+                        req.images,
+                    );
+                }
+            }
+        }
+    }
+
+    fn open_inbox_modal(&mut self, filter: InboxFilter) {
+        self.refresh_meta_with_git();
+        let items = self.build_inbox_items();
+        self.inbox_modal = Some(InboxModal::open(items, filter));
+    }
+
+    fn build_inbox_items(&self) -> Vec<InboxItem> {
+        let mut items = Vec::new();
+
+        // 1. Active tab
+        let active_status = if self.approval_modal.is_some()
+            || self.pending_plan.is_some()
+            || self.failover_banner.is_some()
+        {
+            TabTriageStatus::NeedsYou
+        } else if self.is_busy() {
+            TabTriageStatus::Working
+        } else {
+            self.tab_triage.status
+        };
+
+        let active_detail = if self.approval_modal.is_some() {
+            "Approval card waiting on your decision".to_string()
+        } else if self.pending_plan.is_some() {
+            "Orchestrator plan ready for review".to_string()
+        } else if let Some(banner) = &self.failover_banner {
+            format!(
+                "Quota/429 failover ready -> press Enter for {}",
+                banner.selected().harness
+            )
+        } else if self.is_busy() {
+            self.live_status
+                .clone()
+                .unwrap_or_else(|| format!("streaming on {} ({})", self.harness, self.model))
+        } else if !self.tab_triage.preview.is_empty() {
+            self.tab_triage.preview.clone()
+        } else {
+            let branch_note = self
+                .git_head_fast
+                .as_ref()
+                .map(|g| format!("⎇ {}", g.branch))
+                .unwrap_or_else(|| "no git repo".into());
+            format!("{} · {} · {branch_note}", self.harness, self.model)
+        };
+
+        items.push(InboxItem {
+            status: active_status,
+            kind_badge: "CURRENT",
+            title: format!("{} ({})", self.tab, self.role),
+            detail: active_detail,
+            unread: self.tab_triage.unread,
+            target: InboxTarget::FocusActiveTab,
+        });
+
+        // 2. Background `/ask` isolated-worktree bug-fix worker
+        if let Some(job) = &self.ask_fix_job {
+            let running = job.is_running();
+            items.push(InboxItem {
+                status: if running {
+                    TabTriageStatus::Working
+                } else {
+                    TabTriageStatus::NeedsYou
+                },
+                kind_badge: "ASK-FIX",
+                title: job.proposal.title.clone(),
+                detail: job.status_line.clone(),
+                unread: !running,
+                target: InboxTarget::OpenAskOverlay,
+            });
+        }
+
+        // 3. Sub-agents in `AgentsPane`
+        for (idx, agent) in self.agents_pane.agents.iter().enumerate() {
+            let (status, unread) = match &agent.state {
+                AgentRunState::Starting { .. } | AgentRunState::Running { .. } => {
+                    (TabTriageStatus::Working, false)
+                }
+                AgentRunState::Pending => (TabTriageStatus::Active, false),
+                AgentRunState::Done { is_error: true, .. } => (TabTriageStatus::NeedsYou, true),
+                AgentRunState::Done {
+                    is_error: false, ..
+                } => (TabTriageStatus::Settled, false),
+                AgentRunState::Skipped { .. } => (TabTriageStatus::Snoozed, false),
+            };
+            let label = if agent.role.is_empty() {
+                agent.id.clone()
+            } else {
+                format!("{} · {}", agent.role, agent.id)
+            };
+            items.push(InboxItem {
+                status,
+                kind_badge: "AGENT",
+                title: format!("{label} ({})", agent.harness),
+                detail: agent.activity(),
+                unread,
+                target: InboxTarget::OpenAgentsPane { index: idx },
+            });
+        }
+
+        // 4. Saved `/fork` and `/tree` branches
+        for br in &self.branches {
+            let preview = if !br.triage.preview.is_empty() {
+                br.triage.preview.clone()
+            } else {
+                br.entries
+                    .iter()
+                    .rev()
+                    .find_map(|e| match e {
+                        EntryKind::Assistant { text, .. }
+                        | EntryKind::ReplayedAssistant { text, .. }
+                        | EntryKind::User { text, .. }
+                        | EntryKind::ReplayedUser { text, .. } => {
+                            let s = collapse_single_line(text, 80);
+                            (!s.is_empty()).then_some(s)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "saved conversation branch".into())
+            };
+            items.push(InboxItem {
+                status: br.triage.status,
+                kind_badge: "BRANCH",
+                title: br.tab.clone(),
+                detail: preview,
+                unread: br.triage.unread,
+                target: InboxTarget::SwitchBranch {
+                    tab: br.tab.clone(),
+                },
+            });
+        }
+
+        // 5. Cached Git worktrees
+        for wt in &self.cached_worktrees {
+            if wt.path == self.dir {
+                continue;
+            }
+            let branch = wt.branch.clone().unwrap_or_else(|| {
+                if wt.is_main {
+                    "main".into()
+                } else {
+                    "detached".into()
+                }
+            });
+            let switch_name = if wt.is_main {
+                "main".to_string()
+            } else {
+                branch
+                    .strip_prefix("morpheus/")
+                    .unwrap_or(&branch)
+                    .to_string()
+            };
+            items.push(InboxItem {
+                status: TabTriageStatus::Active,
+                kind_badge: "WORKTREE",
+                title: format!("⎇ {branch}"),
+                detail: wt.path.display().to_string(),
+                unread: false,
+                target: InboxTarget::SwitchWorktree {
+                    name: switch_name,
+                    path: wt.path.clone(),
+                },
+            });
+        }
+
+        // 6. Durable workspace stash items (if stash DB exists; fast SQLite query only when Inbox opens)
+        if let Ok(store) = morpheus_runtime::StashStore::open_default() {
+            if let Ok(stash_items) = store.list(&morpheus_runtime::StashFilter {
+                repo: Some(self.dir.clone()),
+                include_terminal: false,
+                limit: Some(12),
+            }) {
+                for item in stash_items {
+                    let is_claimed = item.claimed_by_pid.is_some();
+                    items.push(InboxItem {
+                        status: if is_claimed {
+                            TabTriageStatus::Working
+                        } else {
+                            TabTriageStatus::Snoozed
+                        },
+                        kind_badge: "STASH",
+                        title: collapse_single_line(&item.cleaned_text, 64),
+                        detail: if is_claimed {
+                            "running headless worker".into()
+                        } else {
+                            "stashed prompt · Enter to open Stash drawer".into()
+                        },
+                        unread: false,
+                        target: InboxTarget::OpenStash,
+                    });
+                }
+            }
+        }
+
+        items.sort_by_key(|item| (item.status.rank(), !item.unread));
+        items
+    }
+
+    fn activate_inbox_target(&mut self, target: InboxTarget) {
+        match target {
+            InboxTarget::FocusActiveTab => {
+                self.tab_triage.unread = false;
+            }
+            InboxTarget::SwitchBranch { tab } => {
+                if let Some(pos) = self.branches.iter().position(|b| b.tab == tab) {
+                    switch_tree_branch(self, pos);
+                    self.role_toast = Some(format!("switched to branch {}", self.tab));
+                }
+            }
+            InboxTarget::OpenAgentsPane { index } => {
+                if index < self.agents_pane.agents.len() {
+                    self.agents_pane.selected = index;
+                    self.agents_pane.open_manual();
+                }
+            }
+            InboxTarget::OpenAskOverlay => {
+                self.open_ask_overlay(None);
+            }
+            InboxTarget::SwitchWorktree { name, .. } => {
+                self.handle_worktree(&["switch", &name]);
+                self.git_head_fast = morpheus_runtime::read_git_head_fast(&self.dir);
+                self.refresh_meta_with_git();
+            }
+            InboxTarget::OpenStash => {
+                self.stash_modal = Some(StashModal::open(&self.dir));
+            }
+        }
+    }
+
+    fn toggle_inbox_target_settle(&mut self, target: &InboxTarget) {
+        match target {
+            InboxTarget::FocusActiveTab if !self.is_busy() => {
+                if self.tab_triage.status == TabTriageStatus::Settled {
+                    self.tab_triage.wake();
+                } else {
+                    let preview = self.latest_assistant_preview();
+                    self.tab_triage.mark_settled(&preview, false);
+                }
+            }
+            InboxTarget::SwitchBranch { tab } => {
+                if let Some(br) = self.branches.iter_mut().find(|b| &b.tab == tab) {
+                    if br.triage.status == TabTriageStatus::Settled {
+                        br.triage.wake();
+                    } else {
+                        let prev = br.triage.preview.clone();
+                        br.triage.mark_settled(&prev, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_inbox_target_snooze(&mut self, target: &InboxTarget) {
+        match target {
+            InboxTarget::FocusActiveTab if !self.is_busy() => {
+                if self.tab_triage.status == TabTriageStatus::Snoozed {
+                    self.tab_triage.wake();
+                } else {
+                    self.tab_triage.mark_snoozed(None);
+                }
+            }
+            InboxTarget::SwitchBranch { tab } => {
+                if let Some(br) = self.branches.iter_mut().find(|b| &b.tab == tab) {
+                    if br.triage.status == TabTriageStatus::Snoozed {
+                        br.triage.wake();
+                    } else {
+                        br.triage.mark_snoozed(None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn jump_next_attention_item(&mut self) {
+        if self.approval_modal.is_some()
+            || self.pending_plan.is_some()
+            || self.failover_banner.is_some()
+        {
+            self.role_toast = Some("active tab already has an item waiting on you".into());
+            return;
+        }
+        if let Some((idx, _)) = self
+            .agents_pane
+            .agents
+            .iter()
+            .enumerate()
+            .find(|(_, a)| matches!(a.state, AgentRunState::Done { is_error: true, .. }))
+        {
+            self.agents_pane.selected = idx;
+            self.agents_pane.open_manual();
+            return;
+        }
+        if self.ask_fix_job.as_ref().is_some_and(|j| !j.is_running()) {
+            self.open_ask_overlay(None);
+            return;
+        }
+        if let Some(pos) = self.branches.iter().position(|b| {
+            b.triage.status == TabTriageStatus::NeedsYou
+                || (b.triage.status == TabTriageStatus::Settled && b.triage.unread)
+        }) {
+            switch_tree_branch(self, pos);
+            self.role_toast = Some(format!("jumped to attention branch {}", self.tab));
+            return;
+        }
+        if let Some((idx, _)) = self.agents_pane.agents.iter().enumerate().find(|(_, a)| {
+            matches!(
+                a.state,
+                AgentRunState::Starting { .. } | AgentRunState::Running { .. }
+            )
+        }) {
+            self.agents_pane.selected = idx;
+            self.agents_pane.open_manual();
+            return;
+        }
+        self.role_toast =
+            Some("all clear · nothing waiting on your input (Alt+N for inbox)".into());
     }
 
     /// Queue an operator steer for the selected sub-agent. The shared mailbox
@@ -7671,6 +8682,9 @@ impl TuiState {
         internal: bool,
         images: Vec<AttachedImage>,
     ) -> bool {
+        if self.active_turn_is_review {
+            return false;
+        }
         if !self.prepare_failover_candidate_hotswap(failed_harness, target, reason) {
             return false;
         }
@@ -7683,6 +8697,9 @@ impl TuiState {
     }
 
     fn maybe_emit_failure_hint(&mut self, harness: &str, text: &str, footer_failed: bool) -> bool {
+        if self.active_turn_is_review {
+            return false;
+        }
         let http_status = extract_http_status(text);
         if let Some(reason) = detect_failover_trigger(text, http_status) {
             if matches!(
@@ -7806,11 +8823,7 @@ impl TuiState {
             // so the UI thread and replacement turns never stall on cold spawn.
             if let Ok(mut guard) = warm_acp.try_lock() {
                 let already_warm = guard.as_mut().is_some_and(|w| {
-                    w.harness == harness
-                        && w.model == model
-                        && w.permission == permission
-                        && w.auth_epoch == spawn_epoch
-                        && w.session.is_alive()
+                    prewarm_should_preserve_existing(w, &harness, &model, permission, spawn_epoch)
                 });
                 if already_warm {
                     return;
@@ -7842,11 +8855,7 @@ impl TuiState {
             }
             if let Ok(mut guard) = warm_acp.lock() {
                 let already_warm = guard.as_mut().is_some_and(|w| {
-                    w.harness == harness
-                        && w.model == model
-                        && w.permission == permission
-                        && w.auth_epoch == spawn_epoch
-                        && w.session.is_alive()
+                    prewarm_should_preserve_existing(w, &harness, &model, permission, spawn_epoch)
                 });
                 if !already_warm
                     && warm_acp_gen.load(Ordering::Acquire) == my_gen
@@ -9267,13 +10276,15 @@ impl TuiState {
                                 {
                                     let partial = std::mem::take(&mut self.live_text);
                                     let tools = std::mem::take(&mut self.live_tools);
-                                    pivoted_partials.push(EntryKind::Assistant {
-                                        harness: self.harness.clone(),
-                                        text: partial,
-                                        tools,
-                                        footer: "steered · pivoted mid-stream".into(),
-                                        thought: None,
-                                    });
+                                    if !self.active_turn_is_review {
+                                        pivoted_partials.push(EntryKind::Assistant {
+                                            harness: self.harness.clone(),
+                                            text: partial,
+                                            tools,
+                                            footer: "steered · pivoted mid-stream".into(),
+                                            thought: None,
+                                        });
+                                    }
                                     self.live_text_version = self.live_text_version.wrapping_add(1);
                                 }
                                 self.live_status = Some(if preempted_stream {
@@ -9301,6 +10312,27 @@ impl TuiState {
                                         decision.saved_tokens
                                     ));
                                 }
+                            }
+                            BuiltinEvent::TtsrTriggered {
+                                turn,
+                                rule_path,
+                                pattern,
+                                ..
+                            } => {
+                                self.live_text.clear();
+                                self.live_text_version = self.live_text_version.wrapping_add(1);
+                                self.live_thought.clear();
+                                self.live_thought_version =
+                                    self.live_thought_version.wrapping_add(1);
+                                self.cached_thought_key = (self.live_thought_version, 0);
+                                self.cached_thought_tail.clear();
+                                self.live_thought_chars = 0;
+                                self.live_stream_chars = 0;
+                                self.live_phase_thought = false;
+                                self.live_status =
+                                    Some(format!("turn {turn} · TTSR rewound ({rule_path})"));
+                                self.role_toast =
+                                    Some(format!("TTSR rule {rule_path} triggered (`{pattern}`)"));
                             }
                         }
                     }
@@ -9417,6 +10449,12 @@ impl TuiState {
                         });
                         changed = true;
                     }
+                    Ok(WorkerMsg::AskUser { request, reply }) => {
+                        self.live_status = Some("waiting for your answer".into());
+                        self.live_last_event_at = Some(Instant::now());
+                        self.ask_user_modal = Some(AskUserModal::new(request, Some(reply)));
+                        changed = true;
+                    }
                     Ok(WorkerMsg::DispatchEvent(event)) => {
                         let started = matches!(event, DispatchEvent::Started { .. });
                         self.live_last_event_at = Some(Instant::now());
@@ -9513,6 +10551,7 @@ impl TuiState {
                 .clear();
             self.worker_rx = None;
             self.in_flight_turn_role = None;
+            self.active_turn_is_review = false;
             self.busy_since = None;
             self.live_status = None;
             self.reset_live_stream();
@@ -9624,6 +10663,7 @@ impl TuiState {
             self.busy_since = None;
             self.live_status = None;
             self.approval_modal = None;
+            self.ask_user_modal = None;
             self.agents_pane.close_if_auto_opened();
             // Take the reasoning before the live buffers are cleared: the
             // finished turn must keep it, collapsed, in its entry.
@@ -9638,6 +10678,7 @@ impl TuiState {
                     }
                 }
             }
+            let turn_was_review = self.active_turn_is_review;
             let mut failovered = false;
             match result {
                 WorkerResult::Assistant {
@@ -9692,7 +10733,14 @@ impl TuiState {
                     } else {
                         None
                     };
-                    let display_text = if plan_summary.is_some() {
+                    let display_text = if turn_was_review {
+                        format_tui_review_verdict(&check_text).unwrap_or_else(|| {
+                            morpheus_runtime::sanitize_multiline_display(
+                                &check_text,
+                                morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                            )
+                        })
+                    } else if plan_summary.is_some() {
                         if decision::is_action(&check_text) {
                             String::new()
                         } else {
@@ -9703,16 +10751,26 @@ impl TuiState {
                     };
                     // A plan-only reply has no prose of its own: the card below
                     // is the whole message, so do not leave an empty bubble.
+                    // Ephemeral `/review` replies render as system report cards
+                    // so they never pollute `builtin_history` or handoffs.
                     let has_visible_reply =
                         !display_text.trim().is_empty() || !final_tools.is_empty();
                     if has_visible_reply {
-                        self.push_entry(EntryKind::Assistant {
-                            harness,
-                            text: display_text.clone(),
-                            tools: final_tools,
-                            footer,
-                            thought: turn_thought.clone(),
-                        });
+                        if turn_was_review {
+                            self.push_system(
+                                format!("review · {harness} · {footer}"),
+                                display_text.clone(),
+                                SystemTone::Accent,
+                            );
+                        } else {
+                            self.push_entry(EntryKind::Assistant {
+                                harness,
+                                text: display_text.clone(),
+                                tools: final_tools,
+                                footer,
+                                thought: turn_thought.clone(),
+                            });
+                        }
                     }
                     // The live card is not persisted, so keep a readable plan
                     // summary in the visual transcript instead of the raw JSON.
@@ -9724,8 +10782,11 @@ impl TuiState {
                         None => display_text.clone(),
                     };
                     if footer_failed {
-                        self.restore_pending_handoff();
-                    } else if !check_harness.starts_with("$ ")
+                        if !turn_was_review {
+                            self.restore_pending_handoff();
+                        }
+                    } else if !turn_was_review
+                        && !check_harness.starts_with("$ ")
                         && self.plan_inflight.as_ref().is_none_or(|p| !p.internal)
                     {
                         let delivered_handoff = self.pending_handoff.take();
@@ -9741,7 +10802,9 @@ impl TuiState {
                         self.mark_resumed_handoff_delivered();
                     }
                     if !check_harness.starts_with("$ ") {
-                        if !transcript_text.trim().is_empty() || !transcript_tools.is_empty() {
+                        if !turn_was_review
+                            && (!transcript_text.trim().is_empty() || !transcript_tools.is_empty())
+                        {
                             self.record_visual_transcript(
                                 PreviewRole::Assistant,
                                 Some(check_harness.clone()),
@@ -9759,7 +10822,10 @@ impl TuiState {
                         );
                     }
                     let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
-                    if was_final_answer
+                    if turn_was_review {
+                        // Read-only `/review` turns are strictly isolated from
+                        // the orchestrator plan protocol.
+                    } else if was_final_answer
                         && !failovered
                         && (footer_failed || check_text.trim().is_empty())
                     {
@@ -9858,8 +10924,10 @@ impl TuiState {
                 }
                 WorkerResult::AcpResume(result) => self.finish_acp_resume(result),
                 WorkerResult::DryRun { title, body } => {
-                    self.plan_mode = PlanMode::Off;
-                    self.restore_pending_handoff();
+                    if !turn_was_review {
+                        self.plan_mode = PlanMode::Off;
+                        self.restore_pending_handoff();
+                    }
                     self.push_system(title, body, SystemTone::Warning);
                 }
                 WorkerResult::Refused {
@@ -9875,9 +10943,12 @@ impl TuiState {
                         Some("tui"),
                         detail.clone(),
                     );
-                    let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
-                    self.plan_mode = PlanMode::Off;
-                    self.restore_pending_handoff();
+                    let was_final_answer =
+                        !turn_was_review && self.plan_mode == PlanMode::FinalAnswer;
+                    if !turn_was_review {
+                        self.plan_mode = PlanMode::Off;
+                        self.restore_pending_handoff();
+                    }
                     self.push_entry(EntryKind::Refusal {
                         reason: refusal_code(reason).to_string(),
                         detail,
@@ -9894,23 +10965,26 @@ impl TuiState {
                 }
                 WorkerResult::Error(err) => {
                     diagnostics::record_error("worker", Some("tui"), err.clone());
-                    let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
-                    self.plan_mode = PlanMode::Off;
-                    self.restore_pending_handoff();
-                    // If a warm ACP or Codex child died during the turn, the
-                    // worker dropped the warm slot; arm a fresh handoff so the
-                    // next turn's respawned `session/new` retains context.
-                    if self.resumed_context.is_none()
-                        && (is_acp_harness(&self.harness) || self.harness == "codex")
-                    {
-                        let slot_empty = if is_acp_harness(&self.harness) {
-                            self.warm_acp.try_lock().ok().is_some_and(|g| g.is_none())
-                        } else {
-                            self.warm_codex.try_lock().ok().is_some_and(|g| g.is_none())
-                        };
-                        if slot_empty {
-                            let harness = self.harness.clone();
-                            self.ensure_handoff_before_respawn(&harness, &harness);
+                    let was_final_answer =
+                        !turn_was_review && self.plan_mode == PlanMode::FinalAnswer;
+                    if !turn_was_review {
+                        self.plan_mode = PlanMode::Off;
+                        self.restore_pending_handoff();
+                        // If a warm ACP or Codex child died during the turn, the
+                        // worker dropped the warm slot; arm a fresh handoff so the
+                        // next turn's respawned `session/new` retains context.
+                        if self.resumed_context.is_none()
+                            && (is_acp_harness(&self.harness) || self.harness == "codex")
+                        {
+                            let slot_empty = if is_acp_harness(&self.harness) {
+                                self.warm_acp.try_lock().ok().is_some_and(|g| g.is_none())
+                            } else {
+                                self.warm_codex.try_lock().ok().is_some_and(|g| g.is_none())
+                            };
+                            if slot_empty {
+                                let harness = self.harness.clone();
+                                self.ensure_handoff_before_respawn(&harness, &harness);
+                            }
                         }
                     }
                     let check_err = err.clone();
@@ -9926,6 +11000,7 @@ impl TuiState {
                     failovered = self.maybe_emit_failure_hint(&active_harness, &check_err, true);
                 }
             }
+            self.active_turn_is_review = false;
             if self.show_inspector {
                 self.refresh_meta();
             }
@@ -9951,14 +11026,18 @@ impl TuiState {
             self.plan_cancel_requested = false;
             self.worker_rx = None;
             self.in_flight_turn_role = None;
+            let turn_was_review = std::mem::take(&mut self.active_turn_is_review);
             self.busy_since = None;
             self.live_status = None;
             self.plan_mode = PlanMode::Off;
             self.approval_modal = None;
+            self.ask_user_modal = None;
             self.agents_pane.close_if_auto_opened();
             self.reset_live_stream();
             self.live_tools.clear();
-            self.restore_pending_handoff();
+            if !turn_was_review {
+                self.restore_pending_handoff();
+            }
             if self.acp_resume.is_some() {
                 self.finish_acp_resume(Err("session/load worker stopped".into()));
             }
@@ -10480,6 +11559,9 @@ impl TuiState {
 
     fn switch_workspace_dir(&mut self, next_dir: PathBuf, next_tab: String) {
         self.stash_current_draft();
+        if let Some(mgr) = self.lsp_manager.take() {
+            mgr.shutdown();
+        }
         self.dir = next_dir;
         self.tab = next_tab;
         self.reset_pending_session_context();
@@ -10520,6 +11602,14 @@ impl TuiState {
                 Err(err) => self.push_system("worktree", err.to_string(), SystemTone::Error),
             },
             "new" | "add" | "create" => {
+                if self.is_busy() {
+                    self.push_system(
+                        "worktree",
+                        "another turn is already running; wait for it to finish or press Esc to cancel before creating/switching worktrees",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
                 let Some(name) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
                     self.push_system(
                         "usage: /worktree new <name> [base]",
@@ -10554,6 +11644,14 @@ impl TuiState {
                 }
             }
             "switch" | "use" | "cd" => {
+                if self.is_busy() {
+                    self.push_system(
+                        "worktree",
+                        "another turn is already running; wait for it to finish or press Esc to cancel before switching worktrees",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
                 let Some(target) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
                     self.push_system(
                         "usage: /worktree switch <name|main>",
@@ -10594,6 +11692,14 @@ impl TuiState {
                 }
             }
             "remove" | "rm" | "delete" => {
+                if self.is_busy() {
+                    self.push_system(
+                        "worktree",
+                        "another turn is already running; wait for it to finish or press Esc to cancel before removing worktrees",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
                 let Some(target) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
                     self.push_system(
                         "usage: /worktree remove <name> [--force]",
@@ -11195,11 +12301,17 @@ impl TuiState {
                 // append a duplicate `interrupted` transcript row.
                 flush_transcript_writes();
                 flush_persist_queue();
+                if let Some(mgr) = self.lsp_manager.take() {
+                    mgr.shutdown();
+                }
                 self.should_quit = true;
             }
             "new" => {
                 if self.is_busy() {
                     self.cancel_active_turn(false, "new session");
+                }
+                if let Some(mgr) = self.lsp_manager.take() {
+                    mgr.shutdown();
                 }
                 let raw_name = rest.join("-");
                 let next_tab = if raw_name.trim().is_empty() {
@@ -11213,6 +12325,7 @@ impl TuiState {
                 };
                 self.stash_current_draft();
                 self.tab = next_tab;
+                self.tab_triage = TabTriageMeta::default();
                 self.clear_entries();
                 self.reset_pending_session_context();
                 let _ = self.take_steers();
@@ -11362,9 +12475,11 @@ impl TuiState {
                     usage_ledger: std::mem::take(&mut self.usage_ledger),
                     context_usage: self.context_usage.take(),
                     last_handoff: self.last_handoff.take(),
+                    triage: self.tab_triage.clone(),
                 });
                 self.stash_current_draft();
                 self.tab = fork_tab;
+                self.tab_triage = TabTriageMeta::default();
                 if let Some(meta) = &mut self.resumed_meta {
                     if foreign_resumed || meta.session_label == format!("morpheus/{old_tab}") {
                         meta.session_label = format!("morpheus/{}", self.tab);
@@ -11407,7 +12522,58 @@ impl TuiState {
                 self.voice_overlay = Some(VoiceOverlay::open(&self.dir));
             }
             "gitview" | "git" => {
-                self.gitview_modal = Some(GitViewModal::open(&self.dir));
+                self.gitview_modal = Some(GitViewModal::open_with_annotations(
+                    &self.dir,
+                    self.diff_annotations.clone(),
+                ));
+            }
+            "palette" | "commands" => {
+                self.open_command_palette(&rest.join(" "));
+            }
+            "inbox" => {
+                let arg = rest.join(" ");
+                match InboxFilter::parse(&arg) {
+                    Some(filter) => self.open_inbox_modal(filter),
+                    None => self.push_system(
+                        "usage",
+                        "/inbox [all|needs-you|working|settled|snoozed]",
+                        SystemTone::Warning,
+                    ),
+                }
+            }
+            "settle" => {
+                if self.is_busy() {
+                    self.role_toast =
+                        Some("finish or cancel the running turn before settling".into());
+                } else if self.tab_triage.status == TabTriageStatus::Settled {
+                    self.tab_triage.wake();
+                    self.role_toast = Some(format!("tab {} returned to active", self.tab));
+                } else {
+                    let preview = self.latest_assistant_preview();
+                    self.tab_triage.mark_settled(&preview, false);
+                    self.role_toast = Some(format!("✓ tab {} marked settled", self.tab));
+                }
+            }
+            "snooze" => {
+                let note = rest.join(" ").trim().to_string();
+                let should_wake =
+                    matches!(note.to_ascii_lowercase().as_str(), "off" | "clear" | "wake")
+                        || (note.is_empty() && self.tab_triage.status == TabTriageStatus::Snoozed);
+                if should_wake {
+                    self.tab_triage.wake();
+                    self.role_toast = Some(format!("woke tab {}", self.tab));
+                } else {
+                    let opt_note = (!note.is_empty()).then_some(note);
+                    self.tab_triage.mark_snoozed(opt_note);
+                    self.role_toast = Some(format!("⏸ snoozed tab {}", self.tab));
+                }
+            }
+            "unsnooze" => {
+                self.tab_triage.wake();
+                self.role_toast = Some(format!("woke tab {}", self.tab));
+            }
+            "next" => {
+                self.jump_next_attention_item();
             }
             "stash" => {
                 let text = rest.join(" ").trim().to_string();
@@ -12085,12 +13251,16 @@ impl TuiState {
             }
             "undo" => {
                 self.handle_undo(&rest);
+                self.refresh_meta_with_git();
             }
             "rewind" => {
                 self.handle_rewind(&rest);
+                self.refresh_meta_with_git();
             }
             "worktree" | "wt" => {
                 self.handle_worktree(&rest);
+                self.git_head_fast = morpheus_runtime::read_git_head_fast(&self.dir);
+                self.refresh_meta_with_git();
             }
             "copy" => {
                 let last_reply = self.entries.iter().rev().find_map(|e| match e {
@@ -13005,6 +14175,349 @@ impl TuiState {
                     );
                 }
             }
+            "review" => {
+                if self.is_busy() {
+                    self.push_system(
+                        "review",
+                        "another turn is already running; wait for it to finish or press Esc to cancel before running /review",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let canonical_harness = adapter_for(&self.harness)
+                    .map(|s| s.name)
+                    .unwrap_or(self.harness.as_str());
+                if !is_builtin_harness(canonical_harness)
+                    && !morpheus_runtime::supports_native_read_only(canonical_harness)
+                {
+                    self.push_system(
+                        "review",
+                        format!(
+                            "/review requires enforced read-only mode, which harness `{canonical_harness}` does not support; switch to morpheus, claude, codex, opencode, or reasonix"
+                        ),
+                        SystemTone::Error,
+                    );
+                    return;
+                }
+                let raw_target = rest.join(" ");
+                match morpheus_runtime::ReviewTarget::parse(&raw_target) {
+                    Ok(target) => match morpheus_runtime::collect_review_diff(
+                        &self.dir,
+                        &target,
+                        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                    ) {
+                        Ok(bundle) if bundle.is_empty() => {
+                            let safe_label = morpheus_runtime::advisor::sanitize_single_line(
+                                &bundle.target_label,
+                                256,
+                            );
+                            self.push_system(
+                                "review",
+                                format!(
+                                    "target `{safe_label}` has no changes (working tree clean)"
+                                ),
+                                SystemTone::Success,
+                            );
+                        }
+                        Ok(bundle) => {
+                            let label = morpheus_runtime::advisor::sanitize_single_line(
+                                &bundle.target_label,
+                                256,
+                            );
+                            let file_count = bundle.files.len();
+                            let prompt = morpheus_runtime::build_review_prompt(&bundle);
+                            self.pending_review_read_only = true;
+                            self.dispatch_prompt_with_images(
+                                format!("/review {label} ({file_count} file(s), read-only P0-P3)"),
+                                prompt,
+                                Vec::new(),
+                            );
+                        }
+                        Err(err) => {
+                            self.push_system("review", err.to_string(), SystemTone::Error);
+                        }
+                    },
+                    Err(err) => {
+                        self.push_system("review", err.to_string(), SystemTone::Warning);
+                    }
+                }
+            }
+            "annotate" => match rest.first().copied() {
+                None | Some("list") => {
+                    if self.diff_annotations.is_empty() {
+                        self.push_system(
+                            "annotate",
+                            "no line-pinned annotations (use `/annotate <path:line> <note>` or press `a` in `/gitview`)",
+                            SystemTone::Accent,
+                        );
+                    } else {
+                        let body = self
+                            .diff_annotations
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| format!("{}. {}:{} — {}", i + 1, a.path, a.line, a.note))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.push_system(
+                            format!("annotate ({})", self.diff_annotations.len()),
+                            body,
+                            SystemTone::Accent,
+                        );
+                    }
+                }
+                Some("clear") => {
+                    let count = self.diff_annotations.len();
+                    self.diff_annotations.clear();
+                    self.push_system(
+                        "annotate",
+                        format!("cleared {count} annotation(s)"),
+                        SystemTone::Accent,
+                    );
+                }
+                Some("send") => {
+                    if self.is_busy() {
+                        self.push_system(
+                            "annotate",
+                            "another turn is already running; wait for it to finish before sending annotations",
+                            SystemTone::Warning,
+                        );
+                    } else if self.diff_annotations.is_empty() {
+                        self.push_system("annotate", "no annotations to send", SystemTone::Warning);
+                    } else {
+                        let prompt = format_annotations_prompt(&self.diff_annotations);
+                        self.input = prompt;
+                        self.cursor = self.input.len();
+                        self.push_system(
+                            "annotate",
+                            format!(
+                                "loaded {} annotation(s) into composer (press Enter to send)",
+                                self.diff_annotations.len()
+                            ),
+                            SystemTone::Success,
+                        );
+                    }
+                }
+                Some(loc) => {
+                    const MAX_DIFF_ANNOTATIONS: usize = 64;
+                    const MAX_ANNOTATION_NOTE_CHARS: usize = 512;
+                    if self.diff_annotations.len() >= MAX_DIFF_ANNOTATIONS {
+                        self.push_system(
+                            "annotate",
+                            format!(
+                                "annotation cap reached ({MAX_DIFF_ANNOTATIONS}); clear old annotations with `/annotate clear`"
+                            ),
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                    let raw_note = rest[1..].join(" ");
+                    let note = sanitize_annotation_text(&raw_note, MAX_ANNOTATION_NOTE_CHARS);
+                    let parsed = loc.rsplit_once(':').and_then(|(p, l)| {
+                        let path = p.trim();
+                        let line = l.trim().parse::<usize>().ok().filter(|&n| n > 0)?;
+                        validate_annotation_path_in_repo(&self.dir, path)
+                            .then(|| (path.to_string(), line))
+                    });
+                    match (parsed, note.is_empty()) {
+                        (Some((path, line)), false) => {
+                            self.diff_annotations.push(DiffAnnotation {
+                                path: path.clone(),
+                                line,
+                                note: note.clone(),
+                            });
+                            self.push_system(
+                                "annotate",
+                                format!("pinned note at {path}:{line}: {note}"),
+                                SystemTone::Success,
+                            );
+                        }
+                        _ => {
+                            self.push_system(
+                                "usage",
+                                "/annotate [list | clear | send | <relative-path:line> <note>]",
+                                SystemTone::Warning,
+                            );
+                        }
+                    }
+                }
+            },
+            "hashlines" => match rest.first().copied() {
+                Some("status") => {
+                    let state = if self.hashlines { "on" } else { "off" };
+                    self.push_system(
+                        "hashlines",
+                        format!(
+                            "hashlines is {state} (built-in `read`/`search` LINE#HASH| anchors)"
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
+                Some("on") => {
+                    self.hashlines = true;
+                    self.push_system(
+                        "hashlines on",
+                        "built-in `read`/`search` will emit LINE#HASH| anchors for subsequent turns",
+                        SystemTone::Success,
+                    );
+                }
+                Some("off") => {
+                    self.hashlines = false;
+                    self.push_system(
+                        "hashlines off",
+                        "built-in `read`/`search` restored to raw output for subsequent turns",
+                        SystemTone::Accent,
+                    );
+                }
+                None => {
+                    self.hashlines = !self.hashlines;
+                    if self.hashlines {
+                        self.push_system(
+                            "hashlines on",
+                            "built-in `read`/`search` will emit LINE#HASH| anchors for subsequent turns",
+                            SystemTone::Success,
+                        );
+                    } else {
+                        self.push_system(
+                            "hashlines off",
+                            "built-in `read`/`search` restored to raw output for subsequent turns",
+                            SystemTone::Accent,
+                        );
+                    }
+                }
+                _ => {
+                    self.push_system("usage", "/hashlines [on|off|status]", SystemTone::Warning);
+                }
+            },
+            "advisor" => match rest.first().copied() {
+                Some("status") => {
+                    let state = if self.advisor_enabled { "on" } else { "off" };
+                    self.push_system(
+                        "advisor",
+                        format!(
+                            "advisor is {state} (async shadow watcher on built-in turns; silent unless CONCERN/BLOCKER)"
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
+                Some("on") => {
+                    self.advisor_enabled = true;
+                    self.push_system(
+                        "advisor on",
+                        "async shadow advisor enabled for subsequent built-in turns",
+                        SystemTone::Success,
+                    );
+                }
+                Some("off") => {
+                    self.advisor_enabled = false;
+                    self.push_system(
+                        "advisor off",
+                        "async shadow advisor disabled (zero background calls)",
+                        SystemTone::Accent,
+                    );
+                }
+                None => {
+                    self.advisor_enabled = !self.advisor_enabled;
+                    if self.advisor_enabled {
+                        self.push_system(
+                            "advisor on",
+                            "async shadow advisor enabled for subsequent built-in turns",
+                            SystemTone::Success,
+                        );
+                    } else {
+                        self.push_system(
+                            "advisor off",
+                            "async shadow advisor disabled (zero background calls)",
+                            SystemTone::Accent,
+                        );
+                    }
+                }
+                _ => {
+                    self.push_system("usage", "/advisor [on|off|status]", SystemTone::Warning);
+                }
+            },
+            "lsp" => match rest.first().copied() {
+                Some("status") => {
+                    let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
+                    let state = if self.lsp_enabled && trusted {
+                        "on"
+                    } else if self.lsp_enabled {
+                        "blocked (untrusted workspace)"
+                    } else {
+                        "off"
+                    };
+                    self.push_system(
+                        "lsp",
+                        format!(
+                            "lsp is {state} (lazy post-edit stdio diagnostics on built-in `write`/`edit`)"
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
+                Some("on") => {
+                    if !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                        self.lsp_enabled = false;
+                        if let Some(mgr) = self.lsp_manager.take() {
+                            mgr.shutdown();
+                        }
+                        self.push_system(
+                            "lsp blocked",
+                            "workspace is untrusted; LSP servers will not be spawned until this workspace is trusted",
+                            SystemTone::Warning,
+                        );
+                    } else {
+                        self.lsp_enabled = true;
+                        self.push_system(
+                            "lsp on",
+                            "lazy post-edit stdio LSP diagnostics enabled (spawns only on first write/edit)",
+                            SystemTone::Success,
+                        );
+                    }
+                }
+                Some("off") => {
+                    self.lsp_enabled = false;
+                    if let Some(mgr) = self.lsp_manager.take() {
+                        mgr.shutdown();
+                    }
+                    self.push_system(
+                        "lsp off",
+                        "lazy post-edit stdio LSP diagnostics disabled and any active LSP servers stopped",
+                        SystemTone::Accent,
+                    );
+                }
+                None => {
+                    if !self.lsp_enabled && !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                        if let Some(mgr) = self.lsp_manager.take() {
+                            mgr.shutdown();
+                        }
+                        self.push_system(
+                            "lsp blocked",
+                            "workspace is untrusted; LSP servers will not be spawned until this workspace is trusted",
+                            SystemTone::Warning,
+                        );
+                    } else {
+                        self.lsp_enabled = !self.lsp_enabled;
+                        if self.lsp_enabled {
+                            self.push_system(
+                                "lsp on",
+                                "lazy post-edit stdio LSP diagnostics enabled (spawns only on first write/edit)",
+                                SystemTone::Success,
+                            );
+                        } else {
+                            if let Some(mgr) = self.lsp_manager.take() {
+                                mgr.shutdown();
+                            }
+                            self.push_system(
+                                "lsp off",
+                                "lazy post-edit stdio LSP diagnostics disabled and any active LSP servers stopped",
+                                SystemTone::Accent,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.push_system("usage", "/lsp [on|off|status]", SystemTone::Warning);
+                }
+            },
             "naked" => {
                 match rest.first().copied() {
                     Some("on") => {
@@ -14329,7 +15842,7 @@ impl TuiState {
     /// exits. `/quit` during a stream that already showed its answer must not
     /// drop the turn from the searchable transcript.
     fn checkpoint_inflight_turn(&self) {
-        if !self.is_busy() {
+        if !self.is_busy() || self.active_turn_is_review {
             return;
         }
         let text = self.live_text.trim();
@@ -16027,6 +17540,7 @@ impl TuiState {
             self.onboarding_seen = true;
             self.save_prefs();
         }
+        self.tab_triage.mark_working(&display);
         self.dispatch_prompt_with_images_inner(display, prompt, images, false);
     }
 
@@ -16044,13 +17558,16 @@ impl TuiState {
         images: &[AttachedImage],
         internal: bool,
     ) -> (Vec<Message>, String, Vec<String>) {
-        self.failover_banner = None;
-        // Quota failover must retry exactly this turn; internal turns keep
-        // their instructions instead of falling back to the user's prompt.
-        self.plan_inflight = Some(PlanInflight {
-            prompt: prompt.to_string(),
-            internal,
-        });
+        let review_turn = self.active_turn_is_review;
+        if !review_turn {
+            self.failover_banner = None;
+            // Quota failover must retry exactly this turn; internal turns keep
+            // their instructions instead of falling back to the user's prompt.
+            self.plan_inflight = Some(PlanInflight {
+                prompt: prompt.to_string(),
+                internal,
+            });
+        }
         let mut carry_delivered_in_prompt: Option<String> = None;
         let builtin_history = if !internal {
             // If the warm ACP or Codex child died unexpectedly (or the shared
@@ -16058,12 +17575,14 @@ impl TuiState {
             // worker will spawn a fresh session), queue a fresh sealed handoff
             // from the existing conversation entries BEFORE appending the new
             // user prompt.
-            if self.resumed_context.is_none() && self.warm_session_needs_respawn() {
+            if !review_turn && self.resumed_context.is_none() && self.warm_session_needs_respawn() {
                 let harness = self.harness.clone();
                 self.ensure_handoff_before_respawn(&harness, &harness);
             }
             let history = if is_builtin_harness(&self.harness) {
-                if self.resumed_context.is_some() {
+                if review_turn {
+                    Vec::new()
+                } else if self.resumed_context.is_some() {
                     self.pending_builtin_context = Some((
                         self.builtin_history_start,
                         self.builtin_delivered_context.clone(),
@@ -16089,52 +17608,64 @@ impl TuiState {
             // epoch differs from the current shared epoch (even if
             // `resumed_context` was already armed, e.g. by
             // `apply_resume_session`), after handoff generation above.
-            let current_epoch = self.current_auth_epoch(&self.harness);
-            if let Ok(mut guard) = self.cli_session.lock() {
-                if guard.as_ref().is_some_and(|(h, _, epoch)| {
-                    canonical_auth_harness(h) == canonical_auth_harness(&self.harness)
-                        && *epoch != current_epoch
-                }) {
-                    *guard = None;
+            // Ephemeral `/review` turns never clear `self.cli_session` so the
+            // next normal turn can still seal its `HandoffPacket`.
+            if !review_turn {
+                let current_epoch = self.current_auth_epoch(&self.harness);
+                if let Ok(mut guard) = self.cli_session.lock() {
+                    if guard.as_ref().is_some_and(|(h, _, epoch)| {
+                        canonical_auth_harness(h) == canonical_auth_harness(&self.harness)
+                            && *epoch != current_epoch
+                    }) {
+                        *guard = None;
+                    }
                 }
             }
-            self.last_prompt = Some(prompt.to_string());
-            self.last_prompt_images = images.to_vec();
-            // Sending consumes the draft for this tab; persist that immediately
-            // so a crash cannot resurrect a prompt the user already submitted.
-            if self.input.trim().is_empty() && self.attached_images.is_empty() {
-                self.drafts.remove(&draft_key(&self.dir, &self.tab));
-                self.save_prefs();
-            }
-            let transcript_text = if prompt.trim().is_empty() {
-                display.clone()
+            if !review_turn {
+                self.last_prompt = Some(prompt.to_string());
+                self.last_prompt_images = images.to_vec();
+                // Sending consumes the draft for this tab; persist that immediately
+                // so a crash cannot resurrect a prompt the user already submitted.
+                if self.input.trim().is_empty() && self.attached_images.is_empty() {
+                    self.drafts.remove(&draft_key(&self.dir, &self.tab));
+                    self.save_prefs();
+                }
+                let transcript_text = if prompt.trim().is_empty() {
+                    display.clone()
+                } else {
+                    prompt.to_string()
+                };
+                let expanded =
+                    (!prompt.trim().is_empty() && prompt != display).then(|| prompt.to_string());
+                self.record_visual_transcript(
+                    PreviewRole::User,
+                    None,
+                    None,
+                    transcript_text,
+                    Vec::new(),
+                    None,
+                    None,
+                );
+                self.push_entry(EntryKind::User {
+                    text: display,
+                    expanded,
+                });
             } else {
-                prompt.to_string()
-            };
-            let expanded =
-                (!prompt.trim().is_empty() && prompt != display).then(|| prompt.to_string());
-            self.record_visual_transcript(
-                PreviewRole::User,
-                None,
-                None,
-                transcript_text,
-                Vec::new(),
-                None,
-                None,
-            );
-            self.push_entry(EntryKind::User {
-                text: display,
-                expanded,
-            });
+                // Ephemeral `/review` turns never overwrite `last_prompt` and
+                // never push the 64 KiB review prompt into `EntryKind::User`
+                // so the next coding turn's `builtin_history` stays clean.
+                self.push_system("review", display, SystemTone::Accent);
+            }
             history
         } else {
             Vec::new()
         };
         let mut active_skills: Vec<String> = Vec::new();
         let mut effective_prompt = String::new();
-        if internal {
-            // Internal turns carry their own instructions and must not consume
-            // a queued skill or handoff meant for the next operator prompt.
+        if internal || review_turn {
+            // Internal and read-only `/review` turns carry their own
+            // instructions and must not consume a queued skill or pending
+            // handoff meant for the next operator prompt.
             effective_prompt.push_str(prompt);
         } else {
             let skill = self.pending_skill.take();
@@ -16196,10 +17727,12 @@ impl TuiState {
         images: Vec<AttachedImage>,
         internal: bool,
     ) {
+        let review_read_only = std::mem::take(&mut self.pending_review_read_only);
+        self.active_turn_is_review = review_read_only;
         let (builtin_history, mut effective_prompt, active_skills) =
             self.prepare_turn_wire_inputs(display, &prompt, &images, internal);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut dispatch_config = if self.role == "orchestrator" {
+        let mut dispatch_config = if !review_read_only && self.role == "orchestrator" {
             dispatch_config_for_team(
                 &self.orchestrator_team,
                 &self.cached_profiles,
@@ -16211,7 +17744,7 @@ impl TuiState {
         } else {
             DispatchConfig::default()
         };
-        if !internal {
+        if !internal && !review_read_only {
             // An external orchestrator has no `dispatch` tool, so every fresh
             // turn asks for a plan instead. The built-in harness and every
             // other role stay out of the plan protocol entirely.
@@ -16280,18 +17813,65 @@ impl TuiState {
         let memory_profile = self.memory_profile.clone();
         let host = self.host.clone();
         let tab = self.tab.clone();
-        let role = self.role.clone();
+        let role = if review_read_only {
+            "reviewer".to_string()
+        } else {
+            self.role.clone()
+        };
+        if review_read_only {
+            self.in_flight_turn_role = Some("reviewer".to_string());
+        }
         let harness = self.harness.clone();
         let model = self.model.clone();
         let model_tier = self.model_tier;
         let provider = self.provider.clone();
         let base_url = self.base_url.clone();
         let api_key_env = self.api_key_env.clone();
-        let freehand_override = self.freehand_override;
+        let freehand_override = if review_read_only {
+            Some(FreehandMode::Off)
+        } else {
+            self.freehand_override
+        };
         let thinking_level = self.thinking_level.clone();
-        let permission = self.permission;
+        let permission = if review_read_only {
+            PermissionPosture::Reject
+        } else {
+            self.permission
+        };
         let sandbox_mode = self.sandbox_mode;
-        let goal_mode = self.goal_mode.clone();
+        let goal_mode = if review_read_only {
+            None
+        } else {
+            self.goal_mode.clone()
+        };
+        let hashlines = if review_read_only {
+            false
+        } else {
+            self.hashlines
+        };
+        let advisor_enabled = self.advisor_enabled && !review_read_only;
+        let lsp_manager = if self.lsp_enabled
+            && !review_read_only
+            && morpheus_runtime::is_workspace_trusted(&self.dir)
+        {
+            let mgr = self.lsp_manager.get_or_insert_with(|| {
+                Arc::new(morpheus_runtime::LazyLspManager::new(
+                    &self.dir,
+                    morpheus_runtime::LspConfig {
+                        enabled: true,
+                        ..morpheus_runtime::LspConfig::default()
+                    },
+                ))
+            });
+            Some(Arc::clone(mgr))
+        } else {
+            if !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                if let Some(mgr) = self.lsp_manager.take() {
+                    mgr.shutdown();
+                }
+            }
+            None
+        };
         let dry_run = self.dry_run;
         // Option A: match built-in `morpheus` (`builtin_loop.rs`) by scoping
         // fuel per fresh operator-initiated prompt on interactive external CLIs,
@@ -16305,6 +17885,7 @@ impl TuiState {
         self.fuel = self.fuel.min(self.max_fuel);
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
+        let warm_acp_gen = Arc::clone(&self.warm_acp_gen);
         let warm_codex = Arc::clone(&self.warm_codex);
         let active_cancel = Arc::clone(&self.active_cancel);
         let steer_mailbox = Arc::clone(&self.steer_mailbox);
@@ -16337,8 +17918,12 @@ impl TuiState {
                 freehand_override,
                 thinking_level,
                 permission,
+                review_read_only,
                 sandbox_mode,
                 goal_mode,
+                hashlines,
+                advisor_enabled,
+                lsp_manager,
                 dry_run,
                 fuel,
                 dispatch_config,
@@ -16347,6 +17932,7 @@ impl TuiState {
                 active_skills,
                 &images,
                 warm_acp,
+                warm_acp_gen,
                 warm_codex,
                 Arc::clone(&active_cancel),
                 steer_mailbox,
@@ -16470,6 +18056,94 @@ fn resolve_worker_provider_config(
     Ok(cfg)
 }
 
+fn prewarm_should_preserve_existing(
+    existing: &mut WarmAcp,
+    harness: &str,
+    model: &str,
+    permission: PermissionPosture,
+    auth_epoch: u64,
+) -> bool {
+    existing.has_history
+        || (existing.harness == harness
+            && existing.model == model
+            && existing.permission == permission
+            && existing.auth_epoch == auth_epoch
+            && existing.session.is_alive())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedMagicOverride {
+    model: String,
+    tier: ModelTier,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+}
+
+fn clamp_magic_tier(base_tier: ModelTier, override_tier: ModelTier) -> ModelTier {
+    if base_tier == ModelTier::Lower || override_tier == ModelTier::Lower {
+        ModelTier::Lower
+    } else {
+        ModelTier::Frontier
+    }
+}
+
+fn resolve_turn_magic_override(
+    harness: &str,
+    provider: &str,
+    base_tier: ModelTier,
+    thinking_level: Option<&str>,
+    prompt: &str,
+    roles: &morpheus_runtime::team::IntentRolesConfig,
+) -> Option<ResolvedMagicOverride> {
+    // 1-turn magic model overrides apply only to stateless built-in `morpheus`
+    // turns, never to persistent warm ACP/Codex sessions (`codex`, `agy`,
+    // `reasonix`) that keep live multi-turn history.
+    if thinking_level.is_some() || harness != "morpheus" {
+        return None;
+    }
+    let effort = morpheus_runtime::detect_magic_thinking_effort(prompt)?;
+    let member = roles.resolve_magic_override(effort, harness, Some(provider))?;
+    let model = member.model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let override_tier = morpheus_runtime::team::resolve_magic_tier(member, effort);
+    Some(ResolvedMagicOverride {
+        model: model.to_string(),
+        tier: clamp_magic_tier(base_tier, override_tier),
+        base_url: member.trimmed_base_url().map(str::to_string),
+        api_key_env: member.trimmed_api_key_env().map(str::to_string),
+    })
+}
+
+fn format_tui_review_verdict(raw: &str) -> Option<String> {
+    let outcome =
+        morpheus_runtime::barricade::evaluate_artifact(raw, Some("reviewer_verdict"), true).ok()?;
+    let value = outcome.value?;
+    let mut verdict: morpheus_runtime::ReviewerVerdict = serde_json::from_value(value).ok()?;
+    morpheus_runtime::sort_findings_ranked(&mut verdict.findings);
+    Some(morpheus_runtime::render_ranked_review_report(&verdict))
+}
+
+#[cfg(test)]
+fn resolve_turn_magic_model_override(
+    harness: &str,
+    provider: &str,
+    thinking_level: Option<&str>,
+    prompt: &str,
+    roles: &morpheus_runtime::team::IntentRolesConfig,
+) -> Option<(String, ModelTier)> {
+    resolve_turn_magic_override(
+        harness,
+        provider,
+        ModelTier::Frontier,
+        thinking_level,
+        prompt,
+        roles,
+    )
+    .map(|ov| (ov.model, ov.tier))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_worker(
     dir: &PathBuf,
@@ -16487,8 +18161,12 @@ fn execute_worker(
     freehand_override: Option<FreehandMode>,
     thinking_level: Option<String>,
     permission: PermissionPosture,
+    review_read_only: bool,
     sandbox_mode: SandboxMode,
     goal_mode: Option<String>,
+    hashlines: bool,
+    advisor_enabled: bool,
+    lsp_manager: Option<Arc<morpheus_runtime::LazyLspManager>>,
     dry_run: bool,
     current_fuel: u64,
     dispatch: DispatchConfig,
@@ -16497,6 +18175,7 @@ fn execute_worker(
     active_skills: Vec<String>,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     steer_mailbox: SteerMailbox,
@@ -16511,23 +18190,68 @@ fn execute_worker(
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
     let profile = match engine.profile(role) {
-        Ok(p) => p.clone(),
+        Ok(p) => {
+            if review_read_only {
+                p.read_only()
+            } else {
+                p.clone()
+            }
+        }
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
     let mut ctx = match engine.context_for_role(new_req_id(), role) {
         Ok(c) => c,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
-    ctx.permission = permission;
+    ctx.permission = if review_read_only {
+        PermissionPosture::Reject
+    } else {
+        permission
+    };
+    if review_read_only {
+        ctx.read_only_planner = true;
+    }
     let spec = match adapter_for(harness_name) {
         Ok(s) => s,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
+    if review_read_only
+        && spec.name != "morpheus"
+        && !morpheus_runtime::supports_native_read_only(spec.name)
+    {
+        return WorkerResult::Error(format!(
+            "/review requires enforced read-only mode, which harness `{}` does not support",
+            spec.name
+        ));
+    }
     ctx.harness = spec.name.to_string();
     ctx.model = model.to_string();
     ctx.tier = model_tier;
     if let Some(p) = provider_override {
         ctx.provider = p.to_string();
+    }
+    let mut effective_base_url = base_url_override.map(str::to_string);
+    let mut effective_api_key_env = api_key_env_override.map(str::to_string);
+    if thinking_level.is_none() && spec.name == "morpheus" {
+        if let Ok(intent_load) = morpheus_runtime::team::load_intent_roles(engine.workspace()) {
+            if let Some(ov) = resolve_turn_magic_override(
+                &ctx.harness,
+                &ctx.provider,
+                ctx.tier,
+                thinking_level.as_deref(),
+                prompt,
+                &intent_load.roles,
+            ) {
+                ctx.model = ov.model;
+                ctx.tier = clamp_magic_tier(ctx.tier, ov.tier);
+                if ov.base_url.is_some() {
+                    effective_base_url = ov.base_url;
+                }
+                if ov.api_key_env.is_some() {
+                    effective_api_key_env = ov.api_key_env;
+                }
+            }
+        }
     }
     // For any external CLI harness (opencode, pi, claude, codex, agy, reasonix)
     // invoked via native CLI / ACP, drop wire-only defaults inherited from the
@@ -16567,7 +18291,9 @@ fn execute_worker(
             ctx.policy.freehand = FreehandMode::Off;
         }
     }
-    if let Some(fh) = freehand_override {
+    if review_read_only {
+        ctx.policy.freehand = FreehandMode::Off;
+    } else if let Some(fh) = freehand_override {
         ctx.policy.freehand = fh;
     }
     ctx.thinking_effort = thinking_level;
@@ -16587,17 +18313,45 @@ fn execute_worker(
     let image_parts: Vec<ImagePart> = images.iter().map(AttachedImage::to_image_part).collect();
     let image_bytes_total: u64 = images.iter().map(|i| i.bytes as u64).sum();
 
+    if review_read_only
+        && spec.name != "morpheus"
+        && morpheus_runtime::supports_native_structured_output(spec.name)
+    {
+        ctx.output_schema = Some(morpheus_runtime::StructuredOutputSpec::new(
+            "reviewer_verdict",
+            morpheus_runtime::ranked_reviewer_verdict_schema(),
+        ));
+    }
+
+    let allow_ask_user = !review_read_only
+        && permission != PermissionPosture::Reject
+        && !profile.barricade
+        && grant.toolsets != 0
+        && ctx.policy.freehand == FreehandMode::Off;
+
     if spec.name == "morpheus" {
         if dry_run {
             let mut preview_ctx = ctx.clone();
             preview_ctx.remaining_fuel = grant.max_fuel;
-            let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
-                .with_history(builtin_history.clone())
-                .with_active_skills(active_skills.clone())
-                .with_images(image_parts.clone())
-                .with_sandbox_mode(sandbox_mode)
-                .with_goal_mode(goal_mode.clone())
-                .with_dispatch(Some(dispatch.clone()));
+            let mut preview_req =
+                BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
+                    .with_read_only(review_read_only || permission == PermissionPosture::Reject)
+                    .with_history(builtin_history.clone())
+                    .with_active_skills(active_skills.clone())
+                    .with_images(image_parts.clone())
+                    .with_sandbox_mode(sandbox_mode)
+                    .with_goal_mode(goal_mode.clone())
+                    .with_hashlines(hashlines)
+                    .with_dispatch(Some(dispatch.clone()));
+            if allow_ask_user {
+                let preview_ask_handler: morpheus_runtime::AskUserHandler =
+                    Arc::new(|_| morpheus_runtime::AskUserAnswer {
+                        answers: std::collections::HashMap::new(),
+                        cancelled: true,
+                        headless_fallback: true,
+                    });
+                preview_req = preview_req.with_ask_user_handler(preview_ask_handler);
+            }
             match preview_builtin_turn(&engine, preview_req) {
                 Ok(preview) => {
                     return WorkerResult::DryRun {
@@ -16629,17 +18383,56 @@ fn execute_worker(
             &profile,
             &ctx.provider,
             &ctx.model,
-            base_url_override,
-            api_key_env_override,
+            effective_base_url.as_deref(),
+            effective_api_key_env.as_deref(),
             trusted_workspace,
             home.as_deref(),
         ) {
             Ok(c) => c,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
-        let provider = match provider_for(&cfg) {
-            Ok(p) => p,
+        let provider: Arc<dyn morpheus_runtime::providers::Provider> = match provider_for(&cfg) {
+            Ok(p) => Arc::from(p),
             Err(e) => return WorkerResult::Error(e.to_string()),
+        };
+        let advisor_watcher = if advisor_enabled && !review_read_only {
+            let (adv_provider, adv_model) =
+                morpheus_runtime::team::load_intent_roles(engine.workspace())
+                    .ok()
+                    .and_then(|load| {
+                        resolve_tui_advisor_slot(
+                            &load.roles,
+                            &ctx.provider,
+                            base_url_override,
+                            api_key_env_override,
+                        )
+                    })
+                    .and_then(|slot| {
+                        let adv_cfg = resolve_worker_provider_config(
+                            &profile,
+                            &slot.provider,
+                            &slot.model,
+                            slot.base_url.as_deref(),
+                            slot.api_key_env.as_deref(),
+                            trusted_workspace,
+                            home.as_deref(),
+                        )
+                        .ok()?;
+                        let adv_prov: Arc<dyn morpheus_runtime::providers::Provider> =
+                            Arc::from(provider_for(&adv_cfg).ok()?);
+                        Some((adv_prov, slot.model))
+                    })
+                    .unwrap_or_else(|| (Arc::clone(&provider), ctx.model.clone()));
+            let advisor_mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+            Some(Arc::new(morpheus_runtime::AdvisorWatcher::new(
+                prompt.to_string(),
+                adv_provider,
+                adv_model,
+                advisor_mailbox,
+                morpheus_runtime::AdvisorConfig::default(),
+            )))
+        } else {
+            None
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut cg) = active_cancel.lock() {
@@ -16648,7 +18441,46 @@ fn execute_worker(
                 token: turn.clone(),
             });
         }
-        let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
+        let ask_tx = tx.clone();
+        let ask_cancel = Arc::clone(&cancel_flag);
+        let ask_user_handler: morpheus_runtime::AskUserHandler = Arc::new(move |request| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if ask_tx
+                .send(WorkerMsg::AskUser {
+                    request,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return morpheus_runtime::AskUserAnswer {
+                    answers: std::collections::HashMap::new(),
+                    cancelled: true,
+                    headless_fallback: false,
+                };
+            }
+            loop {
+                if ask_cancel.load(Ordering::Relaxed) {
+                    return morpheus_runtime::AskUserAnswer {
+                        answers: std::collections::HashMap::new(),
+                        cancelled: true,
+                        headless_fallback: false,
+                    };
+                }
+                match reply_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(answer) => return answer,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return morpheus_runtime::AskUserAnswer {
+                            answers: std::collections::HashMap::new(),
+                            cancelled: true,
+                            headless_fallback: false,
+                        };
+                    }
+                }
+            }
+        });
+        let mut req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
+            .with_read_only(review_read_only || permission == PermissionPosture::Reject)
             .with_history(builtin_history)
             .with_active_skills(active_skills)
             .with_context_window(morpheus_runtime::compaction::infer_context_window(
@@ -16657,9 +18489,21 @@ fn execute_worker(
             .with_images(image_parts)
             .with_sandbox_mode(sandbox_mode)
             .with_goal_mode(goal_mode)
+            .with_hashlines(hashlines)
             .with_dispatch(Some(dispatch))
-            .with_cancel(cancel_flag)
-            .with_steer(steer_mailbox);
+            .with_cancel(cancel_flag);
+        if !review_read_only {
+            req = req.with_steer(steer_mailbox);
+        }
+        if allow_ask_user {
+            req = req.with_ask_user_handler(ask_user_handler);
+        }
+        if let Some(advisor) = advisor_watcher {
+            req = req.with_advisor(advisor);
+        }
+        if let Some(lsp) = lsp_manager {
+            req = req.with_lsp(lsp);
+        }
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
         let builtin_accounting = match cfg.kind {
@@ -16687,11 +18531,21 @@ fn execute_worker(
                     "ok · {:.1}s · {} turns · {} · {} out · fuel {} · seq {}",
                     elapsed, res.turns, in_label, res.total_output_tokens, res.remaining_fuel, seq,
                 );
+                let final_text = if review_read_only {
+                    format_tui_review_verdict(&res.final_text).unwrap_or_else(|| {
+                        morpheus_runtime::sanitize_multiline_display(
+                            &res.final_text,
+                            morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                        )
+                    })
+                } else {
+                    res.final_text
+                };
                 return WorkerResult::Assistant {
                     harness: "morpheus".into(),
                     turn_role: role.to_string(),
                     acp_session_id: None,
-                    text: res.final_text,
+                    text: final_text,
                     tools: Vec::new(),
                     footer,
                     next_fuel: Some(res.remaining_fuel),
@@ -16767,7 +18621,9 @@ fn execute_worker(
 
     // Preflight external CLI binary availability before gating/recording on the
     // ledger so a missing binary never decrements fuel or spams ledger errors.
-    let required_program = if spec.name == "codex" {
+    let required_program = if review_read_only {
+        spec.cli.map(|cli| cli.program)
+    } else if spec.name == "codex" {
         Some(spec.cli.map(|cli| cli.program).unwrap_or("codex"))
     } else if is_acp_harness(spec.name) {
         Some(acp_launch(spec.name, ctx.permission, &ctx.model).0)
@@ -16783,7 +18639,9 @@ fn execute_worker(
     // Codex `app-server`: a real JSON-RPC approval bridge. `codex exec --json`
     // has no approval channel, so interactive turns use app-server instead and
     // surface command/file approvals as the same cards ACP uses.
-    if spec.name == "codex" {
+    // Read-only `/review` runs bypass the warm handle so they never clobber an
+    // active warm session without a HandoffPacket and run under `--sandbox read-only`.
+    if spec.name == "codex" && !review_read_only {
         let mut hash_buf = prompt.as_bytes().to_vec();
         for img in images {
             hash_buf.extend_from_slice(img.media_type.as_bytes());
@@ -16962,7 +18820,8 @@ fn execute_worker(
     }
 
     // Warm persistent ACP path for built-in and custom ACP harnesses (0ms cold spawn after turn 1 + live streaming!).
-    if is_acp_harness(spec.name) {
+    // Read-only `/review` runs bypass the warm ACP handle so they never clobber an active session.
+    if is_acp_harness(spec.name) && !review_read_only {
         let mut hash_buf = prompt.as_bytes().to_vec();
         for img in images {
             hash_buf.extend_from_slice(img.media_type.as_bytes());
@@ -17031,6 +18890,7 @@ fn execute_worker(
             let (program, args) = acp_launch(spec.name, ctx.permission, &ctx.model);
             match AcpSession::spawn(program, &args, dir) {
                 Ok(session) => {
+                    warm_acp_gen.fetch_add(1, Ordering::AcqRel);
                     *guard = Some(WarmAcp {
                         harness: spec.name.to_string(),
                         model: ctx.model.clone(),
@@ -17211,16 +19071,20 @@ fn execute_worker(
     }
 
     let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
-    let existing_sid = cli_session.lock().ok().and_then(|mut g| {
-        if g.as_ref()
-            .is_some_and(|(h, _, epoch)| h == spec.name && *epoch != spawn_epoch)
-        {
-            *g = None;
-        }
-        g.as_ref()
-            .filter(|(h, _, epoch)| h == spec.name && *epoch == spawn_epoch)
-            .map(|(_, id, _)| id.clone())
-    });
+    let existing_sid = if review_read_only {
+        None
+    } else {
+        cli_session.lock().ok().and_then(|mut g| {
+            if g.as_ref()
+                .is_some_and(|(h, _, epoch)| h == spec.name && *epoch != spawn_epoch)
+            {
+                *g = None;
+            }
+            g.as_ref()
+                .filter(|(h, _, epoch)| h == spec.name && *epoch == spawn_epoch)
+                .map(|(_, id, _)| id.clone())
+        })
+    };
     let started = Instant::now();
     let stream_tx = tx.clone();
     let sid_store = Arc::clone(&cli_session);
@@ -17243,9 +19107,11 @@ fn execute_worker(
             }
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if let Some(sid) = extract_cli_session_id_val(&val) {
-                        if let Ok(mut g) = sid_store.lock() {
-                            *g = Some((harness_owned.clone(), sid, spawn_epoch));
+                    if !review_read_only {
+                        if let Some(sid) = extract_cli_session_id_val(&val) {
+                            if let Ok(mut g) = sid_store.lock() {
+                                *g = Some((harness_owned.clone(), sid, spawn_epoch));
+                            }
                         }
                     }
                     for ev in extract_cli_live_events_val(&val) {
@@ -17266,9 +19132,24 @@ fn execute_worker(
             let stats = theme::parse_run_stats_for_harness(spec.name, &res.stdout);
             let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
             let text = if normalized.trim().is_empty() && !res.stderr.trim().is_empty() {
-                res.stderr.trim().to_string()
+                let raw = res.stderr.trim();
+                if review_read_only {
+                    morpheus_runtime::sanitize_multiline_display(
+                        raw,
+                        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                    )
+                } else {
+                    raw.to_string()
+                }
             } else if normalized.trim().is_empty() {
                 "(no output)".to_string()
+            } else if review_read_only {
+                format_tui_review_verdict(&normalized).unwrap_or_else(|| {
+                    morpheus_runtime::sanitize_multiline_display(
+                        &normalized,
+                        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                    )
+                })
             } else {
                 normalized
             };
@@ -17370,7 +19251,7 @@ pub fn run_with_onboard(
     state.prewarm_provider_origin();
 
     let mut active_mouse_capture = state.mouse_capture;
-    let guard = TerminalGuard::enter(active_mouse_capture)?;
+    let (guard, mut event_reader) = TerminalGuard::enter(active_mouse_capture)?;
     let enhanced_keys = guard.enhanced_keys;
     let backend = AtomicCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -17703,17 +19584,30 @@ pub fn run_with_onboard(
                 state.role_toast = Some(toast);
             }
             if let Some(notify) = poll.notify {
-                emit_terminal_notification("Morpheus · ask fix", &notify);
+                emit_terminal_notification_if_enabled(
+                    state.terminal_notifications,
+                    "Morpheus · ask fix",
+                    &notify,
+                );
             }
         }
-        let now_blocked = state.approval_modal.is_some() || state.pending_plan.is_some();
+        let now_blocked = state.approval_modal.is_some()
+            || state.pending_plan.is_some()
+            || state.failover_banner.is_some();
         if now_blocked && !was_blocked {
             let body = if state.approval_modal.is_some() {
                 "Approval required"
-            } else {
+            } else if state.pending_plan.is_some() {
                 "Plan ready for review"
+            } else {
+                "Quota failover ready"
             };
-            emit_terminal_notification("Morpheus · blocked", body);
+            state.tab_triage.mark_needs_you(body, true);
+            emit_terminal_notification_if_enabled(
+                state.terminal_notifications,
+                "Morpheus · blocked",
+                body,
+            );
         }
         was_blocked = now_blocked;
 
@@ -17722,8 +19616,13 @@ pub fn run_with_onboard(
             was_busy_since = Some(Instant::now());
         } else if !now_busy {
             if let Some(t0) = was_busy_since.take() {
-                if t0.elapsed() >= Duration::from_secs(8) {
-                    emit_terminal_notification("Morpheus · done", "Agent turn finished");
+                state.on_turn_settled();
+                if !now_blocked && t0.elapsed() >= Duration::from_secs(8) {
+                    emit_terminal_notification_if_enabled(
+                        state.terminal_notifications,
+                        "Morpheus · done",
+                        "Agent turn finished",
+                    );
                 }
             }
         }
@@ -17731,8 +19630,10 @@ pub fn run_with_onboard(
             let (herdr_state, herdr_msg) = if now_blocked {
                 let msg = if state.approval_modal.is_some() {
                     "Approval required"
-                } else {
+                } else if state.pending_plan.is_some() {
                     "Plan ready for review"
+                } else {
+                    "Quota failover ready"
                 };
                 (HerdrAgentState::Blocked, Some(msg))
             } else if now_busy {
@@ -17871,7 +19772,7 @@ pub fn run_with_onboard(
                 budget.max(Duration::from_millis(1))
             }
         };
-        let has_event = match event::poll(poll) {
+        let has_event = match event_reader.poll(poll) {
             Ok(ready) => ready,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 if termination_signal() != 0 {
@@ -17879,6 +19780,7 @@ pub fn run_with_onboard(
                 }
                 false
             }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(err) => return Err(err.into()),
         };
         if termination_signal() != 0 {
@@ -17888,12 +19790,16 @@ pub fn run_with_onboard(
             // Drain all pending input/paste events in one batch so fast typing
             // and large pastes never lag behind the render timer.
             loop {
-                let next_event = match event::read() {
+                let next_event = match event_reader.read() {
                     Ok(ev) => ev,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                         if termination_signal() != 0 {
                             state.should_quit = true;
                         }
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                        state.should_quit = true;
                         break;
                     }
                     Err(err) => return Err(err.into()),
@@ -17936,10 +19842,17 @@ pub fn run_with_onboard(
                 if state.should_quit || state.should_suspend || termination_signal() != 0 {
                     break;
                 }
-                match event::poll(Duration::ZERO) {
+                match event_reader.poll(Duration::ZERO) {
                     Ok(true) => {}
                     Ok(false) => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        break
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -17950,11 +19863,15 @@ pub fn run_with_onboard(
     // finished (or streaming) turn, preference, or prompt-history write only
     // in memory.
     state.checkpoint_inflight_turn();
+    if let Some(mgr) = state.lsp_manager.take() {
+        mgr.shutdown();
+    }
     flush_transcript_writes();
     flush_persist_queue();
     if let Some(reporter) = herdr_reporter.as_mut() {
         reporter.release();
     }
+    drop(event_reader);
     drop(guard);
     let sig = take_termination_signal();
     if sig != 0 {
@@ -17963,8 +19880,76 @@ pub fn run_with_onboard(
     Ok(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAdvisorSlot {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+}
+
+fn resolve_tui_advisor_slot(
+    roles: &morpheus_runtime::team::IntentRolesConfig,
+    active_provider: &str,
+    base_url_override: Option<&str>,
+    api_key_env_override: Option<&str>,
+) -> Option<ResolvedAdvisorSlot> {
+    let member = roles.resolve_advisor_override("morpheus", active_provider)?;
+    let explicit_provider = member
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let canon_active = morpheus_runtime::team::canonical_provider_name(active_provider);
+    let canon_explicit = explicit_provider.map(morpheus_runtime::team::canonical_provider_name);
+    let reuses_active_provider = canon_explicit
+        .as_deref()
+        .is_none_or(|p| p == canon_active.as_str());
+    let adv_provider_name = canon_explicit.unwrap_or(canon_active);
+    let adv_base_url = member.trimmed_base_url().or(if reuses_active_provider {
+        base_url_override
+    } else {
+        None
+    });
+    let adv_api_key_env = member.trimmed_api_key_env().or(if reuses_active_provider {
+        api_key_env_override
+    } else {
+        None
+    });
+    Some(ResolvedAdvisorSlot {
+        provider: adv_provider_name,
+        model: member.model.trim().to_string(),
+        base_url: adv_base_url.map(str::to_string),
+        api_key_env: adv_api_key_env.map(str::to_string),
+    })
+}
+
+impl Drop for TuiState {
+    fn drop(&mut self) {
+        if let Some(mgr) = self.lsp_manager.take() {
+            mgr.shutdown();
+        }
+    }
+}
+
 fn handle_paste_event(state: &mut TuiState, text: String) {
     if state.approval_modal.is_some() || state.report_pane.is_some() {
+        return;
+    }
+    if let Some(modal) = state.ask_user_modal.as_mut() {
+        if modal.editing_other {
+            let cleaned =
+                morpheus_runtime::advisor::sanitize_single_line(&text, MAX_ASK_USER_TEXT_CHARS);
+            if !cleaned.is_empty() {
+                if let Some(draft) = modal.custom_text.get_mut(modal.active_q) {
+                    let remaining = MAX_ASK_USER_TEXT_CHARS.saturating_sub(draft.chars().count());
+                    if remaining > 0 {
+                        let clipped: String = cleaned.chars().take(remaining).collect();
+                        draft.push_str(&clipped);
+                    }
+                }
+            }
+        }
         return;
     }
     if let Some(modal) = state.auth_modal.as_mut() {
@@ -17979,6 +19964,14 @@ fn handle_paste_event(state: &mut TuiState, text: String) {
         picker.insert_str(text.trim());
     } else if let Some(picker) = state.resume_picker.as_mut() {
         picker.insert_str(text.trim());
+    } else if let Some(modal) = state.palette_modal.as_mut() {
+        let cleaned = text.trim();
+        if !cleaned.is_empty() {
+            modal.query.push_str(cleaned);
+            modal.selected = 0;
+            let reopened = CommandPaletteModal::open(modal.items.clone(), &modal.query);
+            modal.visible = reopened.visible;
+        }
     } else if let Some(modal) = state.skills_modal.as_mut() {
         let cleaned = text.trim();
         if !cleaned.is_empty() {
@@ -17988,6 +19981,7 @@ fn handle_paste_event(state: &mut TuiState, text: String) {
         }
     } else if state.team_modal.is_some()
         || state.tree_modal.is_some()
+        || state.inbox_modal.is_some()
         || state.settings_modal.is_some()
         || state.plan_pane.is_some()
         || state.voice_overlay.is_some()
@@ -18022,7 +20016,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             let had_selection = state.text_selection.take().is_some();
             // Active floating modals receive clicks in exact draw/key z-order:
             // approval_modal -> auth_modal -> report_pane -> ask_overlay -> plan_pane -> agents_pane.
-            if state.approval_modal.is_some() {
+            if state.approval_modal.is_some() || state.ask_user_modal.is_some() {
                 return false;
             }
             if state.auth_modal.is_some() {
@@ -18284,6 +20278,93 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            if state.palette_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.palette_modal = None;
+                        return true;
+                    }
+                }
+                for (pill_rect, filter_idx) in state.hit_map.modal_filter_pills.clone() {
+                    if rect_contains(pill_rect, col, row) {
+                        if let (Some(modal), Some(idx)) = (state.palette_modal.as_mut(), filter_idx)
+                        {
+                            if let Some(&cat) = PaletteCategory::ALL_TABS.get(idx) {
+                                modal.set_category(cat);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx =
+                            state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
+                        let target = state.palette_modal.as_mut().and_then(|modal| {
+                            if clicked_idx >= modal.visible.len() {
+                                return None;
+                            }
+                            let was_sel = modal.selected == clicked_idx;
+                            modal.selected = clicked_idx;
+                            if was_sel {
+                                modal.selected_item().map(|i| i.target.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(t) = target {
+                            state.palette_modal = None;
+                            state.execute_palette_target(t);
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if state.inbox_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.inbox_modal = None;
+                        return true;
+                    }
+                }
+                for (pill_rect, filter_idx) in state.hit_map.modal_filter_pills.clone() {
+                    if rect_contains(pill_rect, col, row) {
+                        if let (Some(modal), Some(idx)) = (state.inbox_modal.as_mut(), filter_idx) {
+                            if let Some(&flt) = InboxFilter::ALL_TABS.get(idx) {
+                                modal.set_filter(flt);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx =
+                            state.hit_map.modal_scroll_offset + ((row - list_rect.y) / 2) as usize;
+                        let target = state.inbox_modal.as_mut().and_then(|modal| {
+                            if clicked_idx >= modal.visible.len() {
+                                return None;
+                            }
+                            let was_sel = modal.selected == clicked_idx;
+                            modal.selected = clicked_idx;
+                            if was_sel {
+                                modal.selected_item().map(|i| i.target.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(t) = target {
+                            state.inbox_modal = None;
+                            state.activate_inbox_target(t);
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
             if state.settings_modal.is_some() {
                 if let Some(modal_rect) = state.hit_map.modal_rect {
                     if !rect_contains(modal_rect, col, row) {
@@ -18349,6 +20430,21 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             if let Some(auth_rect) = state.hit_map.top_bar_auth_pill {
                 if rect_contains(auth_rect, col, row) {
                     state.open_auth_modal();
+                    return true;
+                }
+            }
+            if let Some(git_rect) = state.hit_map.top_bar_git_pill {
+                if rect_contains(git_rect, col, row) {
+                    state.gitview_modal = Some(GitViewModal::open_with_annotations(
+                        &state.dir,
+                        state.diff_annotations.clone(),
+                    ));
+                    return true;
+                }
+            }
+            if let Some(inbox_rect) = state.hit_map.top_bar_inbox_pill {
+                if rect_contains(inbox_rect, col, row) {
+                    state.open_inbox_modal(InboxFilter::All);
                     return true;
                 }
             }
@@ -18449,7 +20545,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 
     let delta_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
 
-    if state.approval_modal.is_some() {
+    if state.approval_modal.is_some() || state.ask_user_modal.is_some() {
         return false;
     }
 
@@ -19356,6 +21452,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         handle_approval_key(state, key);
         return;
     }
+    if state.ask_user_modal.is_some() {
+        handle_ask_user_key(state, key);
+        return;
+    }
     if state.auth_modal.is_some() {
         handle_auth_key(state, key);
         return;
@@ -19404,10 +21504,89 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         match modal.handle_key(key) {
             GitViewAction::None => {}
             GitViewAction::Close => {
+                state.diff_annotations = modal.annotations.clone();
                 state.gitview_modal = None;
+                state.git_head_fast = morpheus_runtime::read_git_head_fast(&state.dir);
+                state.refresh_meta_with_git();
             }
             GitViewAction::OpenInEditor { path, line } => {
+                state.diff_annotations = modal.annotations.clone();
                 state.pending_gitview_edit = Some((path, line));
+            }
+            GitViewAction::SendAnnotations(prompt) => {
+                state.diff_annotations = modal.annotations.clone();
+                state.gitview_modal = None;
+                state.input = prompt;
+                state.cursor = state.input.len();
+                state.push_system(
+                    "annotate",
+                    format!(
+                        "loaded {} annotation(s) into composer (press Enter to send)",
+                        state.diff_annotations.len()
+                    ),
+                    SystemTone::Success,
+                );
+            }
+        }
+        return;
+    }
+    if let Some(modal) = state.palette_modal.as_mut() {
+        match modal.handle_key(key) {
+            PaletteAction::None => {}
+            PaletteAction::Close => {
+                state.palette_modal = None;
+            }
+            PaletteAction::Execute(target) => {
+                state.palette_modal = None;
+                state.execute_palette_target(target);
+            }
+        }
+        return;
+    }
+    if let Some(modal) = state.inbox_modal.as_mut() {
+        match modal.handle_key(key) {
+            InboxAction::None => {}
+            InboxAction::Close => {
+                state.inbox_modal = None;
+            }
+            InboxAction::Activate(target) => {
+                state.inbox_modal = None;
+                state.activate_inbox_target(target);
+            }
+            InboxAction::ToggleSettle(target) => {
+                state.toggle_inbox_target_settle(&target);
+                let items = state.build_inbox_items();
+                if let Some(m) = state.inbox_modal.as_mut() {
+                    m.set_items(items);
+                }
+            }
+            InboxAction::ToggleSnooze(target) => {
+                state.toggle_inbox_target_snooze(&target);
+                let items = state.build_inbox_items();
+                if let Some(m) = state.inbox_modal.as_mut() {
+                    m.set_items(items);
+                }
+            }
+            InboxAction::ClearUnread => {
+                state.tab_triage.unread = false;
+                for br in &mut state.branches {
+                    if br.triage.status != TabTriageStatus::NeedsYou {
+                        br.triage.unread = false;
+                    }
+                }
+                let items = state.build_inbox_items();
+                if let Some(m) = state.inbox_modal.as_mut() {
+                    m.set_items(items);
+                }
+                state.role_toast = Some("cleared settled unread badges".into());
+            }
+            InboxAction::Refresh => {
+                state.git_head_fast = morpheus_runtime::read_git_head_fast(&state.dir);
+                state.refresh_meta_with_git();
+                let items = state.build_inbox_items();
+                if let Some(m) = state.inbox_modal.as_mut() {
+                    m.set_items(items);
+                }
             }
         }
         return;
@@ -19622,7 +21801,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 return;
             }
             KeyCode::Char('g') | KeyCode::Char('G') => {
-                state.gitview_modal = Some(GitViewModal::open(&state.dir));
+                state.gitview_modal = Some(GitViewModal::open_with_annotations(
+                    &state.dir,
+                    state.diff_annotations.clone(),
+                ));
                 return;
             }
             KeyCode::Char('s') | KeyCode::Char('S') if state.is_busy() => {
@@ -19891,6 +22073,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     let any_modal_open = state.auth_modal.is_some()
         || state.team_modal.is_some()
         || state.approval_modal.is_some()
+        || state.ask_user_modal.is_some()
         || state.model_picker.is_some()
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
@@ -19900,6 +22083,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.voice_overlay.is_some()
         || state.stash_modal.is_some()
         || state.gitview_modal.is_some()
+        || state.palette_modal.is_some()
+        || state.inbox_modal.is_some()
         || state.plan_pane.is_some()
         || state.report_pane.is_some()
         || state.ask_overlay.is_some()
@@ -19917,6 +22102,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
 
     if let Some(approval) = &state.approval_modal {
         draw_approval_modal(frame, area, approval, &p);
+    } else if let Some(ask_modal) = &state.ask_user_modal {
+        draw_ask_user_modal(frame, area, ask_modal, &p);
     } else if state.auth_modal.is_some() {
         draw_auth_modal(frame, area, state, &p);
     } else if state.report_pane.is_some() {
@@ -19989,6 +22176,26 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_stash_modal(frame, area, stash, &p);
     } else if let Some(gitview) = &state.gitview_modal {
         draw_gitview_modal(frame, area, gitview, &p);
+    } else if let Some(palette_modal) = &state.palette_modal {
+        let hits = draw_command_palette(frame, area, palette_modal, &p);
+        state.hit_map.modal_rect = Some(hits.modal_rect);
+        state.hit_map.modal_filter_pills = hits
+            .filter_pills
+            .into_iter()
+            .map(|(r, idx)| (r, Some(idx)))
+            .collect();
+        state.hit_map.modal_list_area = Some(hits.list_area);
+        state.hit_map.modal_scroll_offset = hits.scroll_offset;
+    } else if let Some(inbox_modal) = &state.inbox_modal {
+        let hits = draw_inbox_modal(frame, area, inbox_modal, &p);
+        state.hit_map.modal_rect = Some(hits.modal_rect);
+        state.hit_map.modal_filter_pills = hits
+            .filter_pills
+            .into_iter()
+            .map(|(r, idx)| (r, Some(idx)))
+            .collect();
+        state.hit_map.modal_list_area = Some(hits.list_area);
+        state.hit_map.modal_scroll_offset = hits.scroll_offset;
     } else if let Some(skills_modal) = &state.skills_modal {
         render_skills_modal(frame, area, skills_modal, &p);
     } else if let Some(settings) = &state.settings_modal {
@@ -20088,24 +22295,37 @@ fn commit_voice_overlay(state: &mut TuiState, commit: VoiceCommit) {
     }
 }
 
-/// Emit a terminal-native OSC 9 notification (Kitty, Ghostty, iTerm2, WezTerm,
-/// tmux passthrough) with zero daemon and zero cost. Suppressed when
+/// Emit terminal-native OSC 9 + OSC 777 notifications (Kitty, Ghostty, iTerm2,
+/// WezTerm, Foot, urxvt, plus `tmux` DCS passthrough when `$TMUX` is set) with
+/// zero daemon and zero idle cost. Suppressed when `enabled == false` or
 /// `MORPHEUS_NO_NOTIFY=1`.
+fn emit_terminal_notification_if_enabled(enabled: bool, title: &str, body: &str) {
+    if !enabled {
+        return;
+    }
+    emit_terminal_notification(title, body);
+}
+
 fn emit_terminal_notification(title: &str, body: &str) {
     if std::env::var("MORPHEUS_NO_NOTIFY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
         return;
     }
-    let clean = |s: &str| -> String {
+    let sanitize = |s: &str| -> String {
         s.chars()
-            .filter(|c| !c.is_control() && *c != ';')
-            .take(120)
+            .filter(|c| !c.is_control() && *c != ';' && *c != '\\')
             .collect()
     };
-    let msg = format!("{}: {}", clean(title), clean(body));
+    let clean_title = sanitize(title);
+    let clean_body = sanitize(body);
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let seq = format_terminal_notification_sequence(&clean_title, &clean_body, in_tmux);
+    if seq.is_empty() {
+        return;
+    }
     use std::io::Write;
     let mut out = io::stdout();
-    let _ = write!(out, "\x1b]9;{msg}\x07");
+    let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
 }
 
@@ -20473,7 +22693,10 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
             });
         }
     }
-    if state.approval_modal.is_some() || state.pending_plan.is_some() {
+    if state.approval_modal.is_some()
+        || state.pending_plan.is_some()
+        || state.failover_banner.is_some()
+    {
         left.push(Span::styled(
             " ! BLOCKED ",
             Style::default()
@@ -20491,6 +22714,116 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
                 .add_modifier(Modifier::BOLD),
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    } else if state.tab_triage.status == TabTriageStatus::Settled {
+        let pill_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
+        let label = " ✓ settled ";
+        let pill_w = str_display_width(label) as u16;
+        left.push(Span::styled(
+            label,
+            Style::default()
+                .fg(p.bg)
+                .bg(p.success)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        state.hit_map.top_bar_inbox_pill = Some(Rect {
+            x: pill_x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        });
+    } else if state.tab_triage.status == TabTriageStatus::Snoozed {
+        let pill_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
+        let label = " ⏸ snoozed ";
+        let pill_w = str_display_width(label) as u16;
+        left.push(Span::styled(
+            label,
+            Style::default()
+                .fg(p.text_dim)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        state.hit_map.top_bar_inbox_pill = Some(Rect {
+            x: pill_x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        });
+    }
+
+    if let Some(git_head) = &state.git_head_fast {
+        let pill_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
+        let branch_short = truncate_single_line(&git_head.branch, 18);
+        let wt_tag = if git_head.is_linked_worktree {
+            "[wt]"
+        } else {
+            ""
+        };
+        let dirty_suffix = state
+            .git_dirty
+            .and_then(|d| d.compact_badge())
+            .map(|b| format!(" {b}"))
+            .unwrap_or_default();
+        let label = format!(" ⎇ {branch_short}{wt_tag}{dirty_suffix} ");
+        let pill_w = str_display_width(&label) as u16;
+        let is_dirty = !dirty_suffix.is_empty();
+        left.push(Span::styled(
+            label,
+            Style::default()
+                .fg(if is_dirty { p.warning } else { p.text_dim })
+                .bg(p.surface_alt)
+                .add_modifier(if is_dirty {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        state.hit_map.top_bar_git_pill = Some(Rect {
+            x: pill_x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        });
+    }
+
+    let (bg_needs_you, bg_working) = state.background_attention_counts();
+    if bg_needs_you > 0 || bg_working > 0 {
+        let pill_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
+        let (label, fg, bg) = if bg_needs_you > 0 {
+            (format!(" ◈ {bg_needs_you} needs you "), p.bg, p.warning)
+        } else {
+            (format!(" ● {bg_working} bg "), p.accent, p.surface_alt)
+        };
+        let pill_w = str_display_width(&label) as u16;
+        left.push(Span::styled(
+            label,
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        state.hit_map.top_bar_inbox_pill = Some(Rect {
+            x: pill_x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        });
     }
     if let Some(lvl) = &state.thinking_level {
         let supported = harness_supports_thinking_in_tui(&state.harness);
@@ -20677,19 +23010,30 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
             sep + str_display_width(text) + 1
         })
         .sum();
-    if let Some(tax_pill) = state.harness_tax.format_status_pill(area.width) {
+    if area.width >= HARNESS_TAX_STATUS_MIN_WIDTH {
         // Insert before `ctx`/`tok`/`fuel`/`mark`/`theme` so right-aligned
-        // suffixes stay anchored and the pill is elided if space is tight.
-        let extra = str_display_width(&tax_pill) + 1 + if right_items.is_empty() { 0 } else { 2 };
-        if left_len + base_right_len + extra < area.width as usize {
-            let tax_color = if state.harness_tax.mcp_lazy_active
-                && state.harness_tax.mcp_lazy_saved_tokens_est > 0
-            {
-                p.success
-            } else {
-                p.text_dim
-            };
-            right_items.insert(0, (tax_pill, Style::default().fg(tax_color).bg(p.surface)));
+        // suffixes stay anchored; step down through the pill's built-in compact
+        // tiers when a long model name or badge narrows available gap.
+        let tier_widths = [area.width, 132, 124, HARNESS_TAX_STATUS_MIN_WIDTH];
+        for tier_w in tier_widths {
+            if tier_w > area.width {
+                continue;
+            }
+            if let Some(tax_pill) = state.harness_tax.format_status_pill(tier_w) {
+                let extra =
+                    str_display_width(&tax_pill) + 1 + if right_items.is_empty() { 0 } else { 2 };
+                if left_len + base_right_len + extra < area.width as usize {
+                    let tax_color = if state.harness_tax.mcp_lazy_active
+                        && state.harness_tax.mcp_lazy_saved_tokens_est > 0
+                    {
+                        p.success
+                    } else {
+                        p.text_dim
+                    };
+                    right_items.insert(0, (tax_pill, Style::default().fg(tax_color).bg(p.surface)));
+                    break;
+                }
+            }
         }
     }
 
@@ -23463,6 +25807,14 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ select · Enter apply · Ctrl+C/Esc close",
         )
+    } else if state.palette_modal.is_some() {
+        Cow::Borrowed(
+            " Type to search · Tab category · ↑/↓ select · Enter run · Ctrl+U clear · Esc close",
+        )
+    } else if state.inbox_modal.is_some() {
+        Cow::Borrowed(
+            " Tab filter · ↑/↓ select · Enter jump · s settle · z snooze · c clear unread · r refresh · Esc close",
+        )
     } else if state.skills_modal.is_some() {
         Cow::Borrowed(
             " Type to filter · ↑/↓ select · Space/p pin · Enter use once · r run DAG · Ctrl+R reload · Esc close",
@@ -23525,9 +25877,15 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
             " Enter send · ↑/↓ history · Ctrl+T full/agent view · Ctrl+O tools · /auth · Ctrl+P models",
         )
     } else {
-        Cow::Borrowed(
-            " Enter send · Ctrl+J newline · ↑/↓ history · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit",
-        )
+        let dirty_badge = state.git_dirty.and_then(|d| d.compact_badge());
+        let line = compose_idle_footer_line(
+            area.width,
+            dirty_badge.as_deref(),
+            state.background_attention_counts(),
+            p,
+        );
+        frame.render_widget(Paragraph::new(line), area);
+        return;
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -23910,6 +26268,7 @@ fn role_description(role: &str) -> &'static str {
 fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
     match source {
         SessionSource::Pi => Some("pi"),
+        SessionSource::Omp => Some("omp"),
         SessionSource::Claude => Some("claude"),
         SessionSource::Codex => Some("codex"),
         SessionSource::Qwen => Some("qwen-code"),
@@ -26035,12 +28394,14 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         usage_ledger: std::mem::take(&mut state.usage_ledger),
         context_usage: state.context_usage.take(),
         last_handoff: state.last_handoff.take(),
+        triage: state.tab_triage.clone(),
     });
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
+    state.tab_triage = TabTriageMeta::default();
     state.entries.truncate(entry_idx + 1);
     state.builtin_history_start = state.builtin_history_start.min(state.entries.len());
     state.pending_handoff = None;
@@ -26065,7 +28426,8 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     if branch_idx >= state.branches.len() {
         return;
     }
-    let target = state.branches.remove(branch_idx);
+    let mut target = state.branches.remove(branch_idx);
+    target.triage.unread = false;
     state.branches.push(SavedBranch {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
@@ -26075,8 +28437,11 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
         usage_ledger: std::mem::take(&mut state.usage_ledger),
         context_usage: state.context_usage.take(),
         last_handoff: state.last_handoff.take(),
+        triage: std::mem::take(&mut state.tab_triage),
     });
+    state.stash_current_draft();
     state.tab = target.tab;
+    state.tab_triage = target.triage;
     state.entries = target.entries;
     state.archived_turns = target.archived_turns;
     state.builtin_history_start = target.builtin_history_start.min(state.entries.len());
@@ -26093,6 +28458,7 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     state.reset_cli_session();
     state.reset_warm_acp();
     state.refresh_meta();
+    state.load_draft_for_current_tab();
     state.prewarm_acp();
     state.role_toast = Some(format!("switched to branch {}", state.tab));
 }
@@ -26315,7 +28681,7 @@ fn draw_tree_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-const SETTINGS_COUNT: usize = 14;
+const SETTINGS_COUNT: usize = 15;
 
 fn handle_approval_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -26366,6 +28732,182 @@ fn handle_approval_key(state: &mut TuiState, key: KeyEvent) {
     if let Some(answer) = answer {
         answer_approval(state, answer);
     }
+}
+
+fn handle_ask_user_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mut submit: Option<morpheus_runtime::AskUserAnswer> = None;
+    let mut abort_turn = false;
+    {
+        let Some(modal) = state.ask_user_modal.as_mut() else {
+            return;
+        };
+        let q_len = modal.request.questions.len();
+        if q_len == 0 {
+            submit = Some(morpheus_runtime::AskUserAnswer {
+                answers: std::collections::HashMap::new(),
+                cancelled: true,
+                headless_fallback: false,
+            });
+        } else if modal.editing_other {
+            let q_idx = modal.active_q.min(q_len - 1);
+            match key.code {
+                KeyCode::Char('c') if ctrl => abort_turn = true,
+                KeyCode::Esc => {
+                    modal.editing_other = false;
+                }
+                KeyCode::Enter => {
+                    modal.editing_other = false;
+                    if modal.active_q + 1 < q_len {
+                        modal.active_q += 1;
+                    } else {
+                        submit = Some(modal.build_answer());
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(buf) = modal.custom_text.get_mut(q_idx) {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char('u') if ctrl => {
+                    if let Some(buf) = modal.custom_text.get_mut(q_idx) {
+                        buf.clear();
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    if let Some(buf) = modal.custom_text.get_mut(q_idx) {
+                        if buf.chars().count() < MAX_ASK_USER_TEXT_CHARS {
+                            let mut tmp = [0u8; 4];
+                            let s = c.encode_utf8(&mut tmp);
+                            let cleaned = if c == ' ' {
+                                " ".to_string()
+                            } else {
+                                morpheus_runtime::advisor::sanitize_single_line(s, 1)
+                            };
+                            if !cleaned.is_empty() {
+                                buf.push_str(&cleaned);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let q_idx = modal.active_q.min(q_len - 1);
+            let opt_len = modal.request.questions[q_idx].options.len();
+            let multi = modal.request.questions[q_idx].multi_select;
+            let other_row = opt_len;
+            match key.code {
+                KeyCode::Char('c') if ctrl => abort_turn = true,
+                KeyCode::Esc => {
+                    submit = Some(morpheus_runtime::AskUserAnswer {
+                        answers: std::collections::HashMap::new(),
+                        cancelled: true,
+                        headless_fallback: false,
+                    });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(cur) = modal.cursors.get_mut(q_idx) {
+                        *cur = cur.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(cur) = modal.cursors.get_mut(q_idx) {
+                        if *cur < other_row {
+                            *cur += 1;
+                        }
+                    }
+                }
+                KeyCode::Tab | KeyCode::Right if q_len > 1 => {
+                    modal.active_q = (modal.active_q + 1) % q_len;
+                }
+                KeyCode::BackTab | KeyCode::Left if q_len > 1 => {
+                    modal.active_q = (modal.active_q + q_len - 1) % q_len;
+                }
+                KeyCode::Char('o') => {
+                    if let Some(cur) = modal.cursors.get_mut(q_idx) {
+                        *cur = other_row;
+                    }
+                    modal.editing_other = true;
+                }
+                KeyCode::Char(' ') => {
+                    let cur = modal.cursors.get(q_idx).copied().unwrap_or(0);
+                    if cur == other_row {
+                        modal.editing_other = true;
+                    } else if multi {
+                        if let Some(list) = modal.checked.get_mut(q_idx) {
+                            if let Some(pos) = list.iter().position(|&x| x == cur) {
+                                list.remove(pos);
+                            } else {
+                                list.push(cur);
+                                list.sort_unstable();
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(ch @ '1'..='6') => {
+                    let idx = ch as usize - '1' as usize;
+                    if idx < opt_len {
+                        if let Some(cur) = modal.cursors.get_mut(q_idx) {
+                            *cur = idx;
+                        }
+                        if multi {
+                            if let Some(list) = modal.checked.get_mut(q_idx) {
+                                if let Some(pos) = list.iter().position(|&x| x == idx) {
+                                    list.remove(pos);
+                                } else {
+                                    list.push(idx);
+                                    list.sort_unstable();
+                                }
+                            }
+                        } else if modal.active_q + 1 < q_len {
+                            modal.active_q += 1;
+                        } else {
+                            submit = Some(modal.build_answer());
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    let cur = modal.cursors.get(q_idx).copied().unwrap_or(0);
+                    let custom_empty = modal
+                        .custom_text
+                        .get(q_idx)
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true);
+                    if cur == other_row && custom_empty {
+                        modal.editing_other = true;
+                    } else if modal.active_q + 1 < q_len {
+                        modal.active_q += 1;
+                    } else {
+                        submit = Some(modal.build_answer());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if abort_turn {
+        state.cancel_active_turn(true, "cancelled");
+        return;
+    }
+    if let Some(answer) = submit {
+        submit_ask_user_modal(state, answer);
+    }
+}
+
+fn submit_ask_user_modal(state: &mut TuiState, answer: morpheus_runtime::AskUserAnswer) {
+    let Some(modal) = state.ask_user_modal.take() else {
+        return;
+    };
+    let cancelled = answer.cancelled;
+    if let Some(reply) = modal.reply {
+        let _ = reply.send(answer);
+    }
+    state.live_status = Some(if cancelled {
+        "question dismissed".into()
+    } else {
+        "answered question".into()
+    });
 }
 
 /// Send the chosen answer to the blocked worker and close the card.
@@ -26537,6 +29079,10 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     state.save_prefs();
                 }
                 13 => {
+                    state.terminal_notifications = !state.terminal_notifications;
+                    state.save_prefs();
+                }
+                14 => {
                     state.set_permission(next_permission(state.permission));
                 }
                 _ => {}
@@ -27403,6 +29949,200 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal,
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_ask_user_modal(frame: &mut Frame<'_>, area: Rect, modal: &AskUserModal, p: &TuiPalette) {
+    let Some(q) = modal.request.questions.get(modal.active_q) else {
+        return;
+    };
+    let q_len = modal.request.questions.len();
+    let cur = modal.cursors.get(modal.active_q).copied().unwrap_or(0);
+    let checked = modal
+        .checked
+        .get(modal.active_q)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let custom = modal
+        .custom_text
+        .get(modal.active_q)
+        .map(String::as_str)
+        .unwrap_or("");
+
+    let option_rows = (q.options.len() + 1) as u16;
+    let modal_w = area.width.saturating_sub(8).clamp(44, 84).min(area.width);
+    let modal_h = (option_rows + 11).min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.accent))
+        .style(Style::default().bg(p.surface));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let padded = Rect {
+        x: inner.x.saturating_add(1),
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+    if padded.width == 0 || padded.height == 0 {
+        return;
+    }
+
+    let mut header_spans = vec![Span::styled(
+        "QUESTION",
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+    )];
+    if q_len > 1 {
+        header_spans.push(Span::styled("  ", Style::default()));
+        for (idx, item) in modal.request.questions.iter().enumerate() {
+            let tab_label = morpheus_runtime::advisor::sanitize_single_line(
+                item.header.as_deref().unwrap_or(item.id.as_str()),
+                MAX_ASK_USER_LABEL_CHARS,
+            );
+            let active = idx == modal.active_q;
+            header_spans.push(Span::styled(
+                format!(" {} ", tab_label),
+                if active {
+                    Style::default()
+                        .fg(p.surface)
+                        .bg(p.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.muted).bg(p.surface_alt)
+                },
+            ));
+            header_spans.push(Span::styled(" ", Style::default()));
+        }
+    } else if let Some(badge) = q.header.as_deref() {
+        let safe_badge =
+            morpheus_runtime::advisor::sanitize_single_line(badge, MAX_ASK_USER_LABEL_CHARS);
+        header_spans.push(Span::styled(
+            format!("   {safe_badge}"),
+            Style::default().fg(p.muted),
+        ));
+    }
+    if q.multi_select {
+        header_spans.push(Span::styled(
+            "  [multi-select]",
+            Style::default().fg(p.accent_alt),
+        ));
+    }
+
+    let safe_question =
+        morpheus_runtime::advisor::sanitize_single_line(&q.question, MAX_ASK_USER_TEXT_CHARS);
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(header_spans),
+        Line::default(),
+        Line::from(Span::styled(
+            truncate_single_line(&safe_question, padded.width.saturating_sub(1) as usize),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+    ];
+
+    for (idx, opt) in q.options.iter().enumerate() {
+        let selected = idx == cur;
+        let is_checked = checked.contains(&idx);
+        let row_bg = if selected { p.surface_alt } else { p.surface };
+        let marker = if q.multi_select {
+            if is_checked {
+                "[x] "
+            } else {
+                "[ ] "
+            }
+        } else if selected {
+            "▸ "
+        } else {
+            "  "
+        };
+        let safe_label =
+            morpheus_runtime::advisor::sanitize_single_line(&opt.label, MAX_ASK_USER_LABEL_CHARS);
+        let mut row = vec![
+            Span::styled(marker, Style::default().fg(p.accent).bg(row_bg)),
+            Span::styled(
+                format!("{}. ", idx + 1),
+                Style::default().fg(p.muted).bg(row_bg),
+            ),
+            Span::styled(
+                safe_label,
+                Style::default()
+                    .fg(if selected { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ];
+        if opt.recommended {
+            row.push(Span::styled(
+                " (recommended)",
+                Style::default().fg(p.accent_alt).bg(row_bg),
+            ));
+        }
+        if let Some(desc) = opt.description.as_deref() {
+            let safe_desc =
+                morpheus_runtime::advisor::sanitize_single_line(desc, MAX_ASK_USER_LABEL_CHARS);
+            row.push(Span::styled(
+                format!(" · {safe_desc}"),
+                Style::default().fg(p.muted).bg(row_bg),
+            ));
+        }
+        lines.push(Line::from(row));
+    }
+
+    let other_selected = cur == q.options.len();
+    let other_bg = if other_selected {
+        p.surface_alt
+    } else {
+        p.surface
+    };
+    let safe_custom =
+        morpheus_runtime::advisor::sanitize_single_line(custom, MAX_ASK_USER_TEXT_CHARS);
+    let other_text = if modal.editing_other {
+        format!("Other: {safe_custom}▎")
+    } else if !safe_custom.is_empty() {
+        format!("Other: {safe_custom}")
+    } else {
+        "Other (press `o` or Enter to type custom answer)".to_string()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            if other_selected { "▸ " } else { "  " },
+            Style::default().fg(p.accent).bg(other_bg),
+        ),
+        Span::styled(
+            other_text,
+            Style::default()
+                .fg(if modal.editing_other || !custom.is_empty() {
+                    p.text
+                } else {
+                    p.muted
+                })
+                .bg(other_bg),
+        ),
+    ]));
+
+    let hint = if modal.editing_other {
+        "Type answer · Enter confirm · Esc back"
+    } else if q.multi_select {
+        "↑/↓ move · Space toggle · o custom · Tab next · Enter submit · Esc cancel"
+    } else if q_len > 1 {
+        "↑/↓ or 1-6 choose · o custom · Tab/←/→ switch · Enter next/submit · Esc cancel"
+    } else {
+        "↑/↓ or 1-6 choose · o custom · Enter submit · Esc cancel"
+    };
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(p.muted))));
+    frame.render_widget(Paragraph::new(lines), padded);
+}
+
 fn draw_settings_modal(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -27414,7 +30154,7 @@ fn draw_settings_modal(
     let modal_w = ((area.width as f32 * 0.62) as u16)
         .clamp(48, 76)
         .min(area.width);
-    let modal_h = 19u16.min(area.height);
+    let modal_h = 20u16.min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -27521,6 +30261,14 @@ fn draw_settings_modal(
                 "on (wheel & click)".into()
             } else {
                 "off (native select)".into()
+            },
+        ),
+        (
+            "Notifications",
+            if state.terminal_notifications {
+                "on (OSC 9/777)".into()
+            } else {
+                "off".into()
             },
         ),
         ("Permission", permission_val.into()),
@@ -28949,7 +31697,7 @@ fn draw_resume_picker(
                     SessionSource::MorpheusTab => p.accent,
                     SessionSource::Agy => p.accent,
                     SessionSource::Claude => p.warning,
-                    SessionSource::Pi => p.success,
+                    SessionSource::Pi | SessionSource::Omp => p.success,
                     SessionSource::Codex => p.accent_alt,
                     SessionSource::Reasonix => p.code_fg,
                     SessionSource::Qwen => p.code_fg,

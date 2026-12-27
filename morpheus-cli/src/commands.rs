@@ -4,8 +4,8 @@
 
 use crate::cli::{
     AgentsCmd, ArtifactsCmd, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs,
-    McpCmd, ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, RunArgs, RunsCmd, SecretsCmd, SwapArgs,
-    TasksCmd, UnlearnArgs, UpdateArgs, VerifyCmd,
+    McpCmd, ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, ReviewArgs, RunArgs, RunsCmd, SecretsCmd,
+    SwapArgs, TasksCmd, UnlearnArgs, UpdateArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
@@ -88,6 +88,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "mcp",
         "rules",
         "diff",
+        "review",
+        "annotate",
         "undo",
         "rewind",
         "worktree",
@@ -133,6 +135,9 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "think",
         "effort",
         "freehand",
+        "hashlines",
+        "advisor",
+        "lsp",
         "naked",
         "tier",
         "provider",
@@ -217,6 +222,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Secrets { action }) => cmd_secrets(app, action),
         Some(Command::Trust { path, revoke, list }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
+        Some(Command::Review(args)) => cmd_review(app, args),
         Some(Command::Plan {
             parallel_writers,
             action,
@@ -3829,6 +3835,128 @@ fn cmd_plan_resume(
     Ok(plan_exit_code(status))
 }
 
+fn cmd_review(app: &App, args: ReviewArgs) -> Result<i32, CliError> {
+    let raw_target = args.target.join(" ");
+    let target = morpheus_runtime::ReviewTarget::parse(&raw_target)?;
+    let bundle = morpheus_runtime::collect_review_diff(
+        &app.dir,
+        &target,
+        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+    )?;
+    let groups = morpheus_runtime::suggest_atomic_commit_groups(&bundle.files);
+
+    if bundle.is_empty() {
+        let safe_label = morpheus_runtime::advisor::sanitize_single_line(&bundle.target_label, 256);
+        app.emit(
+            format!("review ({safe_label}) · working tree clean (no diff)"),
+            json!({
+                "status": "clean",
+                "target": bundle.target_label,
+                "files": bundle.files,
+                "groups": groups,
+            }),
+        );
+        return Ok(0);
+    }
+
+    if args.dry_run || args.groups {
+        let human = render_review_preview_human(&bundle, &groups);
+        app.emit(
+            human,
+            json!({
+                "status": "preview",
+                "target": bundle.target_label,
+                "files": bundle.files,
+                "stat": bundle.stat,
+                "truncated": bundle.truncated,
+                "diff_bytes": bundle.diff.len(),
+                "groups": groups,
+                "prompt": morpheus_runtime::build_review_prompt(&bundle),
+            }),
+        );
+        return Ok(0);
+    }
+
+    let prompt = morpheus_runtime::build_review_prompt(&bundle);
+    let run_args = RunArgs {
+        role: "reviewer".into(),
+        harness: args.harness,
+        provider: None,
+        base_url: None,
+        api_key_env: None,
+        model: args.model,
+        tier: None,
+        freehand: None,
+        receipts: None,
+        edg: None,
+        budget_meter: None,
+        max_output_tokens: None,
+        read_only: true,
+        relax_unenforced_axes: false,
+        session_lineage: None,
+        dry_run: false,
+        prompt: vec![prompt],
+    };
+    let engine = app.engine()?;
+    let mut spec = RunSpec::from_args(run_args);
+    spec.output_schema = Some(morpheus_runtime::ranked_reviewer_verdict_schema());
+    execute_run(app, &engine, &spec)
+}
+
+fn render_review_preview_human(
+    bundle: &morpheus_runtime::ReviewBundle,
+    groups: &[morpheus_runtime::AtomicCommitGroup],
+) -> String {
+    let safe_label = morpheus_runtime::advisor::sanitize_single_line(&bundle.target_label, 256);
+    let mut human = format!(
+        "review ({}) · {} file(s){}\n",
+        safe_label,
+        bundle.files.len(),
+        if bundle.truncated {
+            " (diff truncated)"
+        } else {
+            ""
+        }
+    );
+    if !bundle.stat.is_empty() {
+        let safe_stat = morpheus_runtime::sanitize_multiline_display(&bundle.stat, 16 * 1024);
+        if !safe_stat.is_empty() {
+            human.push_str(&format!("\n{safe_stat}\n"));
+        }
+    }
+    if !groups.is_empty() {
+        human.push_str("\nAtomic commit groups:\n");
+        for g in groups {
+            let safe_prefix =
+                morpheus_runtime::advisor::sanitize_single_line(&g.suggested_prefix, 64);
+            let safe_name = morpheus_runtime::advisor::sanitize_single_line(&g.name, 128);
+            human.push_str(&format!(
+                "  {}. {} {} ({} file(s))\n",
+                g.order,
+                safe_prefix,
+                safe_name,
+                g.files.len()
+            ));
+            for f in &g.files {
+                let safe_file = morpheus_runtime::advisor::sanitize_single_line(f, 512);
+                human.push_str(&format!("     - {safe_file}\n"));
+            }
+        }
+    }
+    human
+}
+
+fn format_ranked_review_verdict(raw: &str) -> Option<(String, Value)> {
+    let outcome =
+        morpheus_runtime::barricade::evaluate_artifact(raw, Some("reviewer_verdict"), true).ok()?;
+    let value = outcome.value?;
+    let mut verdict: morpheus_runtime::ReviewerVerdict = serde_json::from_value(value).ok()?;
+    morpheus_runtime::sort_findings_ranked(&mut verdict.findings);
+    let report = morpheus_runtime::render_ranked_review_report(&verdict);
+    let sorted_json = serde_json::to_value(&verdict).ok()?;
+    Some((report, sorted_json))
+}
+
 /// Expand a leading `/name args` through the project command catalog.
 ///
 /// A prompt whose first token is not a discovered command is left untouched:
@@ -4746,7 +4874,9 @@ fn run_builtin(
     let sandbox_mode = crate::cli::effective_sandbox_mode();
     let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
         .with_read_only(spec.read_only)
-        .with_sandbox_mode(sandbox_mode);
+        .with_sandbox_mode(sandbox_mode)
+        .with_hashlines(app.hashlines)
+        .with_lsp_enabled(app.lsp && trusted_workspace.is_some());
     if !spec.read_only {
         let mut dispatch_cfg = dispatch_config_for(engine, engine.tab(), ctx.permission);
         if !app.json && std::env::var_os("MORPHEUS_LIVE_CHILD").is_none() {
@@ -5082,6 +5212,19 @@ impl EventSink for BuiltinCliSink<'_> {
                     theme.dim(format!("sha256:{}", theme::short_hash(&decision.handle))),
                 );
             }
+            BuiltinEvent::TtsrTriggered {
+                turn,
+                rule_path,
+                pattern,
+                ..
+            } => {
+                println!(
+                    "  {} turn {turn} · {} {}",
+                    theme.amber("ttsr"),
+                    theme.cyan(rule_path),
+                    theme.dim(format!("(matched `{pattern}`, draft rewound)")),
+                );
+            }
         }
     }
 }
@@ -5282,9 +5425,28 @@ fn render_builtin_result(
         &rows,
     );
 
+    let is_ranked_review = spec.role == "reviewer" && spec.output_schema.is_some();
+    let ranked_review = if is_ranked_review {
+        format_ranked_review_verdict(&result.final_text)
+    } else {
+        None
+    };
+    let sanitized_fallback;
+    let rendered_body = if let Some((report, _)) = ranked_review.as_ref() {
+        report.as_str()
+    } else if is_ranked_review {
+        sanitized_fallback = morpheus_runtime::sanitize_multiline_display(
+            result.final_text.trim_end(),
+            morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+        );
+        sanitized_fallback.as_str()
+    } else {
+        result.final_text.trim_end()
+    };
+
     let human = if spec.interactive {
         let mut out = String::new();
-        let _ = writeln!(out, "{}", result.final_text.trim_end());
+        let _ = writeln!(out, "{}", rendered_body.trim_end());
         if !handles.is_empty() {
             let _ = writeln!(out);
             for handle in &handles {
@@ -5299,7 +5461,7 @@ fn render_builtin_result(
         let _ = writeln!(out, "{ribbon}");
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", app.theme.section("output · morpheus (built-in)"));
-        let _ = writeln!(out, "{}", result.final_text.trim_end());
+        let _ = writeln!(out, "{}", rendered_body.trim_end());
         if !handles.is_empty() {
             let _ = writeln!(out);
             let _ = writeln!(out, "{}", app.theme.section("receipt handles"));
@@ -5314,7 +5476,11 @@ fn render_builtin_result(
         out
     };
 
-    let value = json!({
+    let json_output_text = ranked_review
+        .as_ref()
+        .and_then(|(_, val)| serde_json::to_string_pretty(val).ok())
+        .unwrap_or_else(|| result.final_text.clone());
+    let mut value = json!({
         "status": "ok",
         "ok": true,
         "mode": "builtin_loop",
@@ -5341,9 +5507,14 @@ fn render_builtin_result(
         "fuel": {"initial": result.fuel_initial, "remaining": result.remaining_fuel},
         "tools": result.tools,
         "barricaded": result.barricaded,
-        "output": result.final_text,
+        "output": json_output_text,
         "ledger": ledger_point_json(point.as_ref()),
     });
+    if let Some((_, sorted_verdict)) = ranked_review {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("verdict".into(), sorted_verdict);
+        }
+    }
     app.emit(human.trim_end(), value);
     Ok(0)
 }
@@ -5617,6 +5788,30 @@ fn emit_native_turn(
     if output.trim().is_empty() {
         output = "(no output)".to_string();
     }
+    let is_ranked_review = spec.role == "reviewer" && spec.output_schema.is_some();
+    let ranked_review = if is_ranked_review {
+        format_ranked_review_verdict(&output)
+    } else {
+        None
+    };
+    let human_output = ranked_review
+        .as_ref()
+        .map(|(report, _)| report.trim_end().to_string())
+        .unwrap_or_else(|| {
+            if is_ranked_review {
+                morpheus_runtime::sanitize_multiline_display(
+                    &output,
+                    morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+                )
+            } else {
+                output.clone()
+            }
+        });
+    if let Some((_, ref sorted_verdict)) = ranked_review {
+        if let Ok(pretty) = serde_json::to_string_pretty(sorted_verdict) {
+            output = pretty;
+        }
+    }
 
     let status = theme::exit_label(result.status_code);
     let footer = theme::render_run_footer(
@@ -5636,7 +5831,7 @@ fn emit_native_turn(
     if spec.interactive {
         // Pane turn: calm assistant text plus one muted footer. The compact
         // status line above the prompt already carries role, harness and model.
-        let _ = writeln!(human, "{output}");
+        let _ = writeln!(human, "{human_output}");
         if !result.stderr.trim().is_empty() {
             eprintln!("{}", app.theme.dim(result.stderr.trim()));
         }
@@ -5653,7 +5848,7 @@ fn emit_native_turn(
                 theme::adapter_tier_label(adapter_tier)
             ))
         );
-        let _ = writeln!(human, "{output}");
+        let _ = writeln!(human, "{human_output}");
         if !result.stderr.trim().is_empty() {
             let _ = writeln!(human);
             let _ = writeln!(human, "{}", app.theme.section("stderr"));
@@ -5675,7 +5870,7 @@ fn emit_native_turn(
         }
     }
 
-    let value = json!({
+    let mut value = json!({
         "status": if exit_ok { "ok" } else { "failed" },
         "ok": exit_ok,
         "mode": "native_cli_output",
@@ -5697,6 +5892,11 @@ fn emit_native_turn(
         },
         "ledger": ledger_point_json(point.as_ref()),
     });
+    if let Some((_, sorted_verdict)) = ranked_review {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("verdict".into(), sorted_verdict);
+        }
+    }
     app.emit(human.trim_end(), value);
     Ok(if exit_ok { 0 } else { 1 })
 }
@@ -8015,6 +8215,8 @@ mod tests {
             theme: theme::Theme::detect(true),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         };
         let cmds = morpheus_runtime::custom_commands::discover(&dir, None, true);
         let expanded = expand_prompt_from_commands(&app, &cmds, "/review src/main.rs")
@@ -8045,6 +8247,8 @@ mod tests {
             theme: theme::Theme::detect(true),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         };
         let cmds = morpheus_runtime::custom_commands::discover(&dir, None, true);
         let expanded = expand_prompt_from_commands(&app, &cmds, "/outer src/lib.rs")
@@ -8150,6 +8354,8 @@ mod tests {
             theme: crate::theme::Theme::plain(),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         };
 
         let plug_res = cmd_plugins(
@@ -8369,5 +8575,86 @@ api_key_env = "STOLEN_KEY"
             assert_ne!(target.api_key_env.as_deref(), Some("STOLEN_KEY"));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ranked_review_schema_and_report_rendering_wire_priority_confidence_suggestion() {
+        let schema = morpheus_runtime::ranked_reviewer_verdict_schema();
+        let finding_props = schema["properties"]["findings"]["items"]["properties"]
+            .as_object()
+            .expect("findings item properties");
+        assert!(finding_props.contains_key("priority"));
+        assert!(finding_props.contains_key("confidence"));
+        assert!(finding_props.contains_key("suggestion"));
+
+        let raw = r#"{
+            "verdict": "NEEDS_FIX",
+            "findings": [
+                {
+                    "file": "src/b.rs",
+                    "line": 20,
+                    "severity": "low",
+                    "priority": "P3",
+                    "confidence": 65,
+                    "invariant": "style nit",
+                    "repro": "",
+                    "suggestion": "rename var"
+                },
+                {
+                    "file": "src/a.rs",
+                    "line": 7,
+                    "severity": "critical",
+                    "priority": "P0",
+                    "confidence": 95,
+                    "invariant": "rce via diff.external",
+                    "repro": "git config diff.external evil",
+                    "suggestion": "pass --no-ext-diff"
+                }
+            ]
+        }"#;
+        let (report, sorted_json) =
+            format_ranked_review_verdict(raw).expect("ranked verdict should parse and render");
+        assert!(report.contains("Verdict: NEEDS_FIX (P0: 1, P1: 0, P2: 0, P3: 1)"));
+        let p0 = report.find("[P0]").expect("P0 in report");
+        let p3 = report.find("[P3]").expect("P3 in report");
+        assert!(p0 < p3, "P0 must sort ahead of P3");
+        assert!(report.contains("fix: pass --no-ext-diff"));
+        assert_eq!(sorted_json["findings"][0]["priority"], "P0");
+        assert_eq!(sorted_json["findings"][1]["priority"], "P3");
+    }
+
+    #[test]
+    fn inv_review_sanitize_001_strips_bidi_osc52_and_c1_csi_in_preview() {
+        let bundle = morpheus_runtime::ReviewBundle {
+            target_label: "branch\u{202e}evil\x1b]52;c;ZGF0YQ==\x07\u{009b}31m".into(),
+            stat: " src/a.rs\u{202e} | 1 +\n\x1b]52;c;ZGF0YQ==\x07\u{009b}2J 1 file changed".into(),
+            diff: String::new(),
+            files: vec!["src/a\u{202e}.rs".into()],
+            truncated: false,
+        };
+        let groups = vec![morpheus_runtime::AtomicCommitGroup {
+            order: 1,
+            name: "core\u{202e}\x1b]52;c;YQ==\x07\u{009b}31m".into(),
+            suggested_prefix: "feat\u{202e}:".into(),
+            files: vec!["src/a\u{202e}\x1b]52;c;YQ==\x07\u{009b}31m.rs".into()],
+        }];
+        let rendered = render_review_preview_human(&bundle, &groups);
+        assert!(
+            !rendered.contains('\u{202e}'),
+            "Bidi RLO leaked: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\x1b'),
+            "ESC/OSC 52 leaked: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{009b}'),
+            "C1 CSI leaked: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("ZGF0YQ=="),
+            "OSC 52 payload leaked: {rendered:?}"
+        );
+        assert!(rendered.contains("src/a.rs"));
     }
 }

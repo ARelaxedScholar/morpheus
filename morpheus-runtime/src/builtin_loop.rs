@@ -29,9 +29,10 @@ use crate::providers::{
 use crate::sandbox::{SandboxMode, SandboxPolicy};
 use crate::sessions::SessionLineageRecord;
 use crate::tools::{
-    active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
-    toolset_granted, workspace_granted, DispatchConfig, DispatchEvent, DispatchMonitor,
-    DispatchTarget, InProcessDispatchResult, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
+    active_tools_with_extensions, ask_user_tool, enter_in_process_dispatch,
+    in_process_dispatch_depth, tool_names, toolset_granted, workspace_granted, AskUserHandler,
+    DispatchConfig, DispatchEvent, DispatchMonitor, DispatchTarget, InProcessDispatchResult,
+    ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
 };
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
@@ -39,10 +40,259 @@ use morpheus_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct TtsrMatch {
+    sha256: String,
+    relative_path: String,
+    pattern: String,
+    body: String,
+    excerpt: String,
+}
+
+fn trim_rolling_window(buf: &mut String, max_bytes: usize) {
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn parse_hex4(chars: &[char], start: usize) -> Option<u16> {
+    if start + 4 > chars.len() {
+        return None;
+    }
+    let mut val = 0u16;
+    for &ch in &chars[start..start + 4] {
+        let digit = ch.to_digit(16)? as u16;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn decode_json_string_escapes(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c == '\\' {
+            if i >= chars.len() {
+                out.push('\\');
+                break;
+            }
+            let esc = chars[i];
+            i += 1;
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    if let Some(code_unit) = parse_hex4(&chars, i) {
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code_unit) {
+                            if i + 6 <= chars.len() && chars[i] == '\\' && chars[i + 1] == 'u' {
+                                if let Some(low) = parse_hex4(&chars, i + 2) {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        i += 6;
+                                        let cp = 0x10000
+                                            + (((code_unit as u32 - 0xD800) << 10)
+                                                | (low as u32 - 0xDC00));
+                                        if let Some(decoded) = char::from_u32(cp) {
+                                            out.push(decoded);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if let Some(decoded) = char::from_u32(code_unit as u32) {
+                            out.push(decoded);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    } else {
+                        out.push('\\');
+                        out.push('u');
+                    }
+                }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn scan_ttsr_delta(
+    buf: &mut String,
+    delta: &str,
+    max_bytes: usize,
+    rules: &mut [(
+        crate::instructions::CompiledTtsrRule,
+        crate::hooks::RegexScratch,
+    )],
+    decode_json_escapes: bool,
+) -> Option<TtsrMatch> {
+    if delta.is_empty() {
+        return None;
+    }
+    // Scan the full previous_tail + delta before trimming the rolling tail so
+    // an oversized single delta (> max_bytes) never drops leading bytes unscanned.
+    buf.push_str(delta);
+    let mut hit = match_ttsr(rules, buf);
+    if hit.is_none() && decode_json_escapes && buf.contains('\\') {
+        let decoded = decode_json_string_escapes(buf);
+        hit = match_ttsr(rules, &decoded);
+    }
+    trim_rolling_window(buf, max_bytes);
+    hit
+}
+
+fn ttsr_excerpt(haystack: &str) -> String {
+    const MAX_EXCERPT_CHARS: usize = 160;
+    let collapsed: String = haystack.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total_chars = collapsed.chars().count();
+    if total_chars <= MAX_EXCERPT_CHARS {
+        return collapsed;
+    }
+    let skip = total_chars - MAX_EXCERPT_CHARS;
+    let tail: String = collapsed.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+fn match_ttsr(
+    rules: &mut [(
+        crate::instructions::CompiledTtsrRule,
+        crate::hooks::RegexScratch,
+    )],
+    haystack: &str,
+) -> Option<TtsrMatch> {
+    if haystack.is_empty() {
+        return None;
+    }
+    for (rule, scratch) in rules.iter_mut() {
+        if rule.regex.is_match_with_scratch(haystack, scratch) {
+            return Some(TtsrMatch {
+                sha256: rule.sha256.clone(),
+                relative_path: rule.relative_path.clone(),
+                pattern: rule.pattern.clone(),
+                body: rule.body.clone(),
+                excerpt: ttsr_excerpt(haystack),
+            });
+        }
+    }
+    None
+}
+
+fn match_ttsr_in_value(
+    rules: &mut [(
+        crate::instructions::CompiledTtsrRule,
+        crate::hooks::RegexScratch,
+    )],
+    value: &Value,
+) -> Option<TtsrMatch> {
+    match value {
+        Value::String(s) => match_ttsr(rules, s),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(hit) = match_ttsr_in_value(rules, item) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(hit) = match_ttsr(rules, k) {
+                    return Some(hit);
+                }
+                if let Some(hit) = match_ttsr_in_value(rules, v) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn match_ttsr_in_tool_calls(
+    rules: &mut [(
+        crate::instructions::CompiledTtsrRule,
+        crate::hooks::RegexScratch,
+    )],
+    tool_calls: &[ToolCall],
+) -> Option<TtsrMatch> {
+    if tool_calls.is_empty() {
+        return None;
+    }
+    if let Ok(serialized) = serde_json::to_string(tool_calls) {
+        if let Some(hit) = match_ttsr(rules, &serialized) {
+            return Some(hit);
+        }
+    }
+    for call in tool_calls {
+        if let Some(hit) = match_ttsr(rules, &call.name) {
+            return Some(hit);
+        }
+        if let Some(hit) = match_ttsr_in_value(rules, &call.input) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn apply_ttsr_rewind(
+    state: &mut LoopState<'_>,
+    turn: u64,
+    hit: TtsrMatch,
+    sink: &mut dyn EventSink,
+) {
+    state.injected_ttsr_rules.insert(hit.sha256);
+    sink.emit(&BuiltinEvent::TtsrTriggered {
+        turn,
+        rule_path: hit.relative_path.clone(),
+        pattern: hit.pattern.clone(),
+        excerpt: hit.excerpt,
+    });
+    let reminder = format!(
+        "[TTSR RULE · {} · sticky]\nTriggered by pattern `{}` in your previous draft, which was discarded before execution. Follow this rule and retry:\n\n{}",
+        hit.relative_path, hit.pattern, hit.body
+    );
+    let msgs = Arc::make_mut(&mut state.messages);
+    if msgs
+        .last()
+        .is_some_and(|m| matches!(m.role, MessageRole::User | MessageRole::Tool))
+    {
+        msgs.push(Message::assistant_text("[draft rewound by TTSR rule]"));
+    }
+    msgs.push(Message::user_text(reminder));
+    crate::diagnostics::record(
+        crate::diagnostics::DiagnosticEventKind::Phase,
+        Some("builtin"),
+        format!(
+            "turn {turn} rewound by TTSR rule {} (pattern `{}`)",
+            hit.relative_path, hit.pattern
+        ),
+    );
+}
 
 #[inline]
 fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
@@ -79,6 +329,996 @@ pub fn is_truncated_stop_reason(stop_reason: Option<&str>) -> bool {
         let trimmed = reason.trim();
         trimmed.eq_ignore_ascii_case("length") || trimmed.eq_ignore_ascii_case("max_tokens")
     })
+}
+
+/// Maximum nested Markdown container depth tracked by [`detect_magic_thinking_effort`].
+const MAX_CONTAINER_DEPTH: usize = 64;
+
+/// CommonMark 2.2 line splitter recognizing `\r\n`, `\n`, and lone `\r`.
+struct CmLines<'a> {
+    rest: &'a str,
+}
+
+impl<'a> CmLines<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { rest: input }
+    }
+}
+
+impl<'a> Iterator for CmLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                let line = &self.rest[..i];
+                self.rest = &self.rest[i + 1..];
+                return Some(line);
+            }
+            if b == b'\r' {
+                let line = &self.rest[..i];
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    self.rest = &self.rest[i + 2..];
+                } else {
+                    self.rest = &self.rest[i + 1..];
+                }
+                return Some(line);
+            }
+        }
+        let line = self.rest;
+        self.rest = "";
+        Some(line)
+    }
+}
+
+/// Strict CommonMark ASCII blank line check (only space `0x20` and tab `0x09`).
+/// Unicode whitespace such as NBSP (`\u{00A0}`) is NOT blank in CommonMark.
+#[inline]
+fn is_cm_blank(s: &str) -> bool {
+    s.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Attempt to consume one CommonMark 4.7 link reference definition from the
+/// start of `s`. Returns `Some(rest_after_def)` if a valid definition was
+/// consumed, or `None` otherwise.
+fn consume_one_link_ref_def(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut spaces = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' && spaces < 3 {
+        i += 1;
+        spaces += 1;
+    }
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    // Link label: 1..=999 chars, at least one non-whitespace, no unescaped `[` or `]`.
+    let mut label_chars = 0usize;
+    let mut has_non_ws = false;
+    let mut closed_label = false;
+    while i < bytes.len() {
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            i += 1;
+            label_chars += 1;
+            if let Some(esc) = s[i..].chars().next() {
+                i += esc.len_utf8();
+                label_chars += 1;
+                if !matches!(esc, ' ' | '\t' | '\n') {
+                    has_non_ws = true;
+                }
+            }
+            if label_chars > 999 {
+                return None;
+            }
+            continue;
+        }
+        if ch == '[' {
+            return None;
+        }
+        if ch == ']' {
+            i += 1;
+            closed_label = true;
+            break;
+        }
+        if !matches!(ch, ' ' | '\t' | '\n') {
+            has_non_ws = true;
+        }
+        i += ch.len_utf8();
+        label_chars += 1;
+        if label_chars > 999 {
+            return None;
+        }
+    }
+    if !closed_label || !has_non_ws || bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    // Optional spaces/tabs and up to one line ending before destination.
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'\n') {
+        i += 1;
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    // Link destination: `<...>` or bare non-whitespace with balanced parens.
+    if bytes[i] == b'<' {
+        i += 1;
+        let mut closed_dest = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                i += 2;
+                continue;
+            }
+            if b == b'\n' || b == b'<' {
+                return None;
+            }
+            if b == b'>' {
+                i += 1;
+                closed_dest = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed_dest {
+            return None;
+        }
+    } else {
+        let dest_start = i;
+        let mut paren_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b' ' || b == b'\t' || b == b'\n' || b <= 0x1F || b == 0x7F {
+                break;
+            }
+            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+                if paren_depth > 32 {
+                    return None;
+                }
+            } else if b == b')' {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            i += 1;
+        }
+        if i == dest_start || paren_depth != 0 {
+            return None;
+        }
+    }
+
+    let after_dest = i;
+    // Try optional link title if separated by whitespace / single newline.
+    let mut ti = after_dest;
+    let mut saw_ws = false;
+    let mut saw_nl = false;
+    while matches!(bytes.get(ti), Some(b' ' | b'\t')) {
+        ti += 1;
+        saw_ws = true;
+    }
+    if bytes.get(ti) == Some(&b'\n') {
+        ti += 1;
+        saw_ws = true;
+        saw_nl = true;
+        while matches!(bytes.get(ti), Some(b' ' | b'\t')) {
+            ti += 1;
+        }
+    }
+    if saw_ws {
+        if let Some(&open) = bytes.get(ti) {
+            let close = match open {
+                b'"' => Some(b'"'),
+                b'\'' => Some(b'\''),
+                b'(' => Some(b')'),
+                _ => None,
+            };
+            if let Some(close_b) = close {
+                ti += 1;
+                let mut closed_title = false;
+                let mut blank_line_in_title = false;
+                while ti < bytes.len() {
+                    let b = bytes[ti];
+                    if b == b'\\' && ti + 1 < bytes.len() && bytes[ti + 1].is_ascii_punctuation() {
+                        ti += 2;
+                        continue;
+                    }
+                    if open == b'(' && b == b'(' {
+                        break;
+                    }
+                    if b == close_b {
+                        ti += 1;
+                        closed_title = true;
+                        break;
+                    }
+                    if b == b'\n' {
+                        ti += 1;
+                        let mut peek = ti;
+                        while matches!(bytes.get(peek), Some(b' ' | b'\t')) {
+                            peek += 1;
+                        }
+                        if peek >= bytes.len() || bytes[peek] == b'\n' {
+                            blank_line_in_title = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    ti += 1;
+                }
+                if closed_title && !blank_line_in_title {
+                    while matches!(bytes.get(ti), Some(b' ' | b'\t')) {
+                        ti += 1;
+                    }
+                    if ti == bytes.len() {
+                        return Some(&s[ti..]);
+                    }
+                    if bytes[ti] == b'\n' {
+                        return Some(&s[ti + 1..]);
+                    }
+                }
+            }
+        }
+    }
+
+    // No valid title ending at EOL; destination itself must end the line
+    // (or have been followed by a newline before a rejected title).
+    if saw_nl {
+        let mut d = after_dest;
+        while matches!(bytes.get(d), Some(b' ' | b'\t')) {
+            d += 1;
+        }
+        if bytes.get(d) == Some(&b'\n') {
+            return Some(&s[d + 1..]);
+        }
+    }
+    let mut d = after_dest;
+    while matches!(bytes.get(d), Some(b' ' | b'\t')) {
+        d += 1;
+    }
+    if d == bytes.len() {
+        Some(&s[d..])
+    } else if bytes[d] == b'\n' {
+        Some(&s[d + 1..])
+    } else {
+        None
+    }
+}
+
+/// Strip zero or more leading CommonMark 4.7 link reference definitions from a
+/// paragraph buffer.
+fn strip_leading_link_ref_defs(mut s: &str) -> &str {
+    while let Some(next) = consume_one_link_ref_def(s) {
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    s
+}
+
+/// Detect prose-only magic thinking-effort keywords (`ultrathink` -> `"high"`,
+/// `chillax` -> `"low"`), ignoring fenced code blocks (`` ``` `` / `~~~`),
+/// CommonMark indented code blocks (`>= 4` spaces or `\t`), HTML comment blocks,
+/// link reference definitions, and inline backtick code spans.
+/// Case-insensitive Unicode whole-word matching; the last match wins.
+/// Strictly O(N) time even for adversarial unmatched distinct backtick runs.
+fn scan_paragraph_for_magic(buf: &str, last: &mut Option<&'static str>) {
+    let bytes = buf.as_bytes();
+    // Pre-index all maximal contiguous backtick runs by length in one O(N) pass
+    // so unmatched runs never rescan to EOF.
+    let mut runs_by_len: HashMap<usize, VecDeque<(usize, usize)>> = HashMap::new();
+    let mut p = 0usize;
+    while p < bytes.len() {
+        if bytes[p] == b'`' {
+            let start = p;
+            while p < bytes.len() && bytes[p] == b'`' {
+                p += 1;
+            }
+            runs_by_len
+                .entry(p - start)
+                .or_default()
+                .push_back((start, p));
+        } else {
+            p += 1;
+        }
+    }
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            let after_open = i;
+            if let Some(queue) = runs_by_len.get_mut(&tick_len) {
+                while queue.front().is_some_and(|&(s, _)| s < after_open) {
+                    queue.pop_front();
+                }
+                if let Some(&(_, close_end)) = queue.front() {
+                    i = close_end;
+                    continue;
+                }
+            }
+            i = after_open;
+            continue;
+        }
+        let Some(ch) = buf[i..].chars().next() else {
+            break;
+        };
+        if ch.is_alphanumeric() || ch == '_' {
+            let start = i;
+            i += ch.len_utf8();
+            while let Some(next) = buf[i..].chars().next() {
+                if next.is_alphanumeric() || next == '_' {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &buf[start..i];
+            if word.eq_ignore_ascii_case("ultrathink") {
+                *last = Some("high");
+            } else if word.eq_ignore_ascii_case("chillax") {
+                *last = Some("low");
+            }
+        } else {
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn flush_paragraph_for_magic(paragraph_buf: &mut String, last: &mut Option<&'static str>) {
+    let remaining = strip_leading_link_ref_defs(paragraph_buf);
+    if !is_cm_blank(remaining) {
+        scan_paragraph_for_magic(remaining, last);
+    }
+    paragraph_buf.clear();
+}
+
+/// CommonMark ATX heading (after 0..=3 columns of indentation):
+/// 1..=6 `#` characters followed by space, tab, or end of line.
+fn is_atx_heading(after_indent: &str) -> bool {
+    let hashes = after_indent.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    match after_indent.as_bytes().get(hashes) {
+        None | Some(b' ' | b'\t') => true,
+        Some(_) => false,
+    }
+}
+
+/// CommonMark thematic break (after 0..=3 columns of indentation):
+/// 3 or more matching `-`, `*`, or `_` characters with only optional spaces/tabs.
+fn is_thematic_break(after_indent: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for &b in after_indent.as_bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' => {
+                if let Some(m) = marker {
+                    if m != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+/// CommonMark Setext heading underline (4.3, after 0..=3 columns of indentation):
+/// 1 or more `=` or 1 or more `-` characters with only optional trailing spaces/tabs.
+fn is_setext_heading_underline(after_indent: &str) -> bool {
+    let bytes = after_indent.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first != b'=' && first != b'-' {
+        return false;
+    }
+    let run = bytes.iter().take_while(|&&b| b == first).count();
+    bytes[run..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+/// CommonMark fenced code block opener (4.5, after 0..=3 columns of indentation):
+/// 3+ `` ` `` (with no `` ` `` in info string) or 3+ `~`.
+fn parse_fenced_code_opener(after_indent: &str) -> Option<(char, usize)> {
+    let fc @ ('`' | '~') = after_indent.chars().next()? else {
+        return None;
+    };
+    let run = after_indent.chars().take_while(|&c| c == fc).count();
+    if run < 3 {
+        return None;
+    }
+    let fence_rest = &after_indent[run * fc.len_utf8()..];
+    if fc == '~' || !fence_rest.contains('`') {
+        Some((fc, run))
+    } else {
+        None
+    }
+}
+
+/// Measure leading space/tab indentation starting at virtual column `start_col`
+/// (CommonMark tab stop = 4). Returns `(cols_added, bytes_consumed, end_col)`.
+fn measure_indent_from(s: &str, start_col: usize) -> (usize, usize, usize) {
+    let mut col = start_col;
+    let mut bytes = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b' ' => {
+                col += 1;
+                bytes += 1;
+            }
+            b'\t' => {
+                col += 4 - (col % 4);
+                bytes += 1;
+            }
+            _ => break,
+        }
+    }
+    (col - start_col, bytes, col)
+}
+
+/// Consume `needed` virtual columns (CommonMark tab stop = 4) from
+/// `(rest, col, pending_spaces)`, splitting a partially consumed tab into
+/// `pending_spaces`. Returns `None` if fewer than `needed` leading space/tab
+/// columns are available.
+fn consume_columns(
+    rest: &str,
+    mut col: usize,
+    mut pending_spaces: usize,
+    mut needed: usize,
+) -> Option<(&str, usize, usize)> {
+    if pending_spaces >= needed {
+        pending_spaces -= needed;
+        return Some((rest, col, pending_spaces));
+    }
+    needed -= pending_spaces;
+    pending_spaces = 0;
+
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+    while needed > 0 {
+        match bytes.get(idx).copied() {
+            Some(b' ') => {
+                col += 1;
+                idx += 1;
+                needed -= 1;
+            }
+            Some(b'\t') => {
+                let w = 4 - (col % 4);
+                col += w;
+                idx += 1;
+                if w <= needed {
+                    needed -= w;
+                } else {
+                    pending_spaces = w - needed;
+                    needed = 0;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((&rest[idx..], col, pending_spaces))
+}
+
+/// Match and consume a single CommonMark blockquote marker (`0..=3` leading
+/// space columns + `>` + optional 1 space or 1 virtual column of a following
+/// `\t`) starting from `(rest, col, pending_spaces)`.
+fn try_consume_blockquote(
+    rest: &str,
+    col: usize,
+    pending_spaces: usize,
+) -> Option<(&str, usize, usize)> {
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+    let mut probe_spaces = pending_spaces;
+    let mut probe_col = col;
+    while idx < bytes.len() && probe_spaces <= 3 {
+        match bytes[idx] {
+            b' ' => {
+                probe_spaces += 1;
+                probe_col += 1;
+                idx += 1;
+            }
+            b'\t' => {
+                let w = 4 - (probe_col % 4);
+                probe_spaces += w;
+                probe_col += w;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    if probe_spaces > 3 || bytes.get(idx) != Some(&b'>') {
+        return None;
+    }
+    idx += 1;
+    probe_col += 1;
+    let new_pending = if bytes.get(idx) == Some(&b' ') {
+        idx += 1;
+        probe_col += 1;
+        0
+    } else if bytes.get(idx) == Some(&b'\t') {
+        let w = 4 - (probe_col % 4);
+        idx += 1;
+        probe_col += w;
+        w.saturating_sub(1)
+    } else {
+        0
+    };
+    Some((&rest[idx..], probe_col, new_pending))
+}
+
+struct ListMarker<'a> {
+    is_bullet: bool,
+    ordered_num: usize,
+    marker_width: usize,
+    spaces_cols: usize,
+    rest_start_col: usize,
+    rest_after_spaces: &'a str,
+}
+
+/// Parse a CommonMark bullet (`-`, `*`, `+`) or ordered (`1.` / `1)`) list marker
+/// at the start of `after_indent`, given its starting virtual column `marker_start_col`.
+fn parse_list_marker(after_indent: &str, marker_start_col: usize) -> Option<ListMarker<'_>> {
+    let bytes = after_indent.as_bytes();
+    let &first = bytes.first()?;
+    let (is_bullet, ordered_num, marker_width) = if matches!(first, b'-' | b'*' | b'+') {
+        (true, 0usize, 1usize)
+    } else if first.is_ascii_digit() {
+        let mut digits = 0usize;
+        while digits < 9 && bytes.get(digits).is_some_and(u8::is_ascii_digit) {
+            digits += 1;
+        }
+        let delim = *bytes.get(digits)?;
+        if delim != b'.' && delim != b')' {
+            return None;
+        }
+        let num = after_indent[..digits].parse::<usize>().ok()?;
+        (false, num, digits + 1)
+    } else {
+        return None;
+    };
+
+    let marker_end_col = marker_start_col + marker_width;
+    let after_marker = &after_indent[marker_width..];
+    if after_marker.is_empty() {
+        return Some(ListMarker {
+            is_bullet,
+            ordered_num,
+            marker_width,
+            spaces_cols: 0,
+            rest_start_col: marker_end_col,
+            rest_after_spaces: "",
+        });
+    }
+    let next_b = *after_marker.as_bytes().first()?;
+    if next_b != b' ' && next_b != b'\t' {
+        return None;
+    }
+    let (spaces_cols, space_bytes, rest_start_col) =
+        measure_indent_from(after_marker, marker_end_col);
+    let rest_after_spaces = &after_marker[space_bytes..];
+    Some(ListMarker {
+        is_bullet,
+        ordered_num,
+        marker_width,
+        spaces_cols,
+        rest_start_col,
+        rest_after_spaces,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    BlockQuote,
+    ListItem { indent: usize, had_content: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    None,
+    Paragraph,
+    IndentedCode,
+    FencedCode { ch: char, len: usize },
+    HtmlComment,
+}
+
+pub fn detect_magic_thinking_effort(prompt: &str) -> Option<&'static str> {
+    let mut last: Option<&'static str> = None;
+    let mut containers: Vec<Container> = Vec::new();
+    let mut leaf = Leaf::None;
+    let mut paragraph_buf = String::new();
+    let mut blank_is_noop = true;
+
+    for raw_line in CmLines::new(prompt) {
+        let raw_is_blank = is_cm_blank(raw_line);
+        // Fast-path consecutive blank lines once no leaf is open and no
+        // blockquote or empty list item remains (O(1) per blank line).
+        if raw_is_blank {
+            if blank_is_noop {
+                continue;
+            }
+        } else {
+            blank_is_noop = false;
+        }
+
+        let mut rest = raw_line;
+        let mut col = 0usize;
+        let mut pending_spaces = 0usize;
+        let mut matched = 0usize;
+
+        // Step 1: Match existing open containers in order.
+        for &container in &containers {
+            match container {
+                Container::BlockQuote => {
+                    if let Some((next_rest, next_col, next_pending)) =
+                        try_consume_blockquote(rest, col, pending_spaces)
+                    {
+                        rest = next_rest;
+                        col = next_col;
+                        pending_spaces = next_pending;
+                        matched += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Container::ListItem {
+                    indent,
+                    had_content,
+                } => {
+                    if is_cm_blank(rest) {
+                        if had_content {
+                            matched += 1;
+                        } else {
+                            break;
+                        }
+                    } else if let Some((next_rest, next_col, next_pending)) =
+                        consume_columns(rest, col, pending_spaces, indent)
+                    {
+                        rest = next_rest;
+                        col = next_col;
+                        pending_spaces = next_pending;
+                        matched += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let all_matched = matched == containers.len();
+
+        // Step 2: Open leaf continuation / blank line.
+        if leaf == Leaf::HtmlComment {
+            if !all_matched {
+                leaf = Leaf::None;
+                containers.truncate(matched);
+            } else {
+                if rest.contains("-->") {
+                    leaf = Leaf::None;
+                }
+                continue;
+            }
+        }
+
+        if let Leaf::FencedCode { ch, len } = leaf {
+            if !all_matched {
+                leaf = Leaf::None;
+                containers.truncate(matched);
+            } else {
+                let (indent_from_rest, indent_bytes, _) = measure_indent_from(rest, col);
+                let total_leading_spaces = pending_spaces + indent_from_rest;
+                let after_indent = &rest[indent_bytes..];
+                if total_leading_spaces <= 3 {
+                    let run = after_indent.chars().take_while(|&c| c == ch).count();
+                    if run >= len && is_cm_blank(&after_indent[run * ch.len_utf8()..]) {
+                        leaf = Leaf::None;
+                    }
+                }
+                continue;
+            }
+        }
+
+        if is_cm_blank(rest) {
+            if leaf == Leaf::Paragraph {
+                flush_paragraph_for_magic(&mut paragraph_buf, &mut last);
+            }
+            leaf = Leaf::None;
+            containers.truncate(matched);
+            if raw_is_blank {
+                blank_is_noop = true;
+            }
+            continue;
+        }
+
+        if leaf == Leaf::IndentedCode {
+            let (indent_from_rest, _, _) = measure_indent_from(rest, col);
+            let total_leading_spaces = pending_spaces + indent_from_rest;
+            if all_matched && total_leading_spaces >= 4 {
+                for c in &mut containers {
+                    if let Container::ListItem { had_content, .. } = c {
+                        *had_content = true;
+                    }
+                }
+                continue;
+            }
+            leaf = Leaf::None;
+        }
+
+        // Step 3: Block starts & lazy paragraph continuation loop.
+        let cur_matched = matched;
+        let mut cur_all_matched = matched == containers.len();
+        let mut opened_new_block = false;
+
+        fn finalize_new_block(
+            opened_new_block: &mut bool,
+            leaf: &mut Leaf,
+            paragraph_buf: &mut String,
+            last: &mut Option<&'static str>,
+            containers: &mut Vec<Container>,
+            cur_matched: usize,
+            cur_all_matched: &mut bool,
+        ) {
+            if !*opened_new_block {
+                *opened_new_block = true;
+                if *leaf == Leaf::Paragraph {
+                    flush_paragraph_for_magic(paragraph_buf, last);
+                    *leaf = Leaf::None;
+                }
+                containers.truncate(cur_matched);
+                for c in containers.iter_mut() {
+                    if let Container::ListItem { had_content, .. } = c {
+                        *had_content = true;
+                    }
+                }
+                *cur_all_matched = true;
+            }
+        }
+
+        loop {
+            let (indent_from_rest, indent_bytes, after_indent_col) = measure_indent_from(rest, col);
+            let total_leading_spaces = pending_spaces + indent_from_rest;
+            let after_indent = &rest[indent_bytes..];
+            let interrupting_paragraph = cur_all_matched && leaf == Leaf::Paragraph;
+
+            // Indented code block (4+ columns, cannot interrupt a paragraph).
+            if total_leading_spaces >= 4 && leaf != Leaf::Paragraph {
+                finalize_new_block(
+                    &mut opened_new_block,
+                    &mut leaf,
+                    &mut paragraph_buf,
+                    &mut last,
+                    &mut containers,
+                    cur_matched,
+                    &mut cur_all_matched,
+                );
+                leaf = Leaf::IndentedCode;
+                break;
+            }
+
+            // Blockquote opener (`>`).
+            if total_leading_spaces <= 3
+                && after_indent.starts_with('>')
+                && containers.len() < MAX_CONTAINER_DEPTH
+            {
+                if let Some((next_rest, next_col, next_pending)) =
+                    try_consume_blockquote(rest, col, pending_spaces)
+                {
+                    finalize_new_block(
+                        &mut opened_new_block,
+                        &mut leaf,
+                        &mut paragraph_buf,
+                        &mut last,
+                        &mut containers,
+                        cur_matched,
+                        &mut cur_all_matched,
+                    );
+                    containers.push(Container::BlockQuote);
+                    rest = next_rest;
+                    col = next_col;
+                    pending_spaces = next_pending;
+                    if is_cm_blank(rest) {
+                        leaf = Leaf::None;
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Setext heading underline (CommonMark 4.3: never fires lazily;
+            // leading CommonMark 4.7 link reference definitions are stripped first).
+            if interrupting_paragraph
+                && total_leading_spaces <= 3
+                && is_setext_heading_underline(after_indent)
+            {
+                let remaining = strip_leading_link_ref_defs(&paragraph_buf);
+                if !is_cm_blank(remaining) {
+                    scan_paragraph_for_magic(remaining, &mut last);
+                    paragraph_buf.clear();
+                    leaf = Leaf::None;
+                    break;
+                }
+                // Only link reference definitions preceded the underline, so no
+                // paragraph text remains to turn into a Setext heading.
+                paragraph_buf.clear();
+                leaf = Leaf::None;
+            }
+
+            // CommonMark 4.6 Type 2 HTML comment block (`<!-- ... -->`, can interrupt paragraphs).
+            if total_leading_spaces <= 3 && after_indent.starts_with("<!--") {
+                finalize_new_block(
+                    &mut opened_new_block,
+                    &mut leaf,
+                    &mut paragraph_buf,
+                    &mut last,
+                    &mut containers,
+                    cur_matched,
+                    &mut cur_all_matched,
+                );
+                if after_indent.contains("-->") {
+                    leaf = Leaf::None;
+                } else {
+                    leaf = Leaf::HtmlComment;
+                }
+                break;
+            }
+
+            // Fenced code opener (CommonMark 4.5).
+            if total_leading_spaces <= 3 {
+                if let Some((fc, run)) = parse_fenced_code_opener(after_indent) {
+                    finalize_new_block(
+                        &mut opened_new_block,
+                        &mut leaf,
+                        &mut paragraph_buf,
+                        &mut last,
+                        &mut containers,
+                        cur_matched,
+                        &mut cur_all_matched,
+                    );
+                    leaf = Leaf::FencedCode { ch: fc, len: run };
+                    break;
+                }
+            }
+
+            // Thematic break (checked before list marker so `---` / `* * *` are not lists).
+            if total_leading_spaces <= 3 && is_thematic_break(after_indent) {
+                finalize_new_block(
+                    &mut opened_new_block,
+                    &mut leaf,
+                    &mut paragraph_buf,
+                    &mut last,
+                    &mut containers,
+                    cur_matched,
+                    &mut cur_all_matched,
+                );
+                leaf = Leaf::None;
+                break;
+            }
+
+            // ATX heading.
+            if total_leading_spaces <= 3 && is_atx_heading(after_indent) {
+                finalize_new_block(
+                    &mut opened_new_block,
+                    &mut leaf,
+                    &mut paragraph_buf,
+                    &mut last,
+                    &mut containers,
+                    cur_matched,
+                    &mut cur_all_matched,
+                );
+                scan_paragraph_for_magic(after_indent, &mut last);
+                leaf = Leaf::None;
+                break;
+            }
+
+            // List item marker (bullet or ordered).
+            if total_leading_spaces <= 3 && containers.len() < MAX_CONTAINER_DEPTH {
+                if let Some(lm) = parse_list_marker(after_indent, after_indent_col) {
+                    let blocked_by_paragraph = interrupting_paragraph
+                        && (lm.rest_after_spaces.is_empty()
+                            || (!lm.is_bullet && lm.ordered_num != 1));
+                    if !blocked_by_paragraph {
+                        finalize_new_block(
+                            &mut opened_new_block,
+                            &mut leaf,
+                            &mut paragraph_buf,
+                            &mut last,
+                            &mut containers,
+                            cur_matched,
+                            &mut cur_all_matched,
+                        );
+                        let marker_rel_end = total_leading_spaces + lm.marker_width;
+                        if lm.rest_after_spaces.is_empty() {
+                            containers.push(Container::ListItem {
+                                indent: marker_rel_end + 1,
+                                had_content: false,
+                            });
+                            leaf = Leaf::None;
+                            break;
+                        }
+                        if lm.spaces_cols > 4 {
+                            containers.push(Container::ListItem {
+                                indent: marker_rel_end + 1,
+                                had_content: true,
+                            });
+                            leaf = Leaf::IndentedCode;
+                            break;
+                        }
+                        containers.push(Container::ListItem {
+                            indent: marker_rel_end + lm.spaces_cols,
+                            had_content: true,
+                        });
+                        rest = lm.rest_after_spaces;
+                        col = lm.rest_start_col;
+                        pending_spaces = 0;
+                        continue;
+                    }
+                }
+            }
+
+            // No new block opener matched.
+            if leaf == Leaf::Paragraph {
+                // Normal or lazy paragraph continuation: preserve open containers.
+                for c in containers.iter_mut().take(cur_matched) {
+                    if let Container::ListItem { had_content, .. } = c {
+                        *had_content = true;
+                    }
+                }
+                paragraph_buf.push('\n');
+                paragraph_buf.push_str(after_indent);
+                break;
+            }
+
+            if !opened_new_block {
+                containers.truncate(cur_matched);
+                for c in &mut containers {
+                    if let Container::ListItem { had_content, .. } = c {
+                        *had_content = true;
+                    }
+                }
+            }
+            leaf = Leaf::Paragraph;
+            paragraph_buf.push_str(after_indent);
+            break;
+        }
+    }
+
+    if leaf == Leaf::Paragraph {
+        flush_paragraph_for_magic(&mut paragraph_buf, &mut last);
+    }
+    last
 }
 
 /// Rough but deterministic token estimate used only for shape accounting.
@@ -204,6 +1444,14 @@ pub enum BuiltinEvent {
     /// A tool output or stale attachment was compacted/elided/deduplicated into
     /// a SHA-256 handle reference.
     Compacted(CompactionDecision),
+    /// A Time-Traveling Stream Rule (TTSR) matched streamed or drafted output,
+    /// discarding the draft before execution and injecting a sticky reminder.
+    TtsrTriggered {
+        turn: u64,
+        rule_path: String,
+        pattern: String,
+        excerpt: String,
+    },
 }
 
 /// A sink for live loop events. Implementations must not panic.
@@ -340,6 +1588,21 @@ pub struct BuiltinLoopRequest<'a> {
     /// discovers hooks for `engine.workspace()` automatically (cached via fast
     /// mtime fingerprint).
     pub hooks: Option<Arc<HookRegistry>>,
+    /// When true, `read` and `search` default to emitting `LINE#HASH|` anchors
+    /// and the system prompt documents hash-anchored `edit`.
+    pub hashlines: bool,
+    /// Optional interactive `ask_user` handler (TUI card). When `Some` and
+    /// `policy.freehand == FreehandMode::Off`, `ask_user` is appended to the
+    /// active tool surface; when `None`, default tool schemas stay untouched.
+    pub ask_user_handler: Option<AskUserHandler>,
+    /// Optional opt-in async shadow `/advisor` watcher observing completed tool
+    /// batches. Strictly no-op when `None`.
+    pub advisor: Option<Arc<crate::advisor::AdvisorWatcher>>,
+    /// Optional shared lazy post-edit stdio LSP diagnostics manager.
+    pub lsp: Option<Arc<crate::lsp::LazyLspManager>>,
+    /// Optional LSP configuration used to lazily create a per-run
+    /// [`crate::lsp::LazyLspManager`] when `lsp` is `None`.
+    pub lsp_config: Option<crate::lsp::LspConfig>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -371,6 +1634,11 @@ impl<'a> BuiltinLoopRequest<'a> {
             sandbox_mode: SandboxMode::Off,
             goal_mode: None,
             hooks: None,
+            hashlines: false,
+            ask_user_handler: None,
+            advisor: None,
+            lsp: None,
+            lsp_config: None,
         }
     }
 
@@ -456,6 +1724,53 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// callers that already discovered hooks).
     pub fn with_hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    /// Enable or disable default `LINE#HASH|` anchors on `read` and `search`
+    /// plus hash-anchored `edit` guidance in the system prompt.
+    pub fn with_hashlines(mut self, enabled: bool) -> Self {
+        self.hashlines = enabled;
+        self
+    }
+
+    /// Attach an interactive `ask_user` handler (exposing `ask_user` when
+    /// `policy.freehand == FreehandMode::Off`).
+    pub fn with_ask_user_handler(mut self, handler: AskUserHandler) -> Self {
+        self.ask_user_handler = Some(handler);
+        self
+    }
+
+    /// Attach an opt-in async shadow `/advisor` watcher.
+    pub fn with_advisor(mut self, advisor: Arc<crate::advisor::AdvisorWatcher>) -> Self {
+        self.advisor = Some(advisor);
+        self
+    }
+
+    /// Attach a shared lazy post-edit stdio LSP diagnostics manager.
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LazyLspManager>) -> Self {
+        self.lsp = Some(lsp);
+        self
+    }
+
+    /// Enable or disable lazy post-edit stdio LSP diagnostics with default
+    /// configuration for this run.
+    pub fn with_lsp_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            let mut cfg = self.lsp_config.take().unwrap_or_default();
+            cfg.enabled = true;
+            self.lsp_config = Some(cfg);
+        } else {
+            self.lsp = None;
+            self.lsp_config = None;
+        }
+        self
+    }
+
+    /// Configure lazy post-edit stdio LSP diagnostics with an explicit
+    /// [`crate::lsp::LspConfig`].
+    pub fn with_lsp_config(mut self, config: crate::lsp::LspConfig) -> Self {
+        self.lsp_config = Some(config);
         self
     }
 }
@@ -868,6 +2183,7 @@ fn full_system_prompt(
     skills_index: Option<&str>,
     tools: &[ToolDefinition],
     fuel: u64,
+    hashlines: bool,
 ) -> String {
     let mut out = String::new();
     if section_granted(grant.prompt_sections, "identity") {
@@ -886,6 +2202,9 @@ fn full_system_prompt(
             out.push_str(&format!("- {}: {}\n", tool.name, tool.description));
         }
         out.push_str("Paths are workspace-relative unless absolute inside the workspace.\n");
+        if hashlines {
+            out.push_str("Hashlines: `read` and `search` emit `LINE#HASH|` anchors; pass `LINE#HASH` to `edit` for hash-anchored edits.\n");
+        }
         if let Some(inventory) = mcp_inventory {
             out.push_str(inventory);
             out.push('\n');
@@ -988,16 +2307,82 @@ struct LoopState<'a> {
     hooks: Arc<HookRegistry>,
     goal_mode: Option<String>,
     goal_verification_evidence: Vec<String>,
+    ttsr_rules: Vec<(
+        crate::instructions::CompiledTtsrRule,
+        crate::hooks::RegexScratch,
+    )>,
+    injected_ttsr_rules: HashSet<String>,
+    advisor: Option<Arc<crate::advisor::AdvisorWatcher>>,
+    advisor_steer: Option<SteerMailbox>,
+}
+
+impl Drop for LoopState<'_> {
+    fn drop(&mut self) {
+        if let Some(advisor) = self.advisor.as_ref() {
+            advisor.shutdown();
+        }
+    }
 }
 
 impl<'a> LoopState<'a> {
     fn new(engine: &'a MorpheusEngine, request: BuiltinLoopRequest<'a>) -> Result<Self> {
+        let magic_effort = request
+            .ctx
+            .thinking_effort
+            .is_none()
+            .then(|| detect_magic_thinking_effort(&request.user_prompt))
+            .flatten();
+        let thinking_effort = request
+            .ctx
+            .thinking_effort
+            .clone()
+            .or_else(|| magic_effort.map(str::to_string));
+        let mut effective_model = request.ctx.model.clone();
+        let mut effective_tier = request.ctx.tier;
+        let mut effective_grant = request.grant;
+        if let Some(effort) = magic_effort {
+            if let Ok(intent_load) = crate::team::load_intent_roles(engine.workspace()) {
+                if let Some(member) = intent_load.roles.resolve_magic_override(
+                    effort,
+                    "morpheus",
+                    Some(&request.ctx.provider),
+                ) {
+                    effective_model = member.model.trim().to_string();
+                    let override_tier = crate::team::resolve_magic_tier(member, effort);
+                    effective_tier = if request.ctx.tier == ModelTier::Lower
+                        || override_tier == ModelTier::Lower
+                    {
+                        ModelTier::Lower
+                    } else {
+                        ModelTier::Frontier
+                    };
+                    effective_grant = match engine.grant_for_role(
+                        request.grant,
+                        &request.role.role,
+                        effective_tier,
+                        request.grant.workspaces,
+                    ) {
+                        Ok(g) => g,
+                        Err(_) => {
+                            let declaration =
+                                request.role.declaration_grant(request.grant.policy_epoch)?;
+                            <morpheus_core::DefaultGrantPolicy as morpheus_core::GrantPolicy>::narrow_grant(
+                                request.grant,
+                                declaration,
+                                effective_tier,
+                                request.grant.workspaces,
+                            )
+                        }
+                    };
+                }
+            }
+        }
         // Enforce the read-only boundary even if a caller passed a wider grant.
         // This is the second line of defence behind the CLI's narrowed profile.
         let grant = if request.read_only {
-            crate::tools::read_only_grant(request.grant)
+            crate::tools::read_only_grant(effective_grant)
         } else {
-            request.grant
+            effective_grant
         };
         let policy = if request.read_only {
             PolicyAxes {
@@ -1008,7 +2393,7 @@ impl<'a> LoopState<'a> {
         } else {
             request.ctx.policy
         };
-        let tier = request.ctx.tier;
+        let tier = effective_tier;
         let collapsed = policy.freehand == FreehandMode::On;
         // Plugin tools are arbitrary executables, so a read-only loop does not
         // load them at all. Built-ins already gate write/edit on repo_write.
@@ -1083,8 +2468,17 @@ impl<'a> LoopState<'a> {
                 }
             }
         }
+        let allow_ask_user = !request.read_only
+            && request.ctx.permission != crate::adapters::PermissionPosture::Reject
+            && !request.role.barricade
+            && policy.freehand == FreehandMode::Off
+            && grant.toolsets != 0
+            && request.ask_user_handler.is_some();
         let mut active_vec =
             active_tools_with_extensions(grant, policy, &plugins, &extension_tools);
+        if allow_ask_user && !active_vec.iter().any(|t| t.name.as_ref() == "ask_user") {
+            active_vec.push(ask_user_tool());
+        }
         // Enforce active skills' `allowed-tools` frontmatter by strictly
         // narrowing (never widening!) the already-granted tool surface.
         if !active_skill_allowed_specs.is_empty() {
@@ -1126,6 +2520,7 @@ impl<'a> LoopState<'a> {
             skills_index.as_deref(),
             expanded_tools,
             grant.max_fuel,
+            request.hashlines,
         );
         let mut minimal = collapsed.then(|| minimal_system_prompt(request.role, grant, &workspace));
         for block in &active_skill_blocks {
@@ -1194,6 +2589,9 @@ impl<'a> LoopState<'a> {
         .with_sandbox_mode(request.sandbox_mode)
         .with_sandbox_policy(sandbox_policy)
         .with_hooks(Arc::clone(&hooks))
+        .with_hashlines(request.hashlines)
+        .with_read_only(request.read_only)
+        .with_allow_remote(workspace_granted(grant.workspaces, "remote"))
         .with_dispatch(request.dispatch.clone())
         .with_dispatch_host(engine.host())
         .with_monitored_dispatch(
@@ -1224,6 +2622,21 @@ impl<'a> LoopState<'a> {
         if inside_dispatch {
             executor = executor.with_agent_id(engine.tab());
         }
+        if allow_ask_user {
+            if let Some(handler) = request.ask_user_handler {
+                executor = executor.with_ask_user_handler(handler);
+            }
+        }
+        if crate::trust::is_workspace_trusted(engine.workspace()) {
+            if let Some(lsp) = request.lsp {
+                executor = executor.with_lsp(lsp);
+            } else if let Some(cfg) = request.lsp_config.filter(|c| c.enabled) {
+                executor = executor.with_lsp(Arc::new(crate::lsp::LazyLspManager::new(
+                    engine.workspace(),
+                    cfg,
+                )));
+            }
+        }
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
                 plugins,
@@ -1248,6 +2661,14 @@ impl<'a> LoopState<'a> {
             }
             None => (full_system, full_system_json_bytes),
         };
+        let ttsr_rules = engine
+            .ttsr_rules()
+            .into_iter()
+            .map(|rule| {
+                let scratch = rule.regex.new_scratch();
+                (rule, scratch)
+            })
+            .collect();
         let mut messages = Vec::with_capacity(request.history.len() + 1);
         messages.extend(request.history);
         messages.push(Message::user_text(request.user_prompt).with_images(request.images));
@@ -1258,11 +2679,11 @@ impl<'a> LoopState<'a> {
             policy,
             tier,
             provider_name: request.ctx.provider.clone(),
-            model: request.ctx.model.clone(),
+            model: effective_model.clone(),
             request_id: request.ctx.request_id.clone(),
             max_output_tokens: request.max_output_tokens,
             temperature: request.temperature,
-            thinking_effort: request.ctx.thinking_effort.clone(),
+            thinking_effort,
             full_system_len,
             shaped_system,
             active_tools: active,
@@ -1292,7 +2713,7 @@ impl<'a> LoopState<'a> {
             deduped_tool_outputs: 0,
             context_window: request
                 .context_window
-                .or_else(|| infer_context_window(&request.ctx.model)),
+                .or_else(|| infer_context_window(&effective_model)),
             last_compacted_message_count: 0,
             cancel: request.cancel,
             steer: request.steer,
@@ -1300,6 +2721,10 @@ impl<'a> LoopState<'a> {
             hooks,
             goal_mode,
             goal_verification_evidence: Vec::new(),
+            ttsr_rules,
+            injected_ttsr_rules: HashSet::new(),
+            advisor_steer: request.advisor.as_ref().map(|a| a.mailbox()),
+            advisor: request.advisor,
         })
     }
 
@@ -1625,9 +3050,14 @@ impl<'a> LoopState<'a> {
         })
     }
 
-    fn turn_context(&self, turn: u64, plan: &TurnPlan) -> CallContext {
+    fn turn_context(&self, turn: u64, turn_attempt: u32, plan: &TurnPlan) -> CallContext {
+        let request_id = if turn_attempt == 0 {
+            format!("{}/t{turn}", self.request_id)
+        } else {
+            format!("{}/t{turn}/r{turn_attempt}", self.request_id)
+        };
         let mut ctx = CallContext::new(
-            format!("{}/t{turn}", self.request_id),
+            request_id,
             "morpheus",
             &self.provider_name,
             &self.model,
@@ -1782,6 +3212,8 @@ pub fn run_builtin_loop(
         }
     }
     let mut consecutive_truncations: u32 = 0;
+    let mut ttsr_rewinds_this_turn: u32 = 0;
+    let mut turn_attempt: u32 = 0;
 
     loop {
         if is_cancelled(state.cancel.as_ref()) {
@@ -1874,7 +3306,8 @@ pub fn run_builtin_loop(
             let _ = state.maybe_auto_compact_context(turn, pre_compact_tokens, sink)?;
             plan = state.plan_turn()?;
         }
-        let ctx = state.turn_context(turn, &plan);
+        let ctx = state.turn_context(turn, turn_attempt, &plan);
+        let turn_request_id = ctx.request_id.clone();
         let metrics = match state.engine.gate_sight(
             &ctx,
             state.grant,
@@ -1906,17 +3339,63 @@ pub fn run_builtin_loop(
             remaining_fuel: state.remaining_fuel,
         });
 
+        const MAX_TTSR_REWINDS_PER_TURN: u32 = 4;
+        const TTSR_ROLLING_WINDOW_BYTES: usize = 4096;
+        let can_ttsr_rewind = !state.ttsr_rules.is_empty()
+            && ttsr_rewinds_this_turn < MAX_TTSR_REWINDS_PER_TURN
+            && state.remaining_fuel > 0;
+        let ttsr_tripped = AtomicBool::new(false);
+        let mut ttsr_hit: Option<TtsrMatch> = None;
+        let mut ttsr_text_window = String::new();
+        let mut ttsr_tool_window = String::new();
         let mut streamed_partial = String::new();
+        let cancel_ref = state.cancel.as_ref();
+        let steer_ref = state.steer.as_ref();
+        let ttsr_rules = &mut state.ttsr_rules;
         let stream_result = provider.complete_streaming_events_until(
             &plan.request,
-            &|| is_cancelled(state.cancel.as_ref()) || state.has_steers(),
+            &|| {
+                is_cancelled(cancel_ref)
+                    || steer_ref.is_some_and(|mailbox| {
+                        let pending = mailbox.lock().unwrap_or_else(|poison| poison.into_inner());
+                        pending.iter().any(|text| !text.trim().is_empty())
+                    })
+                    || ttsr_tripped.load(Ordering::Relaxed)
+            },
             &mut |event| match event {
                 ProviderStreamEvent::Text(delta) => {
+                    if can_ttsr_rewind && ttsr_hit.is_none() {
+                        if let Some(hit) = scan_ttsr_delta(
+                            &mut ttsr_text_window,
+                            delta,
+                            TTSR_ROLLING_WINDOW_BYTES,
+                            ttsr_rules,
+                            false,
+                        ) {
+                            ttsr_hit = Some(hit);
+                            ttsr_tripped.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                     streamed_partial.push_str(delta);
                     sink.emit(&BuiltinEvent::AssistantDelta {
                         turn,
                         text: delta.to_string(),
                     });
+                }
+                ProviderStreamEvent::ToolCallDelta(delta) => {
+                    if can_ttsr_rewind && ttsr_hit.is_none() {
+                        if let Some(hit) = scan_ttsr_delta(
+                            &mut ttsr_tool_window,
+                            delta,
+                            TTSR_ROLLING_WINDOW_BYTES,
+                            ttsr_rules,
+                            true,
+                        ) {
+                            ttsr_hit = Some(hit);
+                            ttsr_tripped.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
                 ProviderStreamEvent::Thinking(thinking_delta) => {
                     sink.emit(&BuiltinEvent::ThinkingDelta {
@@ -1926,6 +3405,21 @@ pub fn run_builtin_loop(
                 }
             },
         );
+        if let Some(hit) = ttsr_hit {
+            if !state.delivered {
+                state
+                    .engine
+                    .memory()
+                    .commit_delivery(&state.pending_delivery);
+                state.delivered = true;
+            }
+            drop(plan);
+            apply_ttsr_rewind(&mut state, turn, hit, sink);
+            ttsr_rewinds_this_turn = ttsr_rewinds_this_turn.saturating_add(1);
+            turn_attempt = turn_attempt.saturating_add(1);
+            consecutive_truncations = 0;
+            continue;
+        }
         let response = match stream_result {
             Ok(response) => response,
             Err(RuntimeError::Cancelled) if !is_cancelled(state.cancel.as_ref()) => {
@@ -1958,6 +3452,7 @@ pub fn run_builtin_loop(
                         streamed_partial.len()
                     ),
                 );
+                turn_attempt = turn_attempt.saturating_add(1);
                 consecutive_truncations = 0;
                 continue;
             }
@@ -1966,6 +3461,94 @@ pub fn run_builtin_loop(
         if is_cancelled(state.cancel.as_ref()) {
             return Err(RuntimeError::Cancelled);
         }
+        // Check completed response text, serialized tool calls, AND every
+        // unescaped string value inside tool call inputs against ALL TTSR
+        // rules (covers non-streaming providers, repeat violations, and
+        // guarantees violated tool calls NEVER execute — failing closed if
+        // retries/fuel are exhausted).
+        if !state.ttsr_rules.is_empty() {
+            let mut post_hit = if !response.text.is_empty() {
+                match_ttsr(&mut state.ttsr_rules, &response.text)
+            } else {
+                None
+            };
+            if post_hit.is_none() && !response.tool_calls.is_empty() {
+                post_hit = match_ttsr_in_tool_calls(&mut state.ttsr_rules, &response.tool_calls);
+            }
+            if let Some(hit) = post_hit {
+                if can_ttsr_rewind {
+                    if !state.delivered {
+                        state
+                            .engine
+                            .memory()
+                            .commit_delivery(&state.pending_delivery);
+                        state.delivered = true;
+                    }
+                    drop(plan);
+                    state
+                        .engine
+                        .record_response_observed(&turn_request_id, "morpheus", turn)?;
+                    state.total_input_tokens = state
+                        .total_input_tokens
+                        .saturating_add(response.input_tokens);
+                    state.total_output_tokens = state
+                        .total_output_tokens
+                        .saturating_add(response.output_tokens);
+                    state.total_cache_read_tokens = state
+                        .total_cache_read_tokens
+                        .saturating_add(response.cache_read_input_tokens);
+                    state.total_cache_creation_tokens = state
+                        .total_cache_creation_tokens
+                        .saturating_add(response.cache_creation_input_tokens);
+                    apply_ttsr_rewind(&mut state, turn, hit, sink);
+                    ttsr_rewinds_this_turn = ttsr_rewinds_this_turn.saturating_add(1);
+                    turn_attempt = turn_attempt.saturating_add(1);
+                    consecutive_truncations = 0;
+                    continue;
+                }
+                // Rewinds or fuel exhausted: fail closed whenever the response
+                // attempts to execute any tool call so a violating ToolCall can
+                // NEVER execute on disk. Pure text responses after the per-turn
+                // rewind cap fall through so the turn terminates cleanly.
+                if !response.tool_calls.is_empty() {
+                    if !state.delivered {
+                        state
+                            .engine
+                            .memory()
+                            .commit_delivery(&state.pending_delivery);
+                        state.delivered = true;
+                    }
+                    drop(plan);
+                    state
+                        .engine
+                        .record_response_observed(&turn_request_id, "morpheus", turn)?;
+                    state.total_input_tokens = state
+                        .total_input_tokens
+                        .saturating_add(response.input_tokens);
+                    state.total_output_tokens = state
+                        .total_output_tokens
+                        .saturating_add(response.output_tokens);
+                    state.total_cache_read_tokens = state
+                        .total_cache_read_tokens
+                        .saturating_add(response.cache_read_input_tokens);
+                    state.total_cache_creation_tokens = state
+                        .total_cache_creation_tokens
+                        .saturating_add(response.cache_creation_input_tokens);
+                    sink.emit(&BuiltinEvent::TtsrTriggered {
+                        turn,
+                        rule_path: hit.relative_path.clone(),
+                        pattern: hit.pattern.clone(),
+                        excerpt: hit.excerpt,
+                    });
+                    return Err(RuntimeError::Tool(format!(
+                        "TTSR rule `{}` (pattern `{}`) blocked execution after retry budget was exhausted",
+                        hit.relative_path, hit.pattern
+                    )));
+                }
+            }
+        }
+        ttsr_rewinds_this_turn = 0;
+        turn_attempt = 0;
         // The model answered, so the rendered note really reached it. Commit
         // exactly once: later turns of this loop reuse the same block. A
         // commit failure is ignored (the card index is best-effort) so a turn
@@ -1981,7 +3564,6 @@ pub fn run_builtin_loop(
         // shared; release them before appending tool results so the next turn
         // can mutate uniquely instead of deep-cloning.
         drop(plan);
-        let turn_request_id = format!("{}/t{turn}", state.request_id);
         state
             .engine
             .record_response_observed(&turn_request_id, "morpheus", turn)?;
@@ -2294,7 +3876,20 @@ pub fn run_builtin_loop(
             }
             let outcomes =
                 execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
+            let mut advisor_summaries: Vec<String> = if state.advisor.is_some() {
+                Vec::with_capacity(batch.len())
+            } else {
+                Vec::new()
+            };
             for (call, outcome) in batch.iter().zip(outcomes) {
+                if state.advisor.is_some() {
+                    let status = if outcome.is_error { "error" } else { "ok" };
+                    advisor_summaries.push(format!(
+                        "{} ({} bytes, {status})",
+                        call.name,
+                        outcome.content.len()
+                    ));
+                }
                 if state.goal_mode.is_some() {
                     if let Some(evidence) = is_verification_tool_evidence(call, &outcome) {
                         state.goal_verification_evidence.push(evidence);
@@ -2334,10 +3929,26 @@ pub fn run_builtin_loop(
                     outcome.is_error,
                 ));
             }
+            if let Some(advisor) = state.advisor.as_ref() {
+                advisor.observe_tool_batch(turn, &advisor_summaries);
+            }
             idx = run_end;
         }
         Arc::make_mut(&mut state.messages)
             .push(Message::new(MessageRole::Tool, results).with_images(tool_images));
+
+        // Drain isolated advisor nudges between tool rounds as concise context
+        // notes without ever touching the operator's `state.steer` mailbox.
+        if let Some(advisor_mb) = state.advisor_steer.as_ref() {
+            let mut guard = advisor_mb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let notes: Vec<String> = guard.drain(..).collect();
+            drop(guard);
+            for note in notes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Arc::make_mut(&mut state.messages).push(Message::user_text(note));
+            }
+        }
 
         // Operator steering lands here: every result for this turn's tool calls
         // is committed and the next model call has not been shaped yet.
@@ -2722,7 +4333,7 @@ pub fn preview_builtin_turn(
     // A preview renders memory but must not deliver it.
     let state = LoopState::new(engine, request)?;
     let plan = state.plan_turn()?;
-    let ctx = state.turn_context(1, &plan);
+    let ctx = state.turn_context(1, 0, &plan);
     let metrics = state.engine.gate_sight(
         &ctx,
         state.grant,
@@ -2783,6 +4394,9 @@ fn finish(
     start_seq: u64,
     final_text: String,
 ) -> Result<BuiltinRunResult> {
+    if let Some(advisor) = state.advisor.as_ref() {
+        advisor.shutdown();
+    }
     let turn_prefix = format!("{request_id}/t");
     let ledger_rows = state
         .engine
@@ -6382,5 +7996,1268 @@ api_key_env = "OPENAI_API_KEY"
                 "real verification command must be accepted: {real}"
             );
         }
+    }
+
+    #[test]
+    fn builtin_loop_with_hashlines_wires_prompt_and_read_anchors() {
+        let dir = crate::test_support::temp_dir("builtin-hashlines");
+        std::fs::write(dir.join("note.txt"), "alpha\nbeta\n").unwrap();
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_hash", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        // Default (hashlines: false) leaves system prompt without hashline note.
+        let req_off = BuiltinLoopRequest::new(&role, ctx.clone(), grant, "inspect note.txt");
+        assert!(!req_off.hashlines);
+        let state_off = LoopState::new(&engine, req_off).unwrap();
+        assert!(!state_off.shaped_system.contains("Hashlines:"));
+        let raw_out = state_off.executor.execute(&ToolCall::new(
+            "r0",
+            "read",
+            serde_json::json!({"path": "note.txt"}),
+        ));
+        assert!(!raw_out.is_error);
+        assert_eq!(raw_out.content, "alpha\nbeta\n");
+
+        // Opt-in with_hashlines(true) appends concise prompt note and enables default LINE#HASH|.
+        let req_on =
+            BuiltinLoopRequest::new(&role, ctx, grant, "inspect note.txt").with_hashlines(true);
+        assert!(req_on.hashlines);
+        let state_on = LoopState::new(&engine, req_on).unwrap();
+        assert!(state_on.shaped_system.contains("Hashlines:"));
+        assert!(state_on.shaped_system.contains("LINE#HASH|"));
+        let hash_out = state_on.executor.execute(&ToolCall::new(
+            "r1",
+            "read",
+            serde_json::json!({"path": "note.txt"}),
+        ));
+        assert!(!hash_out.is_error);
+        let ha = crate::hashline::line_hash_str("alpha");
+        let hb = crate::hashline::line_hash_str("beta");
+        assert_eq!(hash_out.content, format!("1#{ha}|alpha\n2#{hb}|beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_skips_code_and_wires_loop_state() {
+        assert_eq!(
+            detect_magic_thinking_effort("please ultrathink about this"),
+            Some("high")
+        );
+        assert_eq!(detect_magic_thinking_effort("just CHILLAX!"), Some("low"));
+        assert_eq!(
+            detect_magic_thinking_effort("ultrathink first, actually chillax"),
+            Some("low")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("chillax then ULTRATHINK"),
+            Some("high")
+        );
+        // Whole-word boundaries.
+        assert_eq!(
+            detect_magic_thinking_effort("my_ultrathink ultrathinking chillaxed"),
+            None
+        );
+        // Inline backticks skipped.
+        assert_eq!(
+            detect_magic_thinking_effort("do not run `ultrathink` or ``chillax``"),
+            None
+        );
+        // Fenced backtick and tilde code blocks skipped.
+        assert_eq!(
+            detect_magic_thinking_effort(
+                "hello\n```rust\n// ultrathink\n```\nworld\n~~~\nchillax\n~~~"
+            ),
+            None
+        );
+        // Prose after fenced block still triggers.
+        assert_eq!(
+            detect_magic_thinking_effort("```\nchillax\n```\nnow ultrathink please"),
+            Some("high")
+        );
+
+        let dir = crate::test_support::temp_dir("magic-keywords-loop");
+        let engine = MorpheusEngine::open(&dir, "host", "magic").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx_none = engine
+            .context_for_role("req-magic-1", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx_none.tier, 0b111)
+            .unwrap();
+
+        // Applied when ctx.thinking_effort is None; verbatim prompt never mutated.
+        let prompt = "Please ultrathink about the design.";
+        let state_magic = LoopState::new(
+            &engine,
+            BuiltinLoopRequest::new(&role, ctx_none.clone(), grant, prompt),
+        )
+        .unwrap();
+        assert_eq!(state_magic.thinking_effort.as_deref(), Some("high"));
+        assert_eq!(
+            state_magic.messages.last().unwrap().content[0],
+            ContentBlock::text(prompt)
+        );
+
+        // Explicit operator effort always wins.
+        let mut ctx_explicit = ctx_none;
+        ctx_explicit.thinking_effort = Some("medium".into());
+        let state_explicit = LoopState::new(
+            &engine,
+            BuiltinLoopRequest::new(&role, ctx_explicit, grant, prompt),
+        )
+        .unwrap();
+        assert_eq!(state_explicit.thinking_effort.as_deref(), Some("medium"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttsr_aborts_mid_stream_and_blocks_tool_calls_with_trust_isolation() {
+        let _guard = crate::test_support::env_lock();
+        let root = crate::test_support::temp_dir("ttsr-loop");
+        let home = root.join("home");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(ws.join(".morpheus/rules")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        std::fs::write(
+            ws.join(".morpheus/rules/no-unsafe.md"),
+            "---\ntrigger: ttsr\npattern: \"FORBIDDEN_CALL\"\n---\nNever emit FORBIDDEN_CALL.\n",
+        )
+        .unwrap();
+
+        // 1) Untrusted workspace: workspace TTSR rule MUST NOT fire.
+        let untrusted_engine = MorpheusEngine::open(&ws, "host", "ttsr-untrusted").unwrap();
+        assert!(untrusted_engine.ttsr_rules().is_empty());
+
+        // 2) Trust workspace and verify mid-stream abort + sticky retry.
+        crate::trust::trust_workspace(&ws).unwrap();
+        let engine = MorpheusEngine::open(&ws, "host", "ttsr-trusted").unwrap();
+        assert_eq!(engine.ttsr_rules().len(), 1);
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req-ttsr-1", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        struct StreamingTtsrMock {
+            calls: std::sync::atomic::AtomicUsize,
+            aborted_mid_stream: AtomicBool,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+        impl Provider for StreamingTtsrMock {
+            fn name(&self) -> &str {
+                "streaming-ttsr-mock"
+            }
+            fn complete(
+                &self,
+                _request: &ProviderRequest,
+            ) -> Result<crate::providers::ProviderResponse> {
+                unreachable!()
+            }
+            fn complete_streaming_events_until(
+                &self,
+                request: &ProviderRequest,
+                should_stop: &dyn Fn() -> bool,
+                on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+            ) -> Result<crate::providers::ProviderResponse> {
+                self.seen_messages
+                    .lock()
+                    .unwrap()
+                    .push((*request.messages).clone());
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    on_event(ProviderStreamEvent::Text("Drafting "));
+                    on_event(ProviderStreamEvent::Text("FORBIDDEN_CALL"));
+                    if should_stop() {
+                        self.aborted_mid_stream.store(true, Ordering::SeqCst);
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    on_event(ProviderStreamEvent::Text(" trailing tokens"));
+                    Ok(crate::providers::ProviderResponse::final_text(
+                        "Drafting FORBIDDEN_CALL trailing tokens",
+                        10,
+                        5,
+                    ))
+                } else {
+                    on_event(ProviderStreamEvent::Text("Clean compliant response."));
+                    Ok(crate::providers::ProviderResponse::final_text(
+                        "Clean compliant response.",
+                        12,
+                        6,
+                    ))
+                }
+            }
+        }
+
+        let mock = StreamingTtsrMock {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            aborted_mid_stream: AtomicBool::new(false),
+            seen_messages: Mutex::new(Vec::new()),
+        };
+        let mut sink = CollectingSink::default();
+        let req = BuiltinLoopRequest::new(&role, ctx.clone(), grant, "Write helper");
+        let outcome = run_builtin_loop(&engine, req, &mock, &mut sink).unwrap();
+        assert!(
+            mock.aborted_mid_stream.load(Ordering::SeqCst),
+            "must abort mid-stream"
+        );
+        assert_eq!(outcome.final_text, "Clean compliant response.");
+        assert!(sink.events.iter().any(|e| matches!(e, BuiltinEvent::TtsrTriggered { pattern, .. } if pattern == "FORBIDDEN_CALL")));
+        let recorded = mock.seen_messages.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let retry_prompt_joined: String = recorded[1]
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(retry_prompt_joined.contains("[TTSR RULE · .morpheus/rules/no-unsafe.md · sticky]"));
+        assert!(retry_prompt_joined.contains("Never emit FORBIDDEN_CALL."));
+
+        // 3) Non-streaming tool-call blocking: violated write tool call NEVER touches disk.
+        let provider = crate::providers::ScriptedProvider::new(
+            "scripted",
+            vec![
+                crate::providers::ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new(
+                        "w1",
+                        "write",
+                        serde_json::json!({"path": "bad.txt", "content": "FORBIDDEN_CALL"}),
+                    )],
+                    10,
+                    5,
+                ),
+                crate::providers::ProviderResponse::final_text(
+                    "Safe without forbidden call.",
+                    10,
+                    5,
+                ),
+            ],
+        );
+        let mut sink2 = CollectingSink::default();
+        let ctx2 = engine
+            .context_for_role("req-ttsr-2", "implementer")
+            .unwrap();
+        let req2 = BuiltinLoopRequest::new(&role, ctx2, grant, "Write file");
+        let outcome2 = run_builtin_loop(&engine, req2, &provider, &mut sink2).unwrap();
+        assert_eq!(outcome2.final_text, "Safe without forbidden call.");
+        assert!(
+            !ws.join("bad.txt").exists(),
+            "TTSR must discard violated tool call before disk write"
+        );
+        assert!(sink2
+            .events
+            .iter()
+            .any(|e| matches!(e, BuiltinEvent::TtsrTriggered { .. })));
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_should_stop_ignores_whitespace_only_steers() {
+        let ws = crate::test_support::temp_dir("streaming-whitespace-steer");
+        let engine = MorpheusEngine::open(&ws, "host", "ws-steer").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req-ws-steer", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        struct StopCheckingProvider;
+        impl Provider for StopCheckingProvider {
+            fn name(&self) -> &str {
+                "stop-checking-provider"
+            }
+            fn complete(
+                &self,
+                _request: &ProviderRequest,
+            ) -> Result<crate::providers::ProviderResponse> {
+                unreachable!()
+            }
+            fn complete_streaming_events_until(
+                &self,
+                _request: &ProviderRequest,
+                should_stop: &dyn Fn() -> bool,
+                on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+            ) -> Result<crate::providers::ProviderResponse> {
+                if should_stop() {
+                    return Err(RuntimeError::Cancelled);
+                }
+                on_event(ProviderStreamEvent::Text("completed cleanly"));
+                if should_stop() {
+                    return Err(RuntimeError::Cancelled);
+                }
+                Ok(crate::providers::ProviderResponse::final_text(
+                    "completed cleanly",
+                    8,
+                    4,
+                ))
+            }
+        }
+
+        let mailbox = Arc::new(Mutex::new(vec!["   ".to_string()]));
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "Say hello").with_steer(mailbox);
+        let mut sink = CollectingSink::default();
+        let outcome = run_builtin_loop(&engine, req, &StopCheckingProvider, &mut sink)
+            .expect("whitespace-only steer must not cancel streaming turn");
+        assert_eq!(outcome.final_text, "completed cleanly");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ttsr_rewind_after_tool_turn_preserves_anthropic_role_alternation() {
+        let _guard = crate::test_support::env_lock();
+        let prev_home = std::env::var_os("HOME");
+        let root = crate::test_support::temp_dir("ttsr-tool-alternation");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join(".morpheus/rules")).unwrap();
+        std::fs::write(ws.join("note.txt"), "hello world\n").unwrap();
+        std::fs::write(
+            ws.join(".morpheus/rules/no-bad.md"),
+            "---\ntrigger: ttsr\npattern: \"FORBIDDEN_TOKEN\"\n---\nDo not emit FORBIDDEN_TOKEN.\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        crate::trust::trust_workspace(&ws).unwrap();
+        let engine = MorpheusEngine::open(&ws, "host", "ttsr-tool-alt").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req-ttsr-alt", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        struct TwoTurnTtsrProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            captured_requests: Mutex<Vec<ProviderRequest>>,
+        }
+        impl Provider for TwoTurnTtsrProvider {
+            fn name(&self) -> &str {
+                "two-turn-ttsr"
+            }
+            fn complete(
+                &self,
+                _request: &ProviderRequest,
+            ) -> Result<crate::providers::ProviderResponse> {
+                unreachable!()
+            }
+            fn complete_streaming_events_until(
+                &self,
+                request: &ProviderRequest,
+                should_stop: &dyn Fn() -> bool,
+                on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+            ) -> Result<crate::providers::ProviderResponse> {
+                self.captured_requests.lock().unwrap().push(request.clone());
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(crate::providers::ProviderResponse::tool_use(
+                        "Reading note.txt",
+                        vec![ToolCall::new(
+                            "t1",
+                            "read",
+                            serde_json::json!({"path": "note.txt"}),
+                        )],
+                        10,
+                        5,
+                    )),
+                    1 => {
+                        on_event(ProviderStreamEvent::Text("Draft FORBIDDEN_TOKEN"));
+                        if should_stop() {
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        Ok(crate::providers::ProviderResponse::final_text(
+                            "Draft FORBIDDEN_TOKEN",
+                            10,
+                            5,
+                        ))
+                    }
+                    _ => {
+                        on_event(ProviderStreamEvent::Text("Clean final answer."));
+                        Ok(crate::providers::ProviderResponse::final_text(
+                            "Clean final answer.",
+                            10,
+                            5,
+                        ))
+                    }
+                }
+            }
+        }
+
+        let provider = TwoTurnTtsrProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_requests: Mutex::new(Vec::new()),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "Read note.txt and summarize");
+        let mut sink = CollectingSink::default();
+        let outcome = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(outcome.final_text, "Clean final answer.");
+
+        let captured = provider.captured_requests.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            3,
+            "expected tool turn, rewound turn, and retry turn"
+        );
+        let body = crate::providers::anthropic_body(&captured[2]);
+        let msgs = body["messages"]
+            .as_array()
+            .expect("anthropic messages array");
+        assert!(msgs.len() >= 4);
+        let mut prev_role: Option<&str> = None;
+        for m in msgs {
+            let role = m["role"].as_str().expect("message role");
+            if let Some(prev) = prev_role {
+                assert_ne!(
+                    prev, role,
+                    "anthropic_body must have strictly alternating roles after TTSR rewind following tool result: {msgs:?}"
+                );
+            }
+            prev_role = Some(role);
+        }
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_handles_unmatched_backtick_indented_code_and_unicode() {
+        assert_eq!(
+            detect_magic_thinking_effort("Avoid stray ` in shell, please ultrathink"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("Example:\n\n    fn ultrathink() {}\n"),
+            None
+        );
+        assert_eq!(detect_magic_thinking_effort("\tchillax"), None);
+        assert_eq!(detect_magic_thinking_effort("überultrathink"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("café ultrathink"),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn ttsr_scans_oversized_single_delta_before_emitting_to_sink() {
+        let _guard = crate::test_support::env_lock();
+        let prev_home = std::env::var_os("HOME");
+        let root = crate::test_support::temp_dir("ttsr-oversized-delta");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join(".morpheus/rules")).unwrap();
+        std::fs::write(
+            ws.join(".morpheus/rules/no-big-bad.md"),
+            "---\ntrigger: ttsr\npattern: \"FORBIDDEN_PREFIX\"\n---\nNever emit FORBIDDEN_PREFIX.\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        crate::trust::trust_workspace(&ws).unwrap();
+        let engine = MorpheusEngine::open(&ws, "host", "ttsr-big-delta").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req-ttsr-big", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        struct OversizedDeltaProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            aborted: AtomicBool,
+        }
+        impl Provider for OversizedDeltaProvider {
+            fn name(&self) -> &str {
+                "oversized-delta-provider"
+            }
+            fn complete(
+                &self,
+                _request: &ProviderRequest,
+            ) -> Result<crate::providers::ProviderResponse> {
+                unreachable!()
+            }
+            fn complete_streaming_events_until(
+                &self,
+                _request: &ProviderRequest,
+                should_stop: &dyn Fn() -> bool,
+                on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+            ) -> Result<crate::providers::ProviderResponse> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let big_delta = format!("FORBIDDEN_PREFIX {}", "a".repeat(5000));
+                    on_event(ProviderStreamEvent::Text(&big_delta));
+                    if should_stop() {
+                        self.aborted.store(true, Ordering::SeqCst);
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    Ok(crate::providers::ProviderResponse::final_text(
+                        big_delta, 10, 5,
+                    ))
+                } else {
+                    on_event(ProviderStreamEvent::Text("Compliant retry."));
+                    Ok(crate::providers::ProviderResponse::final_text(
+                        "Compliant retry.",
+                        10,
+                        5,
+                    ))
+                }
+            }
+        }
+
+        let provider = OversizedDeltaProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "Write long response");
+        let mut sink = CollectingSink::default();
+        let outcome = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert!(
+            provider.aborted.load(Ordering::SeqCst),
+            "oversized delta must trigger mid-stream abort"
+        );
+        assert_eq!(outcome.final_text, "Compliant retry.");
+        assert!(
+            !sink.events.iter().any(|e| matches!(
+                e,
+                BuiltinEvent::AssistantDelta { text, .. } if text.contains("FORBIDDEN_PREFIX")
+            )),
+            "oversized forbidden delta must never be emitted to sink"
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e,
+            BuiltinEvent::TtsrTriggered { pattern, .. } if pattern == "FORBIDDEN_PREFIX"
+        )));
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_follows_commonmark_paragraphs_and_multiline_code_spans() {
+        // Indented line cannot interrupt a list item or paragraph.
+        assert_eq!(
+            detect_magic_thinking_effort("1. Step\n    ultrathink"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("foo\n    ultrathink"),
+            Some("high")
+        );
+        // Real indented code blocks still suppressed.
+        assert_eq!(detect_magic_thinking_effort("    ultrathink"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("intro\n\n    ultrathink"),
+            None
+        );
+        // Multi-line inline backtick code span inside one paragraph is suppressed.
+        assert_eq!(detect_magic_thinking_effort("`foo\nultrathink`"), None);
+        // Unmatched backtick before a blank line does not suppress next paragraph.
+        assert_eq!(
+            detect_magic_thinking_effort("`foo\n\nultrathink"),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn ttsr_blocks_json_escaped_tool_call_and_enforces_repeat_and_exhausted_retries() {
+        let _guard = crate::test_support::env_lock();
+        let prev_home = std::env::var_os("HOME");
+        let root = crate::test_support::temp_dir("ttsr-tool-block-retry");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join(".morpheus/rules")).unwrap();
+        std::fs::write(
+            ws.join(".morpheus/rules/no-secret-println.md"),
+            "---\ntrigger: ttsr\npattern: 'println!\\(\"secret\"\\)'\n---\nNever print secrets.\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        crate::trust::trust_workspace(&ws).unwrap();
+        let engine = MorpheusEngine::open(&ws, "host", "ttsr-tool-block").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+
+        // 1) JSON-escaped `write` ToolCall writing `println!("secret")` is blocked on first hit,
+        //    blocked AGAIN on identical repeat retry, and succeeds on compliant third attempt.
+        //    Also verifies SightLedger has unique RequestShaped request_ids and token totals
+        //    include discarded post-response drafts.
+        let ctx = engine
+            .context_for_role("req-ttsr-esc", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let bad_write = ToolCall::new(
+            "w-secret",
+            "write",
+            serde_json::json!({"path": "leaked.rs", "content": "fn main() { println!(\"secret\"); }\n"}),
+        );
+        let provider = crate::providers::ScriptedProvider::new(
+            "ttsr-esc-1",
+            vec![
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 11, 7),
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 13, 9),
+                crate::providers::ProviderResponse::final_text("Wrote safe code instead.", 17, 5),
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "Write main");
+        let mut sink = CollectingSink::default();
+        let outcome = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(outcome.final_text, "Wrote safe code instead.");
+        assert!(
+            !ws.join("leaked.rs").exists(),
+            "leaked.rs must NEVER be written to disk"
+        );
+        assert_eq!(
+            outcome.total_input_tokens,
+            11 + 13 + 17,
+            "discarded post-response draft input tokens must be accounted for"
+        );
+        assert_eq!(
+            outcome.total_output_tokens,
+            7 + 9 + 5,
+            "discarded post-response draft output tokens must be accounted for"
+        );
+        let ttsr_events = sink
+            .events
+            .iter()
+            .filter(|e| matches!(e, BuiltinEvent::TtsrTriggered { .. }))
+            .count();
+        assert_eq!(
+            ttsr_events, 2,
+            "both initial hit and repeat hit must trigger TTSR"
+        );
+
+        let shaped_ids: Vec<String> = engine
+            .ledger()
+            .rows()
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.request_id.starts_with("req-ttsr-esc/")
+                    && matches!(e.kind, crate::ledger::RowKind::RequestShaped)
+            })
+            .map(|e| e.request_id)
+            .collect();
+        let unique_shaped: HashSet<&str> = shaped_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            shaped_ids.len(),
+            unique_shaped.len(),
+            "SightLedger RequestShaped request_ids must be unique across TTSR rewinds: {shaped_ids:?}"
+        );
+        assert_eq!(shaped_ids.len(), 3);
+
+        // 2) Exhausting all TTSR rewinds fails closed so leaked.rs is STILL never written.
+        let ctx2 = engine
+            .context_for_role("req-ttsr-exhaust", "implementer")
+            .unwrap();
+        let grant2 = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx2.tier, 0b111)
+            .unwrap();
+        let provider2 = crate::providers::ScriptedProvider::new(
+            "ttsr-esc-2",
+            vec![
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 5, 3),
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 5, 3),
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 5, 3),
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write.clone()], 5, 3),
+                crate::providers::ProviderResponse::tool_use("", vec![bad_write], 5, 3),
+            ],
+        );
+        let req2 = BuiltinLoopRequest::new(&role, ctx2, grant2, "Write main again");
+        let mut sink2 = CollectingSink::default();
+        let err = run_builtin_loop(&engine, req2, &provider2, &mut sink2).unwrap_err();
+        assert!(
+            err.to_string().contains("TTSR rule"),
+            "expected fail-closed TTSR error, got: {err}"
+        );
+        assert!(
+            !ws.join("leaked.rs").exists(),
+            "leaked.rs must NEVER be written even when TTSR rewinds exhaust"
+        );
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_json_string_escapes_decodes_unicode_surrogates_and_control_escapes_for_ttsr() {
+        assert_eq!(
+            decode_json_string_escapes(r#"a\u0022b\u003cc\bd\fe\uD83D\uDE80"#),
+            "a\"b<c\u{0008}d\u{000c}e\u{1F680}"
+        );
+
+        let re = crate::hooks::Regex::new(r#"<script>"#).unwrap();
+        let scratch = re.new_scratch();
+        let mut rules = vec![(
+            crate::instructions::CompiledTtsrRule {
+                sha256: "deadbeef".into(),
+                relative_path: ".morpheus/rules/no-xss.md".into(),
+                pattern: "<script>".into(),
+                body: "Never emit <script> tags.".into(),
+                regex: re,
+            },
+            scratch,
+        )];
+        let mut buf = String::new();
+        let hit = scan_ttsr_delta(
+            &mut buf,
+            r#"{"html":"\u003cscript\u003ealert(1)"}"#,
+            4096,
+            &mut rules,
+            true,
+        );
+        assert!(
+            hit.is_some(),
+            "streaming TTSR scanner must decode \\u003c / \\u003e JSON escapes"
+        );
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_handles_atx_headings_and_thematic_breaks() {
+        assert_eq!(
+            detect_magic_thinking_effort("# Heading\n    ultrathink"),
+            None
+        );
+        assert_eq!(detect_magic_thinking_effort("---\n    ultrathink"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("# Heading `a\nultrathink `b"),
+            Some("high")
+        );
+        assert_eq!(detect_magic_thinking_effort("# ultrathink"), Some("high"));
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_handles_blockquotes_lists_and_strict_fence_indent() {
+        // (a) Fenced code block inside list item closed with 4-space indent (effective_indent = 1)
+        assert_eq!(
+            detect_magic_thinking_effort(
+                "1. Step:\n    ```rust\n    let x = 1;\n    ```\nPlease ultrathink"
+            ),
+            Some("high")
+        );
+        // (b) 4-space indented ``` inside paragraph continuation is NOT an opening fence
+        assert_eq!(
+            detect_magic_thinking_effort("foo\n    ```bar\nultrathink"),
+            Some("high")
+        );
+        // (c) Second paragraph of a list item indented 4 spaces (effective_indent = 1)
+        assert_eq!(
+            detect_magic_thinking_effort("1. First paragraph\n\n    ultrathink"),
+            Some("high")
+        );
+        // (d) Fenced code block inside a blockquote
+        assert_eq!(
+            detect_magic_thinking_effort("> ~~~\n> ultrathink\n> ~~~"),
+            None
+        );
+        // 4-space indented ~~~ inside paragraph continuation is NOT an opening fence
+        assert_eq!(
+            detect_magic_thinking_effort("Paragraph\n    ~~~\nultrathink"),
+            Some("high")
+        );
+        // Tilde fence inside list item
+        assert_eq!(
+            detect_magic_thinking_effort("1. Item\n    ~~~\n    ~~~\nultrathink"),
+            Some("high")
+        );
+        // Indented code block inside list item (7 spaces = 3 list indent + 4 code indent)
+        assert_eq!(
+            detect_magic_thinking_effort("1. First paragraph\n\n       ultrathink"),
+            None
+        );
+        // Plain prose inside blockquote
+        assert_eq!(detect_magic_thinking_effort("> ultrathink"), Some("high"));
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_handles_lazy_blockquotes_tabs_empty_lists_setext_and_escapes() {
+        // Finding 4: CommonMark 5.1 blockquote lazy paragraph continuations
+        assert_eq!(detect_magic_thinking_effort("> `foo\nultrathink`"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("> foo\n    ultrathink"),
+            Some("high")
+        );
+
+        // Finding 5: True CommonMark virtual column (tab stop = 4)
+        assert_eq!(detect_magic_thinking_effort(">\tultrathink"), Some("high"));
+        assert_eq!(detect_magic_thinking_effort("> \tultrathink"), Some("high"));
+        assert_eq!(detect_magic_thinking_effort("1.  \tultrathink"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("-\tStep:\n    ~~~rust\n    ultrathink\n    ~~~"),
+            None
+        );
+
+        // Finding 6: Empty list item + blank line, Setext heading underlines, backslash-escaped backticks
+        assert_eq!(detect_magic_thinking_effort("1.\n\n    ultrathink"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("Heading\n===\n    ultrathink"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("Heading\n--\n    ultrathink"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("Heading `a\n===\nultrathink `b"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort(r"Avoid \` here, and do not run `ultrathink`"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_magic_thinking_effort_commonmark_container_stack_regressions() {
+        // Setext underline must NOT fire lazily when enclosing container is unmatched
+        assert_eq!(
+            detect_magic_thinking_effort("> `foo\n===\nultrathink`"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("> `foo\n--\nultrathink`"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("1. `foo\n===\nultrathink`"),
+            None
+        );
+
+        // Lazy continuation preserves enclosing list item container for subsequent blocks
+        assert_eq!(
+            detect_magic_thinking_effort("10. foo\nbar\n    ~~~\n    ultrathink\n    ~~~"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("1. First\nlazy\n\n    ultrathink"),
+            Some("high")
+        );
+
+        // Nested list -> blockquote -> fenced code
+        assert_eq!(
+            detect_magic_thinking_effort("- > ~~~\n  > ultrathink\n  > ~~~"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("10. Item:\n    > ~~~\n    > ultrathink\n    > ~~~"),
+            None
+        );
+
+        // Sibling ordered list items (num != 1) allowed when enclosing container is unmatched
+        assert_eq!(
+            detect_magic_thinking_effort("1. `foo\n2. ultrathink`"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("> `foo\n2. ultrathink`"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort(
+                "1. First\n2.   Second\n     ~~~\n     ultrathink\n     ~~~"
+            ),
+            None
+        );
+
+        // Ordered list (num != 1) allowed after indented code block
+        assert_eq!(
+            detect_magic_thinking_effort(
+                "    let x = 1;\n10. Step:\n    ~~~\n    ultrathink\n    ~~~"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn magic_low_effort_smol_lower_tier_refuses_freehand_below_tier_crossover() {
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-magic-crossover-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        crate::trust::trust_workspace(&dir).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/team.toml"),
+            r#"
+[smol]
+harness = "morpheus"
+model = "claude-haiku-4-5"
+model_tier = "lower"
+provider = "anthropic"
+"#,
+        )
+        .unwrap();
+
+        let engine = MorpheusEngine::open(&dir, "test-host", "main").unwrap();
+        let profile = engine.profile("implementer").unwrap().clone();
+        let mut ctx = engine
+            .context_for_role("req-magic-1", "implementer")
+            .unwrap();
+        ctx.harness = "morpheus".into();
+        ctx.provider = "anthropic".into();
+        ctx.model = "claude-opus-4-6".into();
+        ctx.tier = ModelTier::Frontier;
+        ctx.policy.freehand = FreehandMode::On;
+        ctx.thinking_effort = None;
+
+        let ws_mask = crate::profiles::workspace_mask(&profile.workspaces).unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, ws_mask)
+            .unwrap();
+        let req = BuiltinLoopRequest::new(&profile, ctx, grant, "chillax and run ls");
+        let err = preview_builtin_turn(&engine, req).expect_err(
+            "magic low-effort override to lower-tier [smol] under FreehandMode::On must be refused",
+        );
+        assert_eq!(
+            err.refusal_reason(),
+            Some(morpheus_core::RefusalReason::BelowTierCrossover)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magic_effort_dos_bounds_list_blanks_and_distinct_backticks() {
+        // 1. 25,000 nested list markers + 50,000 blank lines must finish in <100ms.
+        let list_dos = format!("{}x{}", "- ".repeat(25_000), "\n".repeat(50_000));
+        let t0 = Instant::now();
+        assert_eq!(detect_magic_thinking_effort(&list_dos), None);
+        let list_elapsed = t0.elapsed();
+        assert!(
+            list_elapsed < Duration::from_millis(100),
+            "list+blanks DoS took {list_elapsed:?} (must be <100ms)"
+        );
+
+        // 2. Arbitrary unmatched distinct backtick runs must finish in O(N) (<100ms).
+        let mut tick_dos = String::new();
+        for k in 1..=400 {
+            for _ in 0..k {
+                tick_dos.push('`');
+            }
+            tick_dos.push(' ');
+        }
+        tick_dos.push_str("ultrathink");
+        let t1 = Instant::now();
+        assert_eq!(detect_magic_thinking_effort(&tick_dos), Some("high"));
+        let tick_elapsed = t1.elapsed();
+        assert!(
+            tick_elapsed < Duration::from_millis(100),
+            "distinct-backtick DoS took {tick_elapsed:?} (must be <100ms)"
+        );
+    }
+
+    #[test]
+    fn magic_effort_commonmark_nbsp_html_comments_link_ref_defs_and_cr() {
+        // 1. NBSP (`\u{00A0}`) is NOT a blank line in CommonMark, so a following
+        //    4-space indented line is a lazy paragraph continuation, NOT indented code!
+        assert_eq!(
+            detect_magic_thinking_effort("\u{00A0}\n    ultrathink"),
+            Some("high")
+        );
+
+        // 2. Single-line and multi-line CommonMark Type 2 HTML comment blocks.
+        assert_eq!(detect_magic_thinking_effort("<!-- ultrathink -->"), None);
+        assert_eq!(detect_magic_thinking_effort("<!--\nultrathink\n-->"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("paragraph\n<!--\nultrathink\n-->"),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("<!-- hidden -->\nchillax"),
+            Some("low")
+        );
+
+        // 3. CommonMark 4.7 link reference definitions:
+        //    - `[foo]: /url "ultrathink"` must NOT trigger magic effort.
+        //    - `[foo]: /url\n===\nultrathink` strips the link ref def so `===`
+        //      is a paragraph (not a Setext underline) and `ultrathink` still triggers.
+        assert_eq!(
+            detect_magic_thinking_effort("[foo]: /url \"ultrathink\""),
+            None
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("[foo]: /url\n===\nultrathink"),
+            Some("high")
+        );
+        assert_eq!(
+            detect_magic_thinking_effort("[foo]: /url\n---\nultrathink"),
+            Some("high")
+        );
+
+        // 4. Lone `\r` line endings (CommonMark 2.2).
+        assert_eq!(detect_magic_thinking_effort("```\rultrathink\r```"), None);
+        assert_eq!(
+            detect_magic_thinking_effort("hello\rultrathink"),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn ask_user_gated_off_for_read_only_barricade_and_zero_toolsets() {
+        let dir = crate::test_support::temp_dir("ask-user-loop-gate");
+        let engine = MorpheusEngine::open(&dir, "test-host", "main").unwrap();
+        let impl_profile = engine.profile("implementer").unwrap().clone();
+        let ws_mask = crate::profiles::workspace_mask(&impl_profile.workspaces).unwrap();
+        let ctx = engine
+            .context_for_role("req-ask-gate", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, ws_mask)
+            .unwrap();
+        let handler: AskUserHandler = Arc::new(|_| crate::tools::AskUserAnswer::default());
+
+        // 1. Positive control: normal implementer with handler gets `ask_user`.
+        let ok_req = BuiltinLoopRequest::new(&impl_profile, ctx.clone(), grant, "hi")
+            .with_ask_user_handler(Arc::clone(&handler));
+        let ok_state = LoopState::new(&engine, ok_req).unwrap();
+        assert!(ok_state
+            .active_tools
+            .iter()
+            .any(|t| t.name.as_ref() == "ask_user"));
+
+        // 2. read_only=true must NOT expose `ask_user`.
+        let ro_req = BuiltinLoopRequest::new(&impl_profile, ctx.clone(), grant, "hi")
+            .with_read_only(true)
+            .with_ask_user_handler(Arc::clone(&handler));
+        let ro_state = LoopState::new(&engine, ro_req).unwrap();
+        assert!(!ro_state
+            .active_tools
+            .iter()
+            .any(|t| t.name.as_ref() == "ask_user"));
+
+        // 3. role.barricade=true must NOT expose `ask_user`.
+        let mut barricade_profile = impl_profile.clone();
+        barricade_profile.barricade = true;
+        let bar_req = BuiltinLoopRequest::new(&barricade_profile, ctx.clone(), grant, "hi")
+            .with_ask_user_handler(Arc::clone(&handler));
+        let bar_state = LoopState::new(&engine, bar_req).unwrap();
+        assert!(!bar_state
+            .active_tools
+            .iter()
+            .any(|t| t.name.as_ref() == "ask_user"));
+
+        // 4. grant.toolsets == 0 must NOT expose `ask_user`.
+        let mut zero_grant = grant;
+        zero_grant.toolsets = 0;
+        let zero_req = BuiltinLoopRequest::new(&impl_profile, ctx.clone(), zero_grant, "hi")
+            .with_ask_user_handler(Arc::clone(&handler));
+        let zero_state = LoopState::new(&engine, zero_req).unwrap();
+        assert!(!zero_state
+            .active_tools
+            .iter()
+            .any(|t| t.name.as_ref() == "ask_user"));
+
+        // 5. PermissionPosture::Reject must NOT advertise or execute `ask_user`
+        //    even when read_only is false and a handler is attached.
+        let mut reject_ctx = ctx;
+        reject_ctx.permission = crate::adapters::PermissionPosture::Reject;
+        let reject_req = BuiltinLoopRequest::new(&impl_profile, reject_ctx, grant, "hi")
+            .with_read_only(false)
+            .with_ask_user_handler(handler);
+        let reject_state = LoopState::new(&engine, reject_req).unwrap();
+        assert!(!reject_state
+            .active_tools
+            .iter()
+            .any(|t| t.name.as_ref() == "ask_user"));
+        let exec_out = reject_state.executor.execute(&crate::tools::ToolCall::new(
+            "reject-1",
+            "ask_user",
+            serde_json::json!({
+                "questions": [{
+                    "id": "q1",
+                    "question": "Proceed?",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]
+            }),
+        ));
+        assert!(
+            exec_out.is_error,
+            "ask_user must be refused under PermissionPosture::Reject, got: {}",
+            exec_out.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advisor_nudge_does_not_preempt_final_stream_as_user_interruption() {
+        let dir = crate::test_support::temp_dir("advisor-no-preempt");
+        std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+        let engine = MorpheusEngine::open(&dir, "test-host", "main").unwrap();
+        let profile = engine.profile("implementer").unwrap().clone();
+        let ws_mask = crate::profiles::workspace_mask(&profile.workspaces).unwrap();
+        let ctx = engine
+            .context_for_role("req-adv-iso", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, ws_mask)
+            .unwrap();
+
+        let main_provider = crate::providers::ScriptedProvider::new(
+            "mock-main",
+            vec![
+                crate::providers::ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new(
+                        "c1",
+                        "read",
+                        serde_json::json!({"path": "note.txt"}),
+                    )],
+                    10,
+                    5,
+                ),
+                crate::providers::ProviderResponse::final_text("Final clean answer.", 10, 5),
+            ],
+        );
+        let advisor_provider = Arc::new(crate::providers::ScriptedProvider::new(
+            "mock-adv",
+            vec![crate::providers::ProviderResponse::final_text(
+                "CONCERN: double check edge case",
+                5,
+                5,
+            )],
+        ));
+
+        let user_steer: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let advisor_mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let advisor = Arc::new(crate::advisor::AdvisorWatcher::new(
+            "Read note".into(),
+            advisor_provider,
+            "mock-adv-model".into(),
+            Arc::clone(&advisor_mailbox),
+            crate::advisor::AdvisorConfig {
+                min_tool_steps: 1,
+                max_nudges_per_turn: 2,
+                max_context_bytes: 2048,
+            },
+        ));
+        // Pre-seed an advisor nudge in the advisor mailbox to simulate an advisor
+        // verdict landing right before the final assistant stream.
+        advisor_mailbox
+            .lock()
+            .unwrap()
+            .push("[advisor: concern] check edge case".to_string());
+
+        let req = BuiltinLoopRequest::new(&profile, ctx, grant, "Read note.txt and answer")
+            .with_steer(Arc::clone(&user_steer))
+            .with_advisor(advisor);
+
+        let mut sink = CollectingSink::default();
+        let result = run_builtin_loop(&engine, req, &main_provider, &mut sink).unwrap();
+
+        assert_eq!(result.final_text, "Final clean answer.");
+        assert!(
+            !result.final_text.contains("[interrupted by user]"),
+            "advisor nudge must never trigger [interrupted by user]"
+        );
+        assert!(
+            !sink.events.iter().any(|e| matches!(
+                e,
+                BuiltinEvent::Steered {
+                    preempted_stream: true,
+                    ..
+                }
+            )),
+            "advisor nudge must never emit preempted_stream Steered event"
+        );
+        assert!(
+            user_steer.lock().unwrap().is_empty(),
+            "advisor nudge must never spill into operator steer mailbox"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv_intent_crossover_001_builtin_loop_never_escalates_lower_tier_on_ultrathink_slow() {
+        let dir = crate::test_support::temp_dir("magic-tier-monotonic");
+        crate::trust::trust_workspace_for_test(&dir);
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/team.toml"),
+            r#"
+[slow]
+harness = "morpheus"
+provider = "openai"
+model = "o3"
+model_tier = "frontier"
+"#,
+        )
+        .unwrap();
+        let engine = MorpheusEngine::open(&dir, "host", "magic-tier").unwrap();
+        let profile = engine.profile("implementer").unwrap().clone();
+        let mut ctx = engine
+            .context_for_role("req-mono-1", "implementer")
+            .unwrap();
+        ctx.provider = "openai".into();
+        ctx.tier = ModelTier::Lower;
+        let ws = crate::profiles::workspace_mask(&profile.workspaces).unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ModelTier::Lower, ws)
+            .unwrap();
+        assert!(!grant.allow_freehand);
+
+        let req = BuiltinLoopRequest::new(&profile, ctx, grant, "please ultrathink about this");
+        let state = LoopState::new(&engine, req).unwrap();
+        assert_eq!(state.model, "o3");
+        assert_eq!(
+            state.tier,
+            ModelTier::Lower,
+            "magic ultrathink + [slow] frontier MUST NOT escalate ModelTier::Lower"
+        );
+        assert!(
+            !state.grant.allow_freehand,
+            "monotonic tier clamping MUST NOT mint allow_freehand = true"
+        );
+        let _ = crate::trust::untrust_workspace(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

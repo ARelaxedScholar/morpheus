@@ -11,6 +11,7 @@
 
 pub mod acp;
 pub mod adapters;
+pub mod advisor;
 pub mod agents;
 pub mod ask;
 pub mod barricade;
@@ -25,6 +26,7 @@ pub mod failover;
 pub mod git_safety;
 pub mod handoff;
 pub mod hash;
+pub mod hashline;
 pub mod hooks;
 pub mod http;
 pub mod instructions;
@@ -32,6 +34,7 @@ pub mod issues;
 pub mod keybindings;
 pub mod learn;
 pub mod ledger;
+pub mod lsp;
 pub mod mark;
 pub mod mcp;
 pub mod memory;
@@ -41,6 +44,7 @@ pub mod plan_run;
 pub mod plugins;
 pub mod profiles;
 pub mod providers;
+pub mod review;
 pub mod sandbox;
 pub mod secrets;
 pub mod self_exec;
@@ -75,6 +79,10 @@ pub use adapters::{
     PermissionPosture, ResolvedAxes, SchemaFileGuard, ShapedRequest, StructuredOutputSpec, Support,
     WireOverlay, HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
 };
+pub use advisor::{
+    format_advisor_steer, parse_advisor_verdict, AdvisorConfig, AdvisorVerdict, AdvisorWatcher,
+    MAX_ADVISOR_MESSAGE_CHARS,
+};
 pub use agents::{
     Agent, AgentMessage, AgentMessageDraft, AgentMessageKind, AgentStore, NativeSubagentTracker,
     AGENT_MESSAGE_INBOX_LIMIT, AGENT_MESSAGE_INLINE_LIMIT_BYTES, AGENT_MESSAGE_MAX_ARTIFACT_REFS,
@@ -99,8 +107,13 @@ pub use ask::{
     MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS, MAX_PROPOSAL_TITLE_CHARS,
     MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SEARCH_HITS,
 };
-pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
-pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
+pub use barricade::{
+    ranked_reviewer_verdict_schema, reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding,
+    ReviewerVerdict,
+};
+pub use builtin_loop::{
+    detect_magic_thinking_effort, CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES,
+};
 pub use codex::{CodexCancelHandle, CodexSession};
 pub use compaction::{
     compact_blackhole, compact_deterministic, compact_messages_blackhole, compact_with_provider,
@@ -131,25 +144,31 @@ pub use failover::{
 };
 pub use git_safety::{
     checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff,
-    git_repo_root, has_git_head, list_checkpoints, list_worktrees, remove_worktree,
-    rename_checkpoints, resolve_worktree, restore_checkpoint, DiffMode, DiffReport, GitCheckpoint,
-    RestoreOutcome, WorktreeInfo, WorktreeIntegrationOutcome, WorktreeWave,
+    git_repo_root, has_git_head, list_checkpoints, list_worktrees, read_git_head_fast,
+    remove_worktree, rename_checkpoints, resolve_worktree, restore_checkpoint, summarize_git_dirty,
+    DiffMode, DiffReport, GitCheckpoint, GitDirtySummary, GitHeadFast, RestoreOutcome,
+    WorktreeInfo, WorktreeIntegrationOutcome, WorktreeWave,
 };
 pub use handoff::{HandoffAudit, HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
+pub use hashline::{
+    apply_hashline_edits, compute_line_hash, format_hashlines, line_hash_str, parse_anchor,
+    strip_echoed_hashline_prefixes, HashlineEditResult, HashlineOp, LineAnchor, HASHLINE_ALPHABET,
+};
 pub use hooks::{
     is_hook_stripped_env, shallow_merge_object, HookDefinition, HookEvent, HookInfo, HookRegistry,
     HookSource, PostInvocationInput, PostInvocationOutcome, PostToolUseInput, PostToolUseOutcome,
     PreInvocationInput, PreInvocationOutcome, PreToolDecision, PreToolUseInput, PreToolUseOutcome,
-    Regex, SessionStartInput, SessionStartOutcome, StopInput, StopOutcome, DEFAULT_HOOK_TIMEOUT_MS,
-    MAX_HOOKS_CONFIG_BYTES, MAX_HOOK_TIMEOUT_MS,
+    Regex, RegexScratch, SessionStartInput, SessionStartOutcome, StopInput, StopOutcome,
+    DEFAULT_HOOK_TIMEOUT_MS, MAX_HOOKS_CONFIG_BYTES, MAX_HOOK_TIMEOUT_MS,
 };
 pub use http::{http_get, HttpGetResponse, DEFAULT_MAX_HTTP_BYTES};
 pub use instructions::{
-    discover_all_instructions, discover_all_instructions_for, discover_global_instructions,
-    discover_project_instructions, glob_matches, render_all_instructions_block,
-    render_instructions_for, render_project_instructions_block, ProjectInstruction, RuleTrigger,
-    MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,
+    compile_ttsr_rules, discover_all_instructions, discover_all_instructions_for,
+    discover_global_instructions, discover_project_instructions, glob_matches,
+    render_all_instructions_block, render_instructions_for, render_project_instructions_block,
+    CompiledTtsrRule, ProjectInstruction, RuleTrigger, MAX_INSTRUCTION_FILE_BYTES,
+    MAX_TOTAL_INSTRUCTIONS_BYTES,
 };
 pub use issues::{
     auth_status, comment_report, find_duplicate_reports, parse_diagnostic_fingerprint,
@@ -161,6 +180,10 @@ pub use learn::{card_text, distill, marked_row, pick_distiller, DistilledCard};
 pub use ledger::{
     ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,
     SightLedger,
+};
+pub use lsp::{
+    format_lsp_diagnostics, LazyLspManager, LspConfig, LspDiagnostic, LspLanguage,
+    MAX_LSP_FRAME_BYTES, MAX_LSP_MESSAGE_CHARS,
 };
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
@@ -203,6 +226,11 @@ pub use providers::{
     origin_from_url, prewarm_provider_origin, probe_provider_auth, shared_http_agent,
     AuthProbeOutcome, ContentBlock, ImagePart, Message, MessageRole, ProviderKind,
     MAX_IMAGE_ATTACHMENT_BYTES,
+};
+pub use review::{
+    build_review_prompt, collect_review_diff, render_ranked_review_report,
+    sanitize_multiline_display, sort_findings_ranked, suggest_atomic_commit_groups,
+    AtomicCommitGroup, ReviewBundle, ReviewTarget, DEFAULT_REVIEW_MAX_BYTES,
 };
 pub use sandbox::{
     build_bwrap_args, command_allowed_by_rules, command_matches_allow_rule, default_denied_paths,
@@ -262,13 +290,15 @@ pub use stash::{
     StashState, StashStore, StashTargetMode, STASH_DB_ENV,
 };
 pub use team::{
-    load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
-    save_target as team_save_target, save_user as save_user_team,
-    save_workspace as save_workspace_team, user_team_path, workspace_team_path, TeamConfig,
-    TeamLoad, TeamMember, TeamSlot, TEAM_FILE_NAME,
+    load as load_team, load_intent_roles, promote_to_workspace as promote_team_to_workspace,
+    save as save_team, save_intent_roles, save_target as team_save_target,
+    save_user as save_user_team, save_with_intent as save_team_with_intent,
+    save_workspace as save_workspace_team, user_team_path, workspace_team_path, IntentRole,
+    IntentRolesConfig, IntentRolesLoad, TeamConfig, TeamLoad, TeamMember, TeamSlot, TEAM_FILE_NAME,
 };
 pub use tools::{
-    quiet_watchdog_threshold, slice_receipt_text, AgentEvent, AgentEventKind, AgentSteerMap,
+    ask_user_tool, quiet_watchdog_threshold, slice_receipt_text, AgentEvent, AgentEventKind,
+    AgentSteerMap, AskUserAnswer, AskUserHandler, AskUserOption, AskUserQuestion, AskUserRequest,
     DispatchConfig, DispatchEvent, DispatchMonitor, DispatchTarget, InProcessDispatchResult,
     ReceiptSlice, ReceiptSliceOptions, SteeringState, DEFAULT_QUIET_WATCHDOG_MS,
     DEFAULT_RECEIPT_SLICE_MAX_MATCHES, MAX_RECEIPT_SLICE_MATCHES, MIN_QUIET_WATCHDOG_MS,
@@ -300,8 +330,16 @@ pub fn now_unix_ms() -> u64 {
 pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub fn env_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     /// A unique directory under the process temp dir. Tests clean it up.
     pub fn temp_dir(label: &str) -> PathBuf {

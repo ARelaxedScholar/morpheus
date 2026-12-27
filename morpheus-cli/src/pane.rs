@@ -777,6 +777,8 @@ mod tests {
             theme: theme::Theme::detect(true),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         };
         let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
         let mut state = PaneState {

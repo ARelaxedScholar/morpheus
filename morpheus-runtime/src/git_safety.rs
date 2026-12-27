@@ -153,6 +153,9 @@ pub fn git_repo_root(dir: &Path) -> Option<PathBuf> {
 
 /// Return the current Git branch name (or short HEAD SHA if detached).
 pub fn git_branch_label(dir: &Path) -> Option<String> {
+    if let Some(fast) = read_git_head_fast(dir) {
+        return Some(fast.branch);
+    }
     let output = git_cmd(dir)
         .args(["symbolic-ref", "--short", "HEAD"])
         .output()
@@ -174,6 +177,217 @@ pub fn git_branch_label(dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Zero-subprocess Git `HEAD` and linked-worktree metadata read directly from
+/// `.git/HEAD` (or a `.git` worktree pointer file). Safe for hot startup paths
+/// because it never spawns `git` and bounds file reads to <= 1 KiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHeadFast {
+    pub branch: String,
+    pub is_linked_worktree: bool,
+}
+
+/// Lightweight working-tree dirty summary computed off-thread after turns or
+/// Git mutations (never on the render thread or cold-start frame).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitDirtySummary {
+    pub changed_files: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+impl GitDirtySummary {
+    pub fn is_dirty(&self) -> bool {
+        self.changed_files > 0 || self.added > 0 || self.deleted > 0
+    }
+
+    pub fn compact_badge(&self) -> Option<String> {
+        if !self.is_dirty() {
+            return None;
+        }
+        if self.added > 0 || self.deleted > 0 {
+            Some(format!("+{}/-{}", self.added, self.deleted))
+        } else {
+            Some(format!("{} dirty", self.changed_files))
+        }
+    }
+}
+
+fn read_bounded_utf8(path: &Path, cap: usize) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > cap as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(cap.min(512));
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn parse_head_ref_content(raw: &str) -> Option<String> {
+    let line = raw.lines().next()?.trim();
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("ref:") {
+        let target = rest.trim();
+        let short = target
+            .strip_prefix("refs/heads/")
+            .or_else(|| target.strip_prefix("refs/"))
+            .unwrap_or(target);
+        if short.is_empty() || short.chars().any(char::is_control) {
+            None
+        } else {
+            Some(short.to_string())
+        }
+    } else if line.len() >= 7 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(line[..7.min(line.len())].to_string())
+    } else {
+        None
+    }
+}
+
+/// Read the active Git branch (or short detached OID) and linked-worktree flag
+/// in pure Rust without spawning a child process.
+pub fn read_git_head_fast(dir: &Path) -> Option<GitHeadFast> {
+    for ancestor in dir.ancestors().take(64) {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if meta.file_type().is_dir() {
+            let head_raw = read_bounded_utf8(&dot_git.join("HEAD"), 512)?;
+            let branch = parse_head_ref_content(&head_raw)?;
+            return Some(GitHeadFast {
+                branch,
+                is_linked_worktree: false,
+            });
+        }
+        if meta.file_type().is_file() {
+            let ptr_raw = read_bounded_utf8(&dot_git, 1024)?;
+            let first = ptr_raw.lines().next()?.trim();
+            let gitdir_raw = first.strip_prefix("gitdir:")?.trim();
+            if gitdir_raw.is_empty() || gitdir_raw.chars().any(char::is_control) {
+                return None;
+            }
+            let gitdir = {
+                let p = Path::new(gitdir_raw);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    ancestor.join(p)
+                }
+            };
+            let gitdir_meta = std::fs::symlink_metadata(&gitdir).ok()?;
+            if !gitdir_meta.file_type().is_dir() {
+                return None;
+            }
+            let head_raw = read_bounded_utf8(&gitdir.join("HEAD"), 512)?;
+            let branch = parse_head_ref_content(&head_raw)?;
+            let is_linked_worktree = std::fs::symlink_metadata(gitdir.join("commondir"))
+                .ok()
+                .is_some_and(|m| m.file_type().is_file());
+            return Some(GitHeadFast {
+                branch,
+                is_linked_worktree,
+            });
+        }
+        return None;
+    }
+    None
+}
+
+/// Compute changed file count and line additions/deletions off-thread.
+pub fn summarize_git_dirty(dir: &Path) -> Option<GitDirtySummary> {
+    let root = git_repo_root(dir)?;
+    let status = git_cmd(&root)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .output()
+        .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let mut changed_files = 0usize;
+    let mut tokens = status.stdout.split(|b| *b == 0);
+    while let Some(entry) = tokens.next() {
+        if entry.len() < 3 {
+            continue;
+        }
+        changed_files += 1;
+        let x = entry[0];
+        let y = entry[1];
+        if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+            let _ = tokens.next();
+        }
+    }
+    if changed_files == 0 {
+        return Some(GitDirtySummary::default());
+    }
+
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    let accumulate_numstat = |bytes: &[u8], add: &mut usize, del: &mut usize| {
+        let text = String::from_utf8_lossy(bytes);
+        let mut parts = text.split('\0');
+        while let Some(rec) = parts.next() {
+            if rec.is_empty() {
+                continue;
+            }
+            let mut cols = rec.splitn(3, '\t');
+            let a = cols.next().unwrap_or("");
+            let d = cols.next().unwrap_or("");
+            let path_part = cols.next().unwrap_or("");
+            if let Ok(n) = a.parse::<usize>() {
+                *add = add.saturating_add(n);
+            }
+            if let Ok(n) = d.parse::<usize>() {
+                *del = del.saturating_add(n);
+            }
+            // In `-z` mode, renames emit empty path_part followed by two NUL-terminated paths.
+            if path_part.is_empty() {
+                let _ = parts.next();
+                let _ = parts.next();
+            }
+        }
+    };
+
+    if has_head_commit(&root) {
+        if let Ok(diff_out) = git_cmd(&root)
+            .args(["diff", "HEAD", "--numstat", "-z"])
+            .output()
+        {
+            if diff_out.status.success() {
+                accumulate_numstat(&diff_out.stdout, &mut added, &mut deleted);
+            }
+        }
+    } else {
+        for extra in [
+            &["diff", "--numstat", "-z"][..],
+            &["diff", "--cached", "--numstat", "-z"][..],
+        ] {
+            if let Ok(diff_out) = git_cmd(&root).args(extra).output() {
+                if diff_out.status.success() {
+                    accumulate_numstat(&diff_out.stdout, &mut added, &mut deleted);
+                }
+            }
+        }
+    }
+
+    Some(GitDirtySummary {
+        changed_files,
+        added,
+        deleted,
+    })
 }
 
 fn has_head_commit(root: &Path) -> bool {
@@ -1045,6 +1259,11 @@ pub fn create_worktree(
 ) -> Result<WorktreeInfo> {
     let root = git_repo_root(dir)
         .ok_or_else(|| RuntimeError::Adapter("not inside a git repository".into()))?;
+    if !has_git_head(&root) {
+        return Err(RuntimeError::Adapter(
+            "cannot create a worktree before the repository has at least one commit (HEAD is unborn)".into(),
+        ));
+    }
     let seg = sanitize_ref_segment(name, "");
     if seg.is_empty() {
         return Err(RuntimeError::Adapter(
@@ -2151,6 +2370,22 @@ mod tests {
         assert!(status.success());
         assert!(!has_git_head(&unborn));
         assert!(WorktreeWave::begin(&unborn, &state, "main", "w1").is_err());
+        let wt_err = create_worktree(&unborn, &state, "../escape-attempt", None)
+            .expect_err("unborn git repo must reject worktree creation cleanly");
+        assert!(
+            wt_err.to_string().contains("unborn"),
+            "unexpected error: {wt_err}"
+        );
+        let fsck = Command::new("git")
+            .args(["fsck", "--no-progress"])
+            .current_dir(&unborn)
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "git fsck must remain clean on unborn repo: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
 
         let committed = init_temp_repo("committed-head");
         assert!(has_git_head(&committed));
@@ -2905,5 +3140,109 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn read_git_head_fast_and_dirty_summary_cover_primary_worktree_and_detached() {
+        let repo = init_temp_repo("head-fast");
+        let state_dir = std::env::temp_dir().join(format!(
+            "morpheus-git-safety-head-fast-state-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+
+        let primary = read_git_head_fast(&repo).expect("primary head");
+        assert!(!primary.is_linked_worktree);
+        assert!(!primary.branch.is_empty());
+
+        let clean = summarize_git_dirty(&repo).expect("clean summary");
+        assert!(!clean.is_dirty());
+        assert_eq!(clean.compact_badge(), None);
+
+        // Untracked file only -> "1 dirty"
+        std::fs::write(repo.join("untracked.rs"), "fn x() {}\n").unwrap();
+        let untracked_only = summarize_git_dirty(&repo).expect("untracked summary");
+        assert_eq!(untracked_only.changed_files, 1);
+        assert_eq!(untracked_only.compact_badge().as_deref(), Some("1 dirty"));
+
+        // Tracked edit (+2 / -1 on hello.txt which starts as "v1\n")
+        std::fs::write(repo.join("hello.txt"), "replaced\nextra\n").unwrap();
+        let dirty = summarize_git_dirty(&repo).expect("dirty summary");
+        assert_eq!(dirty.changed_files, 2);
+        assert_eq!(dirty.added, 2);
+        assert_eq!(dirty.deleted, 1);
+        assert_eq!(dirty.compact_badge().as_deref(), Some("+2/-1"));
+
+        // Linked worktree via `create_worktree`
+        let wt = create_worktree(&repo, &state_dir, "wave1-wt", None).expect("worktree");
+        let wt_head = read_git_head_fast(&wt.path).expect("worktree head");
+        assert!(wt_head.is_linked_worktree);
+        assert_eq!(wt_head.branch, "morpheus/wave1-wt");
+
+        // Detached HEAD resolves to 7-char hex OID
+        let detach = Command::new("git")
+            .args(["checkout", "-q", "--detach", "HEAD"])
+            .current_dir(&wt.path)
+            .status()
+            .unwrap();
+        assert!(detach.success());
+        let detached = read_git_head_fast(&wt.path).expect("detached head");
+        assert!(detached.is_linked_worktree);
+        assert_eq!(detached.branch.len(), 7);
+        assert!(detached.branch.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_git_head_fast_rejects_fifo_without_hanging_and_strips_control_escapes() {
+        // 1) Named pipe (FIFO) at `.git/HEAD` must return None promptly without blocking.
+        let fifo_repo = std::env::temp_dir().join(format!(
+            "morpheus-git-safety-fifo-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+        std::fs::create_dir_all(fifo_repo.join(".git")).unwrap();
+        let head_fifo = fifo_repo.join(".git/HEAD");
+        let mkfifo = Command::new("mkfifo").arg(&head_fifo).status().unwrap();
+        assert!(mkfifo.success(), "mkfifo failed");
+
+        let start = std::time::Instant::now();
+        let fifo_res = read_git_head_fast(&fifo_repo);
+        assert_eq!(fifo_res, None, "FIFO .git/HEAD must return None");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "read_git_head_fast took too long on FIFO: {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&fifo_repo);
+
+        // 2) Crafted `.git/HEAD` with OSC/BEL terminal escape sequence must never return control chars.
+        let esc_repo = std::env::temp_dir().join(format!(
+            "morpheus-git-safety-esc-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+        std::fs::create_dir_all(esc_repo.join(".git")).unwrap();
+        std::fs::write(
+            esc_repo.join(".git/HEAD"),
+            "ref: refs/heads/main\x1b]52;c;evil\x07\n",
+        )
+        .unwrap();
+        let esc_res = read_git_head_fast(&esc_repo);
+        if let Some(head) = &esc_res {
+            assert!(
+                !head.branch.chars().any(char::is_control),
+                "branch must never contain control characters: {:?}",
+                head.branch
+            );
+        }
+        assert_eq!(
+            esc_res, None,
+            "HEAD containing terminal escape sequences must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&esc_repo);
     }
 }

@@ -147,7 +147,7 @@ pub fn read_only_native_tools(harness: &str) -> &'static [&'static str] {
         // the native names are the documented allowlist vocabulary.
         "reasonix" => &["read_file", "ls", "glob", "grep"],
         // pi's documented tool names (`--tools`).
-        "pi" => &["read", "grep", "find", "ls"],
+        "pi" | "omp" => &["read", "grep", "find", "ls"],
         _ => &[],
     }
 }
@@ -189,7 +189,7 @@ pub fn supports_native_structured_output(harness: &str) -> bool {
 /// `hashmal-py`, `morpheus`, unknown/custom harnesses) return `false`.
 pub fn supports_interrupt_resume_steering(harness: &str) -> bool {
     harness_spec(harness)
-        .is_some_and(|spec| matches!(spec.name, "claude" | "codex" | "pi" | "opencode"))
+        .is_some_and(|spec| matches!(spec.name, "claude" | "codex" | "pi" | "omp" | "opencode"))
 }
 
 /// True when `harness` supports native image delivery through Morpheus
@@ -199,7 +199,7 @@ pub fn supports_native_images(harness: &str) -> bool {
     harness_spec(harness).is_some_and(|spec| {
         matches!(
             spec.name,
-            "morpheus" | "claude" | "codex" | "opencode" | "pi"
+            "morpheus" | "claude" | "codex" | "opencode" | "pi" | "omp"
         )
     })
 }
@@ -412,7 +412,7 @@ pub fn extract_native_session_id(harness: &str, line: &str) -> Option<String> {
                 .and_then(|part| part.get("sessionID"))
                 .and_then(Value::as_str)
         }),
-        "pi" => value
+        "pi" | "omp" => value
             .get("session")
             .and_then(|session| session.get("id"))
             .and_then(Value::as_str)
@@ -622,7 +622,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_commands: Partial,
             subagents: Unsupported,
         },
-        "pi" => HarnessCapabilities {
+        "pi" | "omp" => HarnessCapabilities {
             streaming: Native,
             tool_events: Native,
             native_resume: Native,
@@ -748,7 +748,7 @@ pub fn map_toolsets_to_native_tools(
                 "web" => {}
                 other => push_unique(other),
             },
-            "pi" => match name {
+            "pi" | "omp" => match name {
                 "file" => {
                     for t in ["read", "grep", "find", "ls"] {
                         push_unique(t);
@@ -974,6 +974,21 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         // durable thread. `--tools` is the documented tool allowlist.
         cli: Some(NativeCliSpec {
             program: "pi",
+            prefix_args: &["-p", "--mode", "json", "--no-session"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &[],
+            allowed_tools_flag: Some("--tools"),
+            model_flag: Some("--model"),
+            thinking_flag: Some("--thinking"),
+        }),
+    },
+    HarnessSpec {
+        name: "omp",
+        aliases: &["oh-my-pi"],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        cli: Some(NativeCliSpec {
+            program: "omp",
             prefix_args: &["-p", "--mode", "json", "--no-session"],
             prompt_mode: CliPrompt::Positional,
             suffix_args: &[],
@@ -2481,7 +2496,7 @@ impl<'a> NativeCli<'a> {
         let claude_multimodal_stdin = spec.name == "claude" && has_images;
 
         let effective_prompt = if has_images
-            && !matches!(spec.name, "claude" | "codex" | "opencode" | "pi")
+            && !matches!(spec.name, "claude" | "codex" | "opencode" | "pi" | "omp")
             && cli.prompt_mode != CliPrompt::Acp
         {
             let mut enriched = prompt.to_string();
@@ -2516,7 +2531,7 @@ impl<'a> NativeCli<'a> {
             None => {}
             Some(sid) => match spec.name {
                 "opencode" => session_args.extend(["--session".to_string(), sid.to_string()]),
-                "pi" => {
+                "pi" | "omp" => {
                     prefix.retain(|arg| arg != "--no-session");
                     session_args.extend(["--session-id".to_string(), sid.to_string()]);
                 }
@@ -2673,7 +2688,7 @@ impl<'a> NativeCli<'a> {
                             ]);
                         }
                     }
-                    "pi" => {
+                    "pi" | "omp" => {
                         for img in &materialized_images {
                             args.push(format!("@{}", img.path.to_string_lossy()));
                         }
@@ -6741,5 +6756,43 @@ allow = ["--auto"]
             "NativeCli background child (pid {bg_pid}) leaked as orphan"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omp_adapter_registration_capabilities_tools_and_session_id() {
+        let spec = harness_spec("omp").expect("omp registered");
+        let alias = harness_spec("oh-my-pi").expect("oh-my-pi alias registered");
+        assert_eq!(spec.name, "omp");
+        assert_eq!(alias.name, "omp");
+        assert_eq!(spec.tier, AdapterTier::WireOverlay);
+        let cli = spec.cli.expect("omp cli");
+        assert_eq!(cli.program, "omp");
+        assert_eq!(cli.prefix_args, &["-p", "--mode", "json", "--no-session"]);
+        assert_eq!(cli.allowed_tools_flag, Some("--tools"));
+        assert_eq!(cli.model_flag, Some("--model"));
+        assert_eq!(cli.thinking_flag, Some("--thinking"));
+
+        assert_eq!(
+            read_only_native_tools("omp"),
+            &["read", "grep", "find", "ls"]
+        );
+        assert_eq!(
+            map_toolsets_to_native_tools("omp", &["file".into(), "terminal".into()], true),
+            vec!["read", "grep", "find", "ls", "edit", "write", "bash"]
+        );
+        assert_eq!(
+            map_toolsets_to_native_tools("omp", &["file".into()], false),
+            vec!["read", "grep", "find", "ls"]
+        );
+        assert_eq!(harness_capabilities("omp"), harness_capabilities("pi"));
+        assert!(supports_interrupt_resume_steering("omp"));
+        assert!(supports_native_images("omp"));
+        assert_eq!(
+            extract_native_session_id(
+                "omp",
+                r#"{"type":"session","session":{"id":"omp_sess_42"}}"#
+            ),
+            Some("omp_sess_42".to_string())
+        );
     }
 }

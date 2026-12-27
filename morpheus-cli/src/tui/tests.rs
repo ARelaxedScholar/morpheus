@@ -206,6 +206,7 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
         usage_ledger: SessionUsageLedger::new(),
         context_usage: None,
         last_handoff: None,
+        triage: TabTriageMeta::default(),
     }];
 
     let rows = build_tree_rows_from(&entries, &branches);
@@ -329,6 +330,7 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
         usage_ledger: SessionUsageLedger::new(),
         context_usage: None,
         last_handoff: None,
+        triage: TabTriageMeta::default(),
     }];
     let rows = build_tree_rows_from(&entries, &branches);
 
@@ -599,36 +601,41 @@ fn morpheus_mcp_command_shadows_every_harness_mcp() {
 #[test]
 fn custom_commands_join_the_palette_with_a_morpheus_tag() {
     let custom = vec![test_custom_command(
-        "review:deep",
-        "Review deeply.",
-        "Deep review",
+        "audit:deep",
+        "Audit deeply.",
+        "Deep audit",
     )];
-    let matches = matching_slash_commands("/review", "codex", &[], &custom);
+    let matches = matching_slash_commands("/audit", "codex", &[], &custom);
     assert_eq!(matches.len(), 1, "{matches:?}");
-    assert_eq!(matches[0].cmd, "/review:deep");
-    assert_eq!(matches[0].desc, "Deep review");
+    assert_eq!(matches[0].cmd, "/audit:deep");
+    assert_eq!(matches[0].desc, "Deep audit");
     assert_eq!(matches[0].harness.as_deref(), Some("morpheus"));
 
     // A project command shadows a same-named harness command.
-    let shadow = vec![test_custom_command("review", "Mine.", "Project review")];
+    let shadow = vec![test_custom_command("audit", "Mine.", "Project audit")];
     let matches = matching_slash_commands(
-        "/review",
+        "/audit",
         "codex",
-        &[("review".into(), "Harness review".into())],
+        &[("audit".into(), "Harness audit".into())],
         &shadow,
     );
     assert_eq!(matches.len(), 1, "{matches:?}");
-    assert_eq!(matches[0].desc, "Project review");
+    assert_eq!(matches[0].desc, "Project audit");
     assert_eq!(matches[0].harness.as_deref(), Some("morpheus"));
 }
 
 #[test]
 fn custom_commands_colliding_with_builtins_are_hidden() {
-    let custom = vec![test_custom_command("compact", "Mine.", "Project compact")];
-    let matches = matching_slash_commands("/compact", "codex", &[], &custom);
-    assert_eq!(matches.len(), 1, "{matches:?}");
-    assert_eq!(matches[0].cmd, "/compact");
-    assert_eq!(matches[0].harness, None, "the built-in must win");
+    for builtin in ["compact", "review", "annotate", "hashlines"] {
+        let custom = vec![test_custom_command(builtin, "Mine.", "Project override")];
+        let matches = matching_slash_commands(&format!("/{builtin}"), "codex", &[], &custom);
+        assert_eq!(matches.len(), 1, "{builtin}: {matches:?}");
+        assert_eq!(matches[0].cmd, format!("/{builtin}"));
+        assert_eq!(
+            matches[0].harness, None,
+            "the built-in must win for {builtin}"
+        );
+    }
 }
 
 #[test]
@@ -674,20 +681,20 @@ fn custom_command_dispatch_expands_and_sends_as_a_prompt() {
     let (_app, _engine, mut state) = plan_test_state(&dir);
     state.dry_run = true;
     state.custom_commands = vec![test_custom_command(
-        "review",
-        "Review $1 carefully with $ARGUMENTS",
-        "Review a path",
+        "audit",
+        "Audit $1 carefully with $ARGUMENTS",
+        "Audit a path",
     )];
 
-    state.handle_slash("review src/main.rs");
+    state.handle_slash("audit src/main.rs");
 
     assert_eq!(
         state.last_prompt.as_deref(),
-        Some("Review src/main.rs carefully with src/main.rs")
+        Some("Audit src/main.rs carefully with src/main.rs")
     );
     match state.entries.last() {
-        Some(EntryKind::User { text, .. }) => assert_eq!(text, "/review src/main.rs"),
-        other => panic!("expected the user-visible /review display, got {other:?}"),
+        Some(EntryKind::User { text, .. }) => assert_eq!(text, "/audit src/main.rs"),
+        other => panic!("expected the user-visible /audit display, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -967,6 +974,8 @@ fn a_finished_turn_keeps_its_reasoning_after_the_live_buffers_reset() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2255,6 +2264,8 @@ fn raw_transcript_is_bounded_and_archives_into_one_marker() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2312,6 +2323,8 @@ fn steer_lands_in_the_running_turn_instead_of_the_queue() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2392,6 +2405,8 @@ fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2448,6 +2463,8 @@ fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2505,6 +2522,8 @@ fn recalled_multiline_history_moves_between_lines_before_older_entries() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2536,6 +2555,8 @@ fn slash_arguments_submit_and_help_lists_keys() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2580,6 +2601,8 @@ fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -2667,6 +2690,8 @@ fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -3039,6 +3064,8 @@ fn plan_test_state(dir: &std::path::Path) -> (App, MorpheusEngine, TuiState) {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: Some(PermissionPosture::Ask),
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
@@ -3374,6 +3401,8 @@ fn cancelling_a_plan_stays_busy_until_the_thread_is_gone() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
@@ -3764,6 +3793,8 @@ fn agent_monitor_shell_renders_roster_counts_and_cancel_state() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
@@ -4301,6 +4332,8 @@ fn mouse_drag_copies_multiline_commands_tabs_and_wrapped_paths_cleanly() {
             theme: theme::Theme::detect(true),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         };
         let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
         let mut state = TuiState::new(
@@ -4422,6 +4455,8 @@ fn make_paste_test_state(label: &str) -> (PathBuf, TuiState) {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
@@ -5233,6 +5268,8 @@ fn force_send_pivots_in_place_on_builtin_and_preserves_partial_before_steer() {
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
@@ -6860,6 +6897,8 @@ fn rename_test_state(workspace_dir: &Path, state_dir: &Path, tab: &str, harness:
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: Some(PermissionPosture::Ask),
+        hashlines: false,
+        lsp: false,
     };
     let engine = MorpheusEngine::open(state_dir, "testhost", tab).unwrap();
     let mut state = TuiState::new(
@@ -7233,6 +7272,7 @@ fn tab_rename_refuses_collisions_and_handles_noop_and_busy_guard() {
         usage_ledger: SessionUsageLedger::default(),
         context_usage: None,
         last_handoff: None,
+        triage: TabTriageMeta::default(),
     });
     state.handle_slash("name saved-branch");
     assert_eq!(state.tab, "alpha");
@@ -7931,6 +7971,7 @@ fn fork_collision_while_worker_active_is_side_effect_free() {
         usage_ledger: SessionUsageLedger::default(),
         context_usage: None,
         last_handoff: None,
+        triage: TabTriageMeta::default(),
     });
     morpheus_runtime::append_morpheus_transcript_turn(
         &state_dir,
@@ -8128,7 +8169,7 @@ fn tui_handles_builtin_thinking_delta_and_propagates_team_base_url() {
 
 #[test]
 fn compatible_model_choice_reconciles_unavailable_cloud_placeholder_to_live_local_model() {
-    let unavailable_cloud = model_choice("morpheus", "qwen3.5:cloud", Some("ollama"), false);
+    let unavailable_cloud = model_choice("morpheus", "kimi-k2.6:cloud", Some("ollama"), false);
     let mut live_unsloth = model_choice(
         "morpheus",
         "unsloth/Qwen3.6-27B-GGUF",
@@ -8139,8 +8180,8 @@ fn compatible_model_choice_reconciles_unavailable_cloud_placeholder_to_live_loca
     live_unsloth.base_url = Some("http://localhost:8888/v1".into());
     let choices = vec![live_unsloth.clone(), unavailable_cloud.clone()];
 
-    // Unavailable `qwen3.5:cloud` must reconcile to the available Unsloth Studio model.
-    let picked = compatible_model_choice(&choices, "qwen3.5:cloud")
+    // Unavailable `kimi-k2.6:cloud` must reconcile to the available Unsloth Studio model.
+    let picked = compatible_model_choice(&choices, "kimi-k2.6:cloud")
         .expect("unavailable cloud placeholder should reconcile to available local model");
     assert_eq!(picked.model_id, "unsloth/Qwen3.6-27B-GGUF");
     assert_eq!(picked.provider.as_deref(), Some("unsloth"));
@@ -8151,7 +8192,7 @@ fn compatible_model_choice_reconciles_unavailable_cloud_placeholder_to_live_loca
         model_choice("morpheus", "deepseek-v4.1-pro", Some("deepseek"), false),
         unavailable_cloud,
     ];
-    assert!(compatible_model_choice(&all_unavailable, "qwen3.5:cloud").is_none());
+    assert!(compatible_model_choice(&all_unavailable, "kimi-k2.6:cloud").is_none());
 }
 
 #[test]
@@ -9163,6 +9204,8 @@ fn test_skill(
         compiled: None,
         dag_path: None,
         dag_sha256: None,
+        is_flat_file: false,
+        is_external_symlink: false,
     }
 }
 
@@ -9606,6 +9649,7 @@ fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
             body: "workspace rules".into(),
             description: None,
             globs: Vec::new(),
+            stream_patterns: Vec::new(),
             is_global: false,
             trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
         },
@@ -9619,6 +9663,7 @@ fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
             body: "claude rules".into(),
             description: None,
             globs: Vec::new(),
+            stream_patterns: Vec::new(),
             is_global: false,
             trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
         },
@@ -9632,6 +9677,7 @@ fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
             body: "global rules".into(),
             description: None,
             globs: Vec::new(),
+            stream_patterns: Vec::new(),
             is_global: true,
             trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
         },
@@ -10520,7 +10566,7 @@ fn bug_4c_failover_hotswap_isolates_base_url_and_api_key_env_across_providers() 
     let ollama_target = FailoverCandidate {
         harness: "morpheus".into(),
         provider: "ollama".into(),
-        model: "qwen3.5:cloud".into(),
+        model: "kimi-k2.6:cloud".into(),
         api_key_env: None,
         readiness: "local ollama".into(),
         auth_ready: true,
@@ -10532,7 +10578,7 @@ fn bug_4c_failover_hotswap_isolates_base_url_and_api_key_env_across_providers() 
         Some(provider_a_default.clone()),
     ));
     assert_eq!(state.provider.as_deref(), Some("ollama"));
-    assert_eq!(state.model, "qwen3.5:cloud");
+    assert_eq!(state.model, "kimi-k2.6:cloud");
     assert_eq!(
         state.base_url, None,
         "Anthropic base_url must not leak to Ollama"
@@ -11610,6 +11656,1780 @@ fn compact_submitted_while_turn_in_flight_waits_for_assistant_entry_commit() {
         "Turn 1 after deferred /compact must not leak pre-compact assistant bloat"
     );
     assert!(!t1_prompt.contains("UNIQUE_INFLIGHT_TAIL_99999"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave1_ctrl_k_preserves_kill_to_end_when_editing_and_opens_palette_when_empty() {
+    let dir = std::env::temp_dir().join(format!("morpheus-wave1-palette-{}", new_req_id()));
+    let ws = dir.join("ws");
+    let st = dir.join("st");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&st).unwrap();
+    init_test_git_repo(&ws);
+
+    let mut state = rename_test_state(&ws, &st, "main", "morpheus");
+    state.input = "hello trailing".into();
+    state.cursor = 5;
+
+    // Non-empty composer: Ctrl+K must perform Emacs kill-to-end, NOT hijack typing.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+    );
+    assert_eq!(state.input, "hello");
+    assert!(state.palette_modal.is_none());
+
+    // Alt+K opens the Command Palette even while a draft is in the composer.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT),
+    );
+    assert!(state.palette_modal.is_some());
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.palette_modal.is_none());
+    assert_eq!(state.input, "hello");
+
+    // Empty composer: Ctrl+K opens the unified Command Palette.
+    state.input.clear();
+    state.cursor = 0;
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+    );
+    assert!(state.palette_modal.is_some());
+
+    // Render full screen and verify Command Palette + shortcut hints render cleanly.
+    let backend = ratatui::backend::TestBackend::new(120, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| draw(f, &mut state)).unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(rendered.contains("COMMAND PALETTE"), "{rendered}");
+    assert!(rendered.contains("Ctrl+P"), "{rendered}");
+    assert!(rendered.contains("Alt+G"), "{rendered}");
+
+    // Filter for "worktree new" and press Enter -> prefills `/worktree new ` cleanly.
+    for ch in "worktree new".chars() {
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert!(state.palette_modal.is_none());
+    assert_eq!(state.input, "/worktree new ");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave1_triage_lifecycle_inbox_filters_and_next_attention_jump() {
+    let dir = std::env::temp_dir().join(format!("morpheus-wave1-triage-{}", new_req_id()));
+    let ws = dir.join("ws");
+    let st = dir.join("st");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&st).unwrap();
+    init_test_git_repo(&ws);
+
+    let mut state = rename_test_state(&ws, &st, "tab-alpha", "morpheus");
+    state.entries.push(EntryKind::User {
+        text: "audit auth".into(),
+        expanded: None,
+    });
+    state.entries.push(EntryKind::Assistant {
+        harness: "morpheus".into(),
+        text: "Auth check passed with 0 leaks.".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    // `/settle` marks active tab settled; `/snooze` marks it snoozed.
+    state.handle_slash("settle");
+    assert_eq!(state.tab_triage.status, TabTriageStatus::Settled);
+    assert!(state.tab_triage.preview.contains("Auth check passed"));
+
+    state.handle_slash("snooze waiting for CI");
+    assert_eq!(state.tab_triage.status, TabTriageStatus::Snoozed);
+    assert_eq!(
+        state.tab_triage.snooze_note.as_deref(),
+        Some("waiting for CI")
+    );
+
+    // Mark parent NeedsYou, fork into `tab-beta`, and verify parent triage is preserved in Inbox.
+    state.tab_triage.mark_needs_you("Review auth diff", true);
+    state.handle_slash("fork tab-beta");
+    assert_eq!(state.tab, "tab-beta");
+    assert_eq!(state.background_attention_counts(), (1, 0));
+
+    // Top bar renders the `◈ 1 needs you` pill and git branch pill on frame 1.
+    let backend = ratatui::backend::TestBackend::new(130, 32);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| draw(f, &mut state)).unwrap();
+    let screen: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(screen.contains("1 needs you"), "{screen}");
+    assert!(screen.contains("⎇"), "{screen}");
+
+    // Open Attention Inbox via Alt+N, filter to Needs You (`2`), and press Enter to jump back.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+    );
+    assert!(state.inbox_modal.is_some());
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+    );
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert!(state.inbox_modal.is_none());
+    assert_eq!(state.tab, "tab-alpha");
+    assert!(
+        !state.tab_triage.unread,
+        "jumping to branch clears unread flag"
+    );
+
+    // Switch away again, mark unread settled on `tab-alpha`, and verify `/next` jumps to it.
+    state.tab_triage.mark_settled("Ready to ship PR", true);
+    if let Some(pos) = state.branches.iter().position(|b| b.tab == "tab-beta") {
+        switch_tree_branch(&mut state, pos);
+    }
+    assert_eq!(state.tab, "tab-beta");
+    state.handle_slash("next");
+    assert_eq!(state.tab, "tab-alpha");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave1_footer_never_clips_quit_and_osc_notifications_sanitize_and_wrap_tmux() {
+    let p = TuiPalette::builtin("default").unwrap();
+    for width in [24u16, 48, 72, 96, 120, 150] {
+        let line = compose_idle_footer_line(width, Some("+42/-11"), (2, 1), &p);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            rendered.contains("Ctrl+C quit"),
+            "width {width} clipped Ctrl+C quit: {rendered:?}"
+        );
+        assert!(
+            str_display_width(&rendered) <= width as usize,
+            "width {width} overflowed ({} > {width}): {rendered:?}",
+            str_display_width(&rendered)
+        );
+    }
+    let wide_line = compose_idle_footer_line(130, Some("+42/-11"), (2, 0), &p);
+    let wide_text: String = wide_line.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(wide_text.contains("Ctrl+K actions"), "{wide_text}");
+    assert!(wide_text.contains("Alt+G git (+42/-11)"), "{wide_text}");
+    assert!(
+        wide_text.contains("Alt+N inbox (2 needs you)"),
+        "{wide_text}"
+    );
+    assert!(wide_text.contains("Ctrl+P models"), "{wide_text}");
+
+    // Direct OSC 9 + OSC 777 sequence checks (plain + tmux DCS passthrough + injection stripping).
+    let plain = format_terminal_notification_sequence(
+        "Morpheus\x1b]52;c;evil\x07",
+        "Approval;required\\now\n",
+        false,
+    );
+    assert!(
+        plain.contains("\x1b]9;Morpheus]52cevil: Approvalrequirednow\x07"),
+        "{plain:?}"
+    );
+    assert!(
+        plain.contains("\x1b]777;notify;Morpheus]52cevil;Approvalrequirednow\x07"),
+        "{plain:?}"
+    );
+    assert!(
+        !plain.contains("52;c;"),
+        "semicolons must be stripped: {plain:?}"
+    );
+
+    let tmux_wrapped = format_terminal_notification_sequence("Morpheus", "Turn finished", true);
+    assert!(
+        tmux_wrapped.starts_with("\x1bPtmux;\x1b\x1b]9;"),
+        "{tmux_wrapped:?}"
+    );
+    assert!(tmux_wrapped.contains("\x1bPtmux;\x1b\x1b]777;notify;Morpheus;Turn finished\x07\x1b\\"));
+}
+
+#[test]
+fn ttsr_triggered_clears_live_thought_and_partial_live_draft() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-ttsr-thought-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ThinkingDelta {
+        turn: 1,
+        text: "thinking about forbidden call".into(),
+    }))
+    .unwrap();
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::AssistantDelta {
+        turn: 1,
+        text: "partial draft".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(!state.live_thought.is_empty());
+    assert!(!state.live_text.is_empty());
+
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::TtsrTriggered {
+        turn: 1,
+        rule_path: ".morpheus/rules/no-bad.md".into(),
+        pattern: "FORBIDDEN".into(),
+        excerpt: "partial draft".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(
+        state.live_thought.is_empty(),
+        "live_thought must be cleared on BuiltinEvent::TtsrTriggered"
+    );
+    assert_eq!(state.live_thought_chars, 0);
+    assert!(
+        state.live_text.is_empty(),
+        "live_text must be cleared on BuiltinEvent::TtsrTriggered"
+    );
+    assert!(!state.live_phase_thought);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_hashlines_on_off_status_and_toggle() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-hashlines-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    assert!(!state.hashlines);
+    state.handle_slash("hashlines status");
+    assert!(!state.hashlines);
+    state.handle_slash("hashlines on");
+    assert!(state.hashlines);
+    state.handle_slash("hashlines off");
+    assert!(!state.hashlines);
+    state.handle_slash("hashlines");
+    assert!(state.hashlines);
+    state.handle_slash("hashlines");
+    assert!(!state.hashlines);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_user_modal_keyboard_single_multi_custom_and_cancel() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-ask-user-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let req = morpheus_runtime::AskUserRequest {
+        questions: vec![
+            morpheus_runtime::AskUserQuestion {
+                id: "mode".into(),
+                header: Some("Mode".into()),
+                question: "Pick a mode?".into(),
+                options: vec![
+                    morpheus_runtime::AskUserOption {
+                        label: "Fast".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                    morpheus_runtime::AskUserOption {
+                        label: "Balanced".into(),
+                        description: Some("default".into()),
+                        recommended: true,
+                    },
+                ],
+                multi_select: false,
+            },
+            morpheus_runtime::AskUserQuestion {
+                id: "features".into(),
+                header: Some("Features".into()),
+                question: "Enable features?".into(),
+                options: vec![
+                    morpheus_runtime::AskUserOption {
+                        label: "Metrics".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                    morpheus_runtime::AskUserOption {
+                        label: "Tracing".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+                multi_select: true,
+            },
+        ],
+    };
+
+    // 1. Recommended preselected on Q1, Enter advances to Q2, Space toggles options, Enter submits.
+    let (reply_tx, reply_rx) = mpsc::channel();
+    state.ask_user_modal = Some(AskUserModal::new(req.clone(), Some(reply_tx)));
+    assert_eq!(state.ask_user_modal.as_ref().unwrap().cursors[0], 1);
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(state.ask_user_modal.as_ref().unwrap().active_q, 1);
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert!(state.ask_user_modal.is_none());
+    let ans = reply_rx.try_recv().unwrap();
+    assert!(!ans.cancelled);
+    assert_eq!(ans.answers.get("mode"), Some(&vec!["Balanced".to_string()]));
+    assert_eq!(
+        ans.answers.get("features"),
+        Some(&vec!["Metrics".to_string(), "Tracing".to_string()])
+    );
+
+    // 2. Custom `Other` input via `o` + typing + Enter.
+    let single_req = morpheus_runtime::AskUserRequest {
+        questions: vec![req.questions[0].clone()],
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    state.ask_user_modal = Some(AskUserModal::new(single_req.clone(), Some(reply_tx)));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+    );
+    for ch in "Custom".chars() {
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    let ans = reply_rx.try_recv().unwrap();
+    assert!(!ans.cancelled);
+    assert_eq!(ans.answers.get("mode"), Some(&vec!["Custom".to_string()]));
+
+    // 3. Esc cancels cleanly.
+    let (reply_tx, reply_rx) = mpsc::channel();
+    state.ask_user_modal = Some(AskUserModal::new(single_req, Some(reply_tx)));
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.ask_user_modal.is_none());
+    let ans = reply_rx.try_recv().unwrap();
+    assert!(ans.cancelled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_annotate_manages_notes_and_loads_composer() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-annotate-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.handle_slash("annotate src/lib.rs:42 avoid allocation in hot path");
+    assert_eq!(state.diff_annotations.len(), 1);
+    assert_eq!(state.diff_annotations[0].path, "src/lib.rs");
+    assert_eq!(state.diff_annotations[0].line, 42);
+
+    state.handle_slash("annotate send");
+    assert!(state
+        .input
+        .contains("src/lib.rs:42: avoid allocation in hot path"));
+
+    state.handle_slash("annotate clear");
+    assert!(state.diff_annotations.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_review_refuses_when_busy_and_rejects_non_readonly_harness() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-guard-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // 1. Busy guard prevents spawning a second concurrent worker.
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    assert!(state.is_busy());
+    state.handle_slash("review");
+    let last_msg = state.entries.last().expect("warning message");
+    assert!(
+        format!("{last_msg:?}").contains("already running"),
+        "expected busy guard notice, got {last_msg:?}"
+    );
+    assert!(!state.pending_review_read_only);
+    state.worker_rx = None;
+
+    // 2. Harnesses without native read-only enforcement (e.g. `pi`) are refused.
+    state.harness = "pi".into();
+    state.handle_slash("review");
+    let last_msg = state.entries.last().expect("refusal message");
+    assert!(
+        format!("{last_msg:?}").contains("read-only"),
+        "expected read-only refusal for `pi`, got {last_msg:?}"
+    );
+    assert!(!state.is_busy());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_user_modal_captures_paste_and_blocks_background_mouse_clicks() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-ask-paste-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let req = morpheus_runtime::AskUserRequest {
+        questions: vec![morpheus_runtime::AskUserQuestion {
+            id: "q1".into(),
+            header: Some("Choice".into()),
+            question: "Which option?".into(),
+            multi_select: false,
+            options: vec![
+                morpheus_runtime::AskUserOption {
+                    label: "Alpha".into(),
+                    description: None,
+                    recommended: true,
+                },
+                morpheus_runtime::AskUserOption {
+                    label: "Beta".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+        }],
+    };
+    state.ask_user_modal = Some(AskUserModal::new(req, None));
+    state.input.clear();
+
+    // When not editing custom text, paste is swallowed and never leaks into composer.
+    handle_paste_event(&mut state, "leaked payload".into());
+    assert!(state.input.is_empty());
+
+    // When editing custom text, sanitized paste appends to custom_text[active_q].
+    if let Some(modal) = state.ask_user_modal.as_mut() {
+        modal.editing_other = true;
+    }
+    handle_paste_event(&mut state, "custom\u{202e}answer".into());
+    assert!(state.input.is_empty());
+    assert_eq!(
+        state.ask_user_modal.as_ref().unwrap().custom_text[0],
+        "customanswer"
+    );
+
+    // Background left-click is blocked while AskUserModal is open.
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!handle_mouse(&mut state, click));
+    assert!(state.ask_user_modal.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_annotate_rejects_traversal_paths_and_sanitizes_bidi_notes() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-annotate-sec-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.handle_slash("annotate ../../etc/passwd:1 note\u{202E}evil");
+    assert!(
+        state.diff_annotations.is_empty(),
+        "path traversal must be rejected"
+    );
+    state.handle_slash("annotate /etc/passwd:1 absolute path");
+    assert!(
+        state.diff_annotations.is_empty(),
+        "absolute path must be rejected"
+    );
+
+    state.handle_slash("annotate src/lib.rs:10 check\u{202E}bidi");
+    assert_eq!(state.diff_annotations.len(), 1);
+    assert_eq!(state.diff_annotations[0].note, "checkbidi");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prewarm_guard_preserves_session_with_history_and_magic_override_skips_warm_harnesses() {
+    let (dir, _state) = make_paste_test_state("prewarm-history-guard");
+    let session = spawn_mock_acp_for_epoch_test(&dir, "mock_acp");
+    let mut warm_with_history = WarmAcp {
+        harness: "agy".into(),
+        model: "gemini-2.5-pro".into(),
+        needs_model: false,
+        has_history: true,
+        effort: None,
+        permission: PermissionPosture::Ask,
+        auth_epoch: 0,
+        session,
+        last_thread_total: TokenTotals::default(),
+    };
+    assert!(
+        prewarm_should_preserve_existing(
+            &mut warm_with_history,
+            "agy",
+            "gemini-2.5-flash",
+            PermissionPosture::Reject,
+            1,
+        ),
+        "prewarm_acp must never clobber a WarmAcp session that already has_history == true"
+    );
+    warm_with_history.has_history = false;
+    assert!(
+        !prewarm_should_preserve_existing(
+            &mut warm_with_history,
+            "agy",
+            "gemini-2.5-flash",
+            PermissionPosture::Ask,
+            0,
+        ),
+        "idle WarmAcp with different model may be replaced by prewarm_acp"
+    );
+
+    // 1-turn magic model override must NOT swap models on persistent warm ACP/Codex harnesses,
+    // while still applying to stateless built-in `morpheus`.
+    let roles = morpheus_runtime::team::IntentRolesConfig {
+        slow: Some(morpheus_runtime::team::TeamMember {
+            harness: "codex".into(),
+            model: "o3".into(),
+            model_tier: Some("frontier".into()),
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        }),
+        smol: Some(morpheus_runtime::team::TeamMember {
+            harness: "agy".into(),
+            model: "gemini-2.5-flash".into(),
+            model_tier: Some("lower".into()),
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        }),
+        ..morpheus_runtime::team::IntentRolesConfig::default()
+    };
+    assert!(
+        resolve_turn_magic_model_override("codex", "openai", None, "ultrathink please", &roles)
+            .is_none(),
+        "1-turn magic model override must not swap models on codex"
+    );
+    assert!(
+        resolve_turn_magic_model_override("agy", "gemini-openai", None, "quick fix", &roles)
+            .is_none(),
+        "1-turn magic model override must not swap models on agy"
+    );
+    assert!(
+        resolve_turn_magic_model_override("reasonix", "openai", None, "ultrathink", &roles)
+            .is_none(),
+        "1-turn magic model override must not swap models on reasonix"
+    );
+
+    let builtin_roles = morpheus_runtime::team::IntentRolesConfig {
+        slow: Some(morpheus_runtime::team::TeamMember {
+            harness: "morpheus".into(),
+            model: "o3".into(),
+            model_tier: Some("frontier".into()),
+            provider: Some("openai".into()),
+            base_url: None,
+            api_key_env: None,
+        }),
+        ..morpheus_runtime::team::IntentRolesConfig::default()
+    };
+    assert_eq!(
+        resolve_turn_magic_model_override(
+            "morpheus",
+            "openai",
+            None,
+            "ultrathink about this",
+            &builtin_roles
+        ),
+        Some(("o3".into(), ModelTier::Frontier))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_review_isolated_from_orchestrator_plan_handoff_and_writable_failover() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-iso-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.role = "orchestrator".into();
+    state.harness = "codex".into();
+    state.plan_mode = PlanMode::Off;
+    state.auto_failover = true;
+    state.dry_run = true;
+    state.resumed_context = Some("PENDING_HANDOFF_PACKET_XYZ".into());
+    state.resumed_meta = Some(ResumedSessionMeta {
+        session_label: "prev".into(),
+        turns: 2,
+        tools: 0,
+        source_bytes: 128,
+        mode_label: "handoff".into(),
+        wire_payload_chars: 26,
+        is_native: true,
+        delivered: false,
+    });
+
+    // (a) Dispatching a `/review` turn under `role = "orchestrator"` must NOT
+    // enter PlanMode::AwaitingPlan, must NOT prepend `[MORPHEUS PLAN PROTOCOL]`,
+    // and must preserve pending `resumed_context`.
+    state.pending_review_read_only = true;
+    state.dispatch_prompt_with_images(
+        "/review HEAD (1 file(s), read-only P0-P3)".into(),
+        "Review this diff carefully.".into(),
+        Vec::new(),
+    );
+    assert_eq!(
+        state.plan_mode,
+        PlanMode::Off,
+        "/review must not enter PlanMode::AwaitingPlan"
+    );
+    assert!(state.active_turn_is_review);
+    assert!(
+        state.plan_inflight.is_none(),
+        "/review must not record or overwrite plan_inflight"
+    );
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some("PENDING_HANDOFF_PACKET_XYZ"),
+        "/review must not consume pending resumed_context"
+    );
+
+    // Wait for the dry-run worker to finish and verify handoff remains intact.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.is_busy() && Instant::now() < deadline {
+        state.poll_worker();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!state.is_busy());
+    assert!(!state.active_turn_is_review);
+    assert!(
+        !state.entries.iter().any(|e| matches!(
+            e,
+            EntryKind::System { body, .. } | EntryKind::Assistant { text: body, .. }
+                if body.contains("[MORPHEUS PLAN PROTOCOL]")
+        )),
+        "/review must not prepend orchestrator plan protocol"
+    );
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some("PENDING_HANDOFF_PACKET_XYZ"),
+        "pending resumed_context must remain intact after /review finishes"
+    );
+    assert!(
+        !state.resumed_meta.as_ref().expect("resumed_meta").delivered,
+        "resumed_meta must not be marked delivered by /review"
+    );
+
+    // (b) A finished `/review` assistant reply under `role = "orchestrator"` must
+    // bypass `plan_reply_gate` and never trigger plan classification or repair.
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.active_turn_is_review = true;
+    state.plan_mode = PlanMode::Off;
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "codex".into(),
+        turn_role: "reviewer".into(),
+        text: "```json\n{\"steps\": []}\n```".into(),
+        tools: Vec::new(),
+        footer: "codex · ok".into(),
+        next_fuel: Some(state.fuel),
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert!(!state.active_turn_is_review);
+    assert!(state.pending_plan.is_none());
+    assert_eq!(state.plan_mode, PlanMode::Off);
+    assert!(
+        !state.is_busy(),
+        "review reply must not trigger repair turn"
+    );
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some("PENDING_HANDOFF_PACKET_XYZ")
+    );
+    assert!(!state.resumed_meta.as_ref().expect("resumed_meta").delivered);
+
+    // (c) A 429/quota error during `/review` must NOT trigger writable failover
+    // hotswap or a failover banner.
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.active_turn_is_review = true;
+    state.failover_used_for_turn = false;
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
+        "HTTP 429 rate limit exceeded".into(),
+    ))))
+    .unwrap();
+    state.poll_worker();
+    assert!(!state.active_turn_is_review);
+    assert!(
+        !state.is_busy(),
+        "429 during /review must not re-dispatch a writable failover turn"
+    );
+    assert!(
+        state.failover_banner.is_none(),
+        "429 during /review must not arm a writable failover banner"
+    );
+    assert_eq!(state.harness, "codex");
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some("PENDING_HANDOFF_PACKET_XYZ")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_review_enforces_freehand_off_when_freehand_toggle_is_on() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-fh-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "morpheus".into();
+    state.dry_run = true;
+    state.freehand_override = Some(FreehandMode::On);
+    state.pending_review_read_only = true;
+    state.dispatch_prompt_with_images(
+        "/review HEAD (1 file(s), read-only P0-P3)".into(),
+        "Review this diff.".into(),
+        Vec::new(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.is_busy() && Instant::now() < deadline {
+        state.poll_worker();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!state.is_busy());
+    let dry_run_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            EntryKind::System { title, body, .. } if title.contains("dry-run") => {
+                Some(body.as_str())
+            }
+            _ => None,
+        })
+        .expect("dry-run system entry");
+    assert!(
+        dry_run_body.contains("freehand  off"),
+        "expected /review dry-run to enforce `freehand  off` even with /freehand on, got:\n{dry_run_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_review_preserves_stale_cli_session_on_auth_epoch_mismatch() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-epoch-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "codex".into();
+    let current_epoch = state.current_auth_epoch("codex");
+    let stale_epoch = current_epoch.wrapping_add(1);
+    *state.cli_session.lock().unwrap() = Some((
+        "codex".into(),
+        "sess-before-auth-rotation".into(),
+        stale_epoch,
+    ));
+
+    // Ephemeral /review turn must NOT clear `cli_session` on auth-epoch mismatch.
+    state.active_turn_is_review = true;
+    let _ = state.prepare_turn_wire_inputs("/review HEAD".into(), "Review this diff.", &[], false);
+    {
+        let guard = state.cli_session.lock().unwrap();
+        assert_eq!(
+            guard.as_ref().map(|(h, id, ep)| (h.as_str(), id.as_str(), *ep)),
+            Some(("codex", "sess-before-auth-rotation", stale_epoch)),
+            "/review must preserve stale cli_session so the next normal turn can seal its HandoffPacket"
+        );
+    }
+
+    // Subsequent normal turn clears the stale cli_session after handoff sealing.
+    state.active_turn_is_review = false;
+    let _ =
+        state.prepare_turn_wire_inputs("normal follow-up".into(), "normal follow-up", &[], false);
+    assert!(
+        state.cli_session.lock().unwrap().is_none(),
+        "normal turn must clear stale cli_session on auth-epoch mismatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_review_does_not_inherit_active_goal_mode() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-goal-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "morpheus".into();
+    state.dry_run = true;
+
+    let run_review_dry_run = |state: &mut TuiState| -> String {
+        state.pending_review_read_only = true;
+        state.dispatch_prompt_with_images(
+            "/review HEAD (1 file(s), read-only P0-P3)".into(),
+            "Review this diff.".into(),
+            Vec::new(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.is_busy() && Instant::now() < deadline {
+            state.poll_worker();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.is_busy());
+        state
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                EntryKind::System { title, body, .. } if title.contains("dry-run") => {
+                    Some(body.clone())
+                }
+                _ => None,
+            })
+            .expect("dry-run system entry")
+    };
+
+    state.goal_mode = None;
+    let baseline_body = run_review_dry_run(&mut state);
+
+    let active_goal = "Complete every single acceptance criterion and verify with cargo test --workspace before stopping".to_string();
+    state.goal_mode = Some(active_goal.clone());
+    let with_goal_body = run_review_dry_run(&mut state);
+
+    // Prefix bytes must be identical because /review must NOT inherit `goal_mode`.
+    let extract_prefix = |body: &str| -> String {
+        body.lines()
+            .find(|l| l.trim_start().starts_with("prefix"))
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(
+        extract_prefix(&baseline_body),
+        extract_prefix(&with_goal_body),
+        "/review turn must not inherit active /goal directive into system prompt"
+    );
+    // And the operator's active /goal must still be preserved for normal turns.
+    assert_eq!(state.goal_mode.as_deref(), Some(active_goal.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_advisor_and_lsp_toggles_and_status() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-adv-lsp-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Defaults are strictly off.
+    assert!(!state.advisor_enabled);
+    assert!(!state.lsp_enabled);
+    assert!(state.lsp_manager.is_none());
+
+    // /advisor status | on | off
+    state.handle_slash("advisor status");
+    assert!(matches!(
+        state.entries.last(),
+        Some(EntryKind::System { body, .. }) if body.contains("advisor is off")
+    ));
+    state.handle_slash("advisor on");
+    assert!(state.advisor_enabled);
+    state.handle_slash("advisor status");
+    assert!(matches!(
+        state.entries.last(),
+        Some(EntryKind::System { body, .. }) if body.contains("advisor is on")
+    ));
+    state.handle_slash("advisor off");
+    assert!(!state.advisor_enabled);
+
+    // /lsp status | on | off (in a trusted workspace)
+    morpheus_runtime::trust_workspace(&dir).unwrap();
+    state.handle_slash("lsp status");
+    assert!(matches!(
+        state.entries.last(),
+        Some(EntryKind::System { body, .. }) if body.contains("lsp is off")
+    ));
+    state.handle_slash("lsp on");
+    assert!(state.lsp_enabled);
+    assert!(
+        state.lsp_manager.is_none(),
+        "/lsp on must remain lazy and not spawn a server until a turn writes/edits"
+    );
+    state.handle_slash("lsp status");
+    assert!(matches!(
+        state.entries.last(),
+        Some(EntryKind::System { body, .. }) if body.contains("lsp is on")
+    ));
+    // Simulate a created manager and verify /lsp off clears it.
+    state.lsp_manager = Some(Arc::new(morpheus_runtime::LazyLspManager::new(
+        &dir,
+        morpheus_runtime::LspConfig::default(),
+    )));
+    state.handle_slash("lsp off");
+    assert!(!state.lsp_enabled);
+    assert!(state.lsp_manager.is_none());
+
+    let _ = morpheus_runtime::untrust_workspace(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_tui_advisor_slot_enforces_provider_compat_alias_and_override_fallback() {
+    use morpheus_runtime::team::{IntentRolesConfig, TeamMember};
+
+    // 1. Cross-provider mismatch (`gpt-5` with no provider on `anthropic`) must be rejected.
+    let mismatched = IntentRolesConfig {
+        advisor: Some(TeamMember {
+            harness: "morpheus".into(),
+            model: "gpt-5".into(),
+            model_tier: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        }),
+        ..IntentRolesConfig::default()
+    };
+    assert!(resolve_tui_advisor_slot(
+        &mismatched,
+        "anthropic",
+        Some("https://proxy.example/v1"),
+        Some("CUSTOM_ANTHROPIC_KEY"),
+    )
+    .is_none());
+
+    // 2. `harness = "builtin"` is accepted and falls back to active base_url/api_key_env
+    //    overrides when reusing the active provider.
+    let builtin_reuse = IntentRolesConfig {
+        advisor: Some(TeamMember {
+            harness: "builtin".into(),
+            model: "claude-haiku-4-5".into(),
+            model_tier: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        }),
+        ..IntentRolesConfig::default()
+    };
+    assert_eq!(
+        resolve_tui_advisor_slot(
+            &builtin_reuse,
+            "anthropic",
+            Some("https://proxy.example/v1"),
+            Some("CUSTOM_ANTHROPIC_KEY"),
+        ),
+        Some(ResolvedAdvisorSlot {
+            provider: "anthropic".into(),
+            model: "claude-haiku-4-5".into(),
+            base_url: Some("https://proxy.example/v1".into()),
+            api_key_env: Some("CUSTOM_ANTHROPIC_KEY".into()),
+        })
+    );
+
+    // 3. Explicit different provider does NOT inherit the active provider's overrides.
+    let explicit_other = IntentRolesConfig {
+        advisor: Some(TeamMember {
+            harness: "builtin".into(),
+            model: "gpt-5-mini".into(),
+            model_tier: None,
+            provider: Some("openai".into()),
+            base_url: None,
+            api_key_env: None,
+        }),
+        ..IntentRolesConfig::default()
+    };
+    assert_eq!(
+        resolve_tui_advisor_slot(
+            &explicit_other,
+            "anthropic",
+            Some("https://proxy.example/v1"),
+            Some("CUSTOM_ANTHROPIC_KEY"),
+        ),
+        Some(ResolvedAdvisorSlot {
+            provider: "openai".into(),
+            model: "gpt-5-mini".into(),
+            base_url: None,
+            api_key_env: None,
+        })
+    );
+}
+
+#[test]
+fn switch_workspace_dir_shuts_down_and_clears_lsp_manager() {
+    let dir_a = std::env::temp_dir().join(format!("morpheus-tui-ws-a-{}", new_req_id()));
+    let dir_b = std::env::temp_dir().join(format!("morpheus-tui-ws-b-{}", new_req_id()));
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir_a);
+
+    state.lsp_enabled = true;
+    state.lsp_manager = Some(Arc::new(morpheus_runtime::LazyLspManager::new(
+        &dir_a,
+        morpheus_runtime::LspConfig::default(),
+    )));
+    assert!(state.lsp_manager.is_some());
+
+    state.switch_workspace_dir(dir_b.clone(), "wt-b".into());
+    assert!(
+        state.lsp_manager.is_none(),
+        "switch_workspace_dir must shut down and clear lsp_manager"
+    );
+    assert_eq!(state.dir, dir_b);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn inv_lsp_trust_001_blocks_lsp_on_in_untrusted_workspace() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-lsp-untrusted-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    assert!(!morpheus_runtime::is_workspace_trusted(&state.dir));
+    state.handle_slash("lsp on");
+    assert!(
+        !state.lsp_enabled,
+        "/lsp on must not enable LSP in an untrusted workspace"
+    );
+    assert!(state.lsp_manager.is_none());
+    state.handle_slash("lsp");
+    assert!(
+        !state.lsp_enabled,
+        "/lsp toggle must not enable LSP in an untrusted workspace"
+    );
+    assert!(state.lsp_manager.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_intent_crossover_and_provider_001_monotonic_tier_and_overrides() {
+    use morpheus_runtime::team::{IntentRolesConfig, TeamMember};
+
+    let roles = IntentRolesConfig {
+        slow: Some(TeamMember {
+            harness: "morpheus".into(),
+            model: "o3".into(),
+            model_tier: Some("frontier".into()),
+            provider: Some("openai".into()),
+            base_url: Some("https://slow.proxy.example/v1".into()),
+            api_key_env: Some("SLOW_OPENAI_KEY".into()),
+        }),
+        ..IntentRolesConfig::default()
+    };
+
+    let ov = resolve_turn_magic_override(
+        "morpheus",
+        "openai",
+        ModelTier::Lower,
+        None,
+        "please ultrathink about this",
+        &roles,
+    )
+    .expect("slow magic override should resolve");
+    assert_eq!(ov.model, "o3");
+    assert_eq!(
+        ov.tier,
+        ModelTier::Lower,
+        "/tier lower + ultrathink + [slow] frontier MUST stay ModelTier::Lower"
+    );
+    assert_eq!(
+        ov.base_url.as_deref(),
+        Some("https://slow.proxy.example/v1")
+    );
+    assert_eq!(ov.api_key_env.as_deref(), Some("SLOW_OPENAI_KEY"));
+
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-mono-grant-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, engine, _state) = plan_test_state(&dir);
+    let profile = engine.profile("implementer").unwrap().clone();
+    let ws = workspace_mask(&profile.workspaces).unwrap();
+    let grant = engine
+        .grant_for_role(engine.operator_grant(), "implementer", ov.tier, ws)
+        .unwrap();
+    assert!(!grant.allow_freehand);
+
+    let adv_roles = IntentRolesConfig {
+        advisor: Some(TeamMember {
+            harness: "builtin".into(),
+            model: "gemini-2.5-flash".into(),
+            model_tier: None,
+            provider: Some("google".into()),
+            base_url: Some("https://adv.example/v1".into()),
+            api_key_env: Some("ADV_KEY".into()),
+        }),
+        ..IntentRolesConfig::default()
+    };
+    let slot = resolve_tui_advisor_slot(&adv_roles, "gemini", None, None)
+        .expect("advisor alias should canonicalize");
+    assert_eq!(slot.provider, "gemini-openai");
+    assert_eq!(slot.base_url.as_deref(), Some("https://adv.example/v1"));
+    assert_eq!(slot.api_key_env.as_deref(), Some("ADV_KEY"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_askuser_sanitize_001_modal_sanitizes_and_caps_fields() {
+    let long_label = "L".repeat(400);
+    let long_q = "Q".repeat(1500);
+    let req = morpheus_runtime::AskUserRequest {
+        questions: vec![morpheus_runtime::AskUserQuestion {
+            id: "q1".into(),
+            header: Some(format!(
+                "hdr\u{009b}31m\x1b]52;c;YQ==\x07\u{202e}{long_label}"
+            )),
+            question: format!("ask\u{200b}\x1b(B{long_q}"),
+            multi_select: false,
+            options: vec![morpheus_runtime::AskUserOption {
+                label: format!("opt\u{202e}\x1b[31m{long_label}"),
+                description: Some("desc\u{009b}2J\u{feff}ok".into()),
+                recommended: true,
+            }],
+        }],
+    };
+    let mut modal = AskUserModal::new(req, None);
+    let q = &modal.request.questions[0];
+    let hdr = q.header.as_deref().unwrap_or("");
+    assert!(!hdr.contains('\x1b') && !hdr.contains('\u{009b}') && !hdr.contains('\u{202e}'));
+    assert!(hdr.chars().count() <= MAX_ASK_USER_LABEL_CHARS);
+    assert!(!q.question.contains('\u{200b}') && !q.question.contains('\x1b'));
+    assert!(q.question.chars().count() <= MAX_ASK_USER_TEXT_CHARS);
+    assert!(q.options[0].label.chars().count() <= MAX_ASK_USER_LABEL_CHARS);
+    assert_eq!(q.options[0].description.as_deref(), Some("descok"));
+
+    modal.cursors[0] = q.options.len();
+    modal.custom_text[0] = format!("custom\x1b]52;c;YQ==\x07\u{202e}{}", "x".repeat(1200));
+    let answer = modal.build_answer();
+    let val = &answer.answers["q1"][0];
+    assert!(!val.contains('\x1b') && !val.contains('\u{202e}'));
+    assert!(val.chars().count() <= MAX_ASK_USER_TEXT_CHARS);
+}
+
+#[test]
+fn inv_annotate_path_001_slash_annotate_rejects_symlinks_oversized_and_bidi() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-annotate-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let long_path = format!("{}.rs", "a".repeat(600));
+    state.handle_slash(&format!("annotate {long_path}:10 note"));
+    state.handle_slash("annotate src/\u{202e}evil.rs:10 note");
+    state.handle_slash("annotate src/\u{200b}evil.rs:10 note");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("escape.rs")).unwrap();
+        state.handle_slash("annotate escape.rs:1 note");
+    }
+    assert!(
+        state.diff_annotations.is_empty(),
+        "unsafe annotation paths must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_tui_review_iso_001_excludes_review_from_history_and_renders_ranked_report() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-rev-hist-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "morpheus".into();
+    state.last_prompt = Some("implement feature X".into());
+    state.push_entry(EntryKind::User {
+        text: "implement feature X".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "morpheus".into(),
+        text: "Implemented feature X.".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    // Simulate a /review turn with a large review prompt + JSON-only directive.
+    state.active_turn_is_review = true;
+    let _ = state.prepare_turn_wire_inputs(
+        "/review HEAD (1 file(s), read-only P0-P3)".into(),
+        "RETURN ONLY RAW JSON REVIEW DIRECTIVE\nDIFF_PAYLOAD_64K",
+        &[],
+        false,
+    );
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("implement feature X"),
+        "/review must not overwrite last_prompt"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    let raw_verdict = r#"{
+        "verdict": "NEEDS_FIX",
+        "findings": [
+            {
+                "file": "src/b.rs",
+                "line": 20,
+                "severity": "low",
+                "priority": "P3",
+                "confidence": 65,
+                "invariant": "minor style",
+                "repro": "",
+                "suggestion": "rename"
+            },
+            {
+                "file": "src/a.rs",
+                "line": 7,
+                "severity": "critical",
+                "priority": "P0",
+                "confidence": 95,
+                "invariant": "unsafe symlink",
+                "repro": "ln -s /etc/hosts escape.rs",
+                "suggestion": "check symlink_metadata"
+            }
+        ]
+    }"#;
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "morpheus".into(),
+        turn_role: "reviewer".into(),
+        text: raw_verdict.into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: Some(state.fuel),
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+
+    // Next coding turn's builtin_history must have ZERO /review pollution.
+    let history = builtin_conversation_history_with_context(&state.entries, None);
+    assert_eq!(history.len(), 2);
+    let serialized = format!("{history:?}");
+    assert!(!serialized.contains("RETURN ONLY RAW JSON"));
+    assert!(!serialized.contains("DIFF_PAYLOAD_64K"));
+    assert!(!serialized.contains("NEEDS_FIX"));
+
+    // Rendered TUI entry must contain the sorted ranked P0-P3 report, not raw JSON.
+    let rendered_report = state.entries.iter().rev().find_map(|e| match e {
+        EntryKind::System { title, body, .. } if title.starts_with("review ·") => {
+            Some(body.as_str())
+        }
+        _ => None,
+    });
+    let report = rendered_report.expect("completed /review must render a ranked report");
+    assert!(report.contains("Verdict: NEEDS_FIX (P0: 1, P1: 0, P2: 0, P3: 1)"));
+    assert!(report.find("[P0]").unwrap() < report.find("[P3]").unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_lsp_proto_001_worktree_refuses_new_and_switch_while_busy() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-wt-busy-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let (_tx, rx) = mpsc::channel::<WorkerMsg>();
+    state.worker_rx = Some(rx);
+    assert!(state.is_busy());
+
+    state.handle_slash("worktree new feat");
+    assert_eq!(state.dir, dir);
+    state.handle_slash("worktree switch main");
+    assert_eq!(state.dir, dir);
+    let warn_count_before = state
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                EntryKind::System { title, body, tone: SystemTone::Warning }
+                    if title == "worktree" && body.contains("already running")
+            )
+        })
+        .count();
+    assert_eq!(warn_count_before, 2);
+
+    // remove / rm / delete must also refuse while busy.
+    for cmd in [
+        "worktree remove feat",
+        "worktree rm feat",
+        "worktree delete feat",
+    ] {
+        state.handle_slash(cmd);
+        assert_eq!(state.dir, dir);
+    }
+    let warn_count_after = state
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                EntryKind::System { title, body, tone: SystemTone::Warning }
+                    if title == "worktree" && body.contains("already running")
+            )
+        })
+        .count();
+    assert_eq!(
+        warn_count_after, 5,
+        "remove/rm/delete must each emit a busy refusal warning"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_tui_review_iso_001_preserves_transcript_jsonl_and_failover_plan_inflight() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-rev-jsonl-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "morpheus".into();
+    state.last_prompt = Some("ship feature Y".into());
+    let cand = FailoverCandidate {
+        harness: "codex".into(),
+        provider: "openai".into(),
+        model: "gpt-6-luna".into(),
+        api_key_env: None,
+        readiness: "OPENAI_API_KEY".into(),
+        auth_ready: true,
+    };
+    state.failover_banner = Some(FailoverBanner::from_plan(
+        FailoverPlan {
+            failed_harness: "claude".into(),
+            failed_provider: Some("anthropic".into()),
+            reason: FailoverReason::RateLimit429,
+            suggestion: morpheus_runtime::FailoverSuggestion {
+                primary: cand.clone(),
+                candidates: vec![cand],
+            },
+            selected_index: 0,
+        },
+        "original user prompt for retry".into(),
+        false,
+        Vec::new(),
+    ));
+    state.plan_inflight = Some(PlanInflight {
+        prompt: "original user prompt for retry".into(),
+        internal: false,
+    });
+
+    // Simulate a /review turn with non-JSON fallback text containing ANSI/OSC-52/Bidi/C1.
+    state.active_turn_is_review = true;
+    let _ = state.prepare_turn_wire_inputs(
+        "/review HEAD (1 file(s), read-only P0-P3)".into(),
+        "REVIEW_PROMPT_SHOULD_NOT_OVERWRITE_PLAN_INFLIGHT",
+        &[],
+        false,
+    );
+
+    // plan_inflight, failover_banner, and failover_dispatch() must remain unpolluted.
+    assert_eq!(
+        state
+            .failover_banner
+            .as_ref()
+            .map(|b| b.interrupted_prompt.as_str()),
+        Some("original user prompt for retry"),
+        "/review must not clear failover_banner"
+    );
+    assert_eq!(
+        state.plan_inflight.as_ref().map(|p| p.prompt.as_str()),
+        Some("original user prompt for retry"),
+        "/review must not overwrite plan_inflight"
+    );
+    let failover = state.failover_dispatch();
+    assert_eq!(
+        failover
+            .as_ref()
+            .map(|(p, internal, _)| (p.as_str(), *internal)),
+        Some(("original user prompt for retry", false)),
+        "failover_dispatch() must still retry the original turn, not /review"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    let dirty_non_json =
+        "Plain review fallback \x1b]52;c;AAAA\x07\u{009b}31m\u{202e}line1\nline2\x00";
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "morpheus".into(),
+        turn_role: "reviewer".into(),
+        text: dirty_non_json.into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: Some(state.fuel),
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+
+    // Wait briefly for any background transcript writer thread if one were spawned.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let transcript_path =
+        morpheus_runtime::morpheus_transcript_path(&state.state_dir, &state.host, &state.tab);
+    if transcript_path.exists() {
+        let raw_transcript = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+        assert!(
+            !raw_transcript.contains("Plain review fallback"),
+            "/review output must never be persisted to the tab jsonl transcript"
+        );
+    }
+
+    // Non-JSON /review fallback rendered in TUI must be sanitized by sanitize_multiline_display.
+    let rendered = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title.starts_with("review ·") => {
+                Some(body.as_str())
+            }
+            _ => None,
+        })
+        .expect("completed /review must render a system review card");
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains('\u{009b}'));
+    assert!(!rendered.contains('\u{202e}'));
+    assert!(!rendered.contains('\x00'));
+    assert_eq!(rendered, "Plain review fallback line1\nline2");
+
+    // Verify dirty target_label sanitization helper matches /review display.
+    let clean_label = morpheus_runtime::advisor::sanitize_single_line(
+        "branch\x1b]52;c;AAAA\x07\u{202e}\nname",
+        256,
+    );
+    assert_eq!(clean_label, "branch name");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_hashlines_isolation_001_resets_hashlines_and_annotations_on_session_change() {
+    let dir_a = std::env::temp_dir().join(format!("morpheus-tui-hl-a-{}", new_req_id()));
+    let dir_b = std::env::temp_dir().join(format!("morpheus-tui-hl-b-{}", new_req_id()));
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir_a);
+
+    state.handle_slash("hashlines on");
+    assert!(state.hashlines);
+    state.diff_annotations.push(DiffAnnotation {
+        path: "src/lib.rs".into(),
+        line: 10,
+        note: "check this".into(),
+    });
+
+    // `/new` resets hashlines and clears annotations.
+    state.handle_slash("new fresh");
+    assert!(!state.hashlines, "/new must reset hashlines");
+    assert!(
+        state.diff_annotations.is_empty(),
+        "/new must clear annotations"
+    );
+
+    // `switch_workspace_dir` resets hashlines and clears annotations.
+    state.hashlines = true;
+    state.diff_annotations.push(DiffAnnotation {
+        path: "src/lib.rs".into(),
+        line: 20,
+        note: "another note".into(),
+    });
+    state.switch_workspace_dir(dir_b.clone(), "wt-b".into());
+    assert!(!state.hashlines, "worktree switch must reset hashlines");
+    assert!(
+        state.diff_annotations.is_empty(),
+        "worktree switch must clear annotations"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn inv_tui_review_iso_001_steer_force_send_and_steered_event_isolation() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-rev-steer-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "morpheus".into();
+    state.dry_run = true;
+
+    let (tx, rx) = mpsc::channel();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state.worker_rx = Some(rx);
+    *state.active_cancel.lock().unwrap() = Some(ActiveCancel::Builtin {
+        flag: Arc::clone(&cancel_flag),
+        token: TurnToken::new(1),
+    });
+    state.active_turn_is_review = true;
+    state.live_text = "partial review output \x1b]52;c;AAAA\x07".into();
+
+    let entries_before = state.entries.len();
+
+    // 1. steer_prompt during an active /review turn queues the prompt cleanly without
+    //    pushing to steer_mailbox, entries, or transcript, and without [MORPHEUS STEER].
+    state.steer_prompt(
+        "follow up after review".into(),
+        "follow up after review".into(),
+        Vec::new(),
+    );
+    assert!(
+        state.steers().is_empty(),
+        "steer_prompt during /review must not push to steer_mailbox"
+    );
+    assert_eq!(
+        state.entries.len(),
+        entries_before,
+        "steer_prompt during /review must not push EntryKind::User into entries"
+    );
+    assert_eq!(state.queued_prompts.len(), 1);
+    assert_eq!(state.queued_prompts[0].display, "follow up after review");
+    assert_eq!(state.queued_prompts[0].text, "follow up after review");
+    assert!(
+        !state.queued_prompts[0].text.contains("[MORPHEUS STEER]"),
+        "steer_prompt during /review must not wrap with [MORPHEUS STEER]"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let transcript_path =
+        morpheus_runtime::morpheus_transcript_path(&state.state_dir, &state.host, &state.tab);
+    if transcript_path.exists() {
+        let raw_transcript = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+        assert!(
+            !raw_transcript.contains("follow up after review"),
+            "steer_prompt during /review must not write to the visual transcript"
+        );
+    }
+
+    // 2. BuiltinEvent::Steered during an active /review turn must NOT push
+    //    EntryKind::Assistant into self.entries or leak into conversation history.
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::Steered {
+        turn: 1,
+        preempted_stream: true,
+        skipped_tools: 0,
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(state.live_text.is_empty());
+    assert!(
+        !state
+            .entries
+            .iter()
+            .any(|e| matches!(e, EntryKind::Assistant { .. })),
+        "BuiltinEvent::Steered during /review must never push EntryKind::Assistant into entries"
+    );
+    assert!(
+        builtin_conversation_history_with_context(&state.entries, None).is_empty(),
+        "preempted /review partial must never leak into builtin_conversation_history_with_context"
+    );
+
+    // 3. force_send (Ctrl+S / Alt+Enter) during an active /review turn must NOT steer
+    //    into /review via steer_mailbox; it must cancel /review without leaking any
+    //    partial /review output into entries/history, and dispatch a fresh turn.
+    state.queued_prompts.clear();
+    state.live_text = "partial review output before force_send".into();
+    state.input = "fresh normal turn".into();
+    state.cursor = state.input.len();
+    state.force_send();
+    assert!(
+        cancel_flag.load(Ordering::SeqCst),
+        "force_send during /review must cancel the active /review turn instead of steering it"
+    );
+    assert!(
+        state.steers().is_empty(),
+        "force_send during /review must not push into steer_mailbox"
+    );
+    assert!(
+        !state.active_turn_is_review,
+        "force_send cancelling /review must leave active_turn_is_review=false for the fresh turn"
+    );
+    assert!(
+        !state
+            .entries
+            .iter()
+            .any(|e| matches!(e, EntryKind::Assistant { .. })),
+        "force_send cancelling /review must not push partial /review output as EntryKind::Assistant"
+    );
+    assert!(
+        state.entries.iter().any(|e| matches!(
+            e,
+            EntryKind::User { text, .. } if text == "fresh normal turn"
+        )),
+        "force_send after cancelling /review must dispatch the fresh normal turn"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_tui_review_iso_001_checkpoint_inflight_turn_skips_active_review() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-review-checkpoint-{}", new_req_id()));
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.active_turn_is_review = true;
+    state.live_text = "PARTIAL-REVIEW-SECRET \x1b]52;c;AAAA\x07".into();
+
+    state.checkpoint_inflight_turn();
+    flush_transcript_writes();
+
+    let transcript_path =
+        morpheus_runtime::morpheus_transcript_path(&state.state_dir, &state.host, &state.tab);
+    if transcript_path.exists() {
+        let raw = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+        assert!(
+            !raw.contains("PARTIAL-REVIEW-SECRET"),
+            "checkpoint_inflight_turn must never persist partial /review output to the transcript"
+        );
+    }
+
+    // Positive control: a normal in-flight turn is still checkpointed on exit.
+    state.active_turn_is_review = false;
+    state.live_text = "NORMAL-TURN-PARTIAL-CHECKPOINT".into();
+    state.checkpoint_inflight_turn();
+    flush_transcript_writes();
+
+    let raw = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+    assert!(
+        raw.contains("NORMAL-TURN-PARTIAL-CHECKPOINT"),
+        "checkpoint_inflight_turn should still persist normal in-flight turns"
+    );
+    assert!(
+        !raw.contains("PARTIAL-REVIEW-SECRET"),
+        "partial /review text must never appear in the transcript"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_tui_utf8_cursor_001_multibyte_annotations_and_draft_restore() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-utf8-cursor-{}", new_req_id()));
+
+    // 1. `/annotate send` with multi-byte UTF-8 (crab emoji + accented chars),
+    //    followed by Backspace and Enter without panicking.
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.handle_slash("annotate src/lib.rs:42 check 🦀 café naïve");
+    state.handle_slash("annotate send");
+    assert!(
+        state.input.len() > state.input.chars().count(),
+        "test prompt must contain multi-byte UTF-8 characters"
+    );
+    assert_eq!(
+        state.cursor,
+        state.input.len(),
+        "/annotate send must set cursor to UTF-8 byte length"
+    );
+    assert!(state.input.is_char_boundary(state.cursor));
+
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    );
+    assert_eq!(state.cursor, state.input.len());
+    assert!(state.input.is_char_boundary(state.cursor));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+
+    // 2. `GitViewAction::SendAnnotations` with multi-byte UTF-8, followed by
+    //    Backspace and Enter without panicking.
+    let (_app2, _engine2, mut state2) = plan_test_state(&dir);
+    state2.dry_run = true;
+    let modal = GitViewModal::open_with_annotations(
+        &dir,
+        vec![DiffAnnotation {
+            path: "src/main.rs".into(),
+            line: 7,
+            note: "🦀 rustacean café naïve".into(),
+        }],
+    );
+    state2.gitview_modal = Some(modal);
+    handle_key(
+        &mut state2,
+        KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+    );
+    assert!(state2.gitview_modal.is_none());
+    assert!(
+        state2.input.len() > state2.input.chars().count(),
+        "SendAnnotations prompt must contain multi-byte UTF-8 characters"
+    );
+    assert_eq!(
+        state2.cursor,
+        state2.input.len(),
+        "GitViewAction::SendAnnotations must set cursor to UTF-8 byte length"
+    );
+    assert!(state2.input.is_char_boundary(state2.cursor));
+
+    handle_key(
+        &mut state2,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    );
+    assert_eq!(state2.cursor, state2.input.len());
+    assert!(state2.input.is_char_boundary(state2.cursor));
+    handle_key(
+        &mut state2,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+
+    // 3. Draft restore with multi-byte UTF-8 must also set cursor to byte length.
+    state2.input = "draft 🦀 café".into();
+    state2.stash_current_draft();
+    state2.input.clear();
+    state2.cursor = 0;
+    state2.load_draft_for_current_tab();
+    assert_eq!(state2.cursor, state2.input.len());
+    assert!(state2.input.is_char_boundary(state2.cursor));
+    state2.backspace();
+    assert_eq!(state2.cursor, state2.input.len());
+    assert!(state2.input.is_char_boundary(state2.cursor));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -64,6 +64,10 @@ pub struct App {
     /// Explicit posture from `--permission`; `None` leaves the TUI/last-saved
     /// choice in charge.
     pub permission: Option<morpheus_runtime::PermissionPosture>,
+    /// Opt-in LINE#HASH| anchors for built-in `read` and `search`.
+    pub hashlines: bool,
+    /// Opt-in lazy post-edit stdio LSP diagnostics for built-in `write`/`edit`.
+    pub lsp: bool,
 }
 
 impl App {
@@ -140,6 +144,8 @@ fn main() -> ExitCode {
         } else {
             cli.permission.map(Into::into)
         },
+        hashlines: cli::effective_hashlines_enabled(cli.hashlines),
+        lsp: cli::effective_lsp_enabled(cli.lsp),
     };
 
     match commands::dispatch(&app, cli.command) {
@@ -399,6 +405,8 @@ mod tests {
             theme: theme::Theme::detect(true),
             tui_theme_name: None,
             permission: None,
+            hashlines: false,
+            lsp: false,
         }
     }
 

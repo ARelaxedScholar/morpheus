@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[inline]
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -419,6 +419,8 @@ pub enum ProviderStreamEvent<'a> {
     Text(&'a str),
     /// Reasoning/thinking delta kept separate from visible assistant text.
     Thinking(&'a str),
+    /// Streamed tool-call name or JSON arguments fragment (used by TTSR).
+    ToolCallDelta(&'a str),
 }
 
 /// A BYOK provider connector.
@@ -714,21 +716,66 @@ impl ProviderConfig {
     }
 
     /// True when a non-empty API key is configured for this provider in the
-    /// environment or the local secret store (including preset fallback vars).
+    /// environment or the local secret store (including preset fallback vars
+    /// and numbered sibling keys `<ENV>_1`..`<ENV>_16`), using the same
+    /// delimiter-splitting rules as [`Self::api_keys`].
     pub fn has_api_key(&self) -> bool {
-        if !self.api_key_env.trim().is_empty() && crate::secrets::has_key(&self.api_key_env) {
-            return true;
+        fn has_split_key(raw: &str) -> bool {
+            raw.split([',', '\n', '\r'])
+                .any(|part| !part.trim().is_empty())
         }
-        self.fallback_api_key_envs()
-            .iter()
-            .any(|env| crate::secrets::has_key(env))
+
+        let env_names: Vec<&str> = std::iter::once(self.api_key_env.as_str())
+            .chain(self.fallback_api_key_envs().iter().copied())
+            .filter(|env| !env.trim().is_empty())
+            .collect();
+
+        // Fast path: check process environment first to avoid disk I/O.
+        for &env in &env_names {
+            if std::env::var(env).is_ok_and(|value| has_split_key(&value)) {
+                return true;
+            }
+            for idx in 1..=16usize {
+                let numbered = format!("{env}_{idx}");
+                if std::env::var(&numbered).is_ok_and(|value| has_split_key(&value)) {
+                    return true;
+                }
+            }
+        }
+
+        let loaded = crate::secrets::SecretStore::load().unwrap_or_default();
+        for &env in &env_names {
+            if loaded.get(env).is_some_and(has_split_key) {
+                return true;
+            }
+            for idx in 1..=16usize {
+                let numbered = format!("{env}_{idx}");
+                if loaded.get(&numbered).is_some_and(has_split_key) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// Read the API key from the environment, then the local secret store. A
-    /// missing key is a clean error, never a silently empty Authorization
-    /// header.
-    pub fn api_key(&self) -> Result<String> {
+    /// Read all configured API keys from the primary/fallback environment
+    /// variables or local secret store, supporting comma/newline-separated
+    /// values plus numbered sibling keys (`<ENV>_1`..`<ENV>_16`), deduplicated
+    /// in discovery order.
+    pub fn api_keys(&self) -> Result<Vec<String>> {
+        fn push_split_keys(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+            for part in raw.split([',', '\n', '\r']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
         let mut store: Option<crate::secrets::SecretStore> = None;
+
         for env in std::iter::once(self.api_key_env.as_str())
             .chain(self.fallback_api_key_envs().iter().copied())
         {
@@ -736,25 +783,41 @@ impl ProviderConfig {
                 continue;
             }
             if let Ok(value) = std::env::var(env) {
-                if !value.trim().is_empty() {
-                    return Ok(value);
-                }
+                push_split_keys(&value, &mut keys, &mut seen);
             }
             let loaded = store
                 .get_or_insert_with(|| crate::secrets::SecretStore::load().unwrap_or_default());
             if let Some(value) = loaded.get(env) {
-                if !value.trim().is_empty() {
-                    return Ok(value.to_string());
+                push_split_keys(value, &mut keys, &mut seen);
+            }
+            for idx in 1..=16usize {
+                let numbered = format!("{env}_{idx}");
+                if let Ok(value) = std::env::var(&numbered) {
+                    push_split_keys(&value, &mut keys, &mut seen);
+                }
+                if let Some(value) = loaded.get(&numbered) {
+                    push_split_keys(value, &mut keys, &mut seen);
                 }
             }
         }
+        if !keys.is_empty() {
+            return Ok(keys);
+        }
         if self.key_optional {
-            return Ok(String::new());
+            return Ok(vec![String::new()]);
         }
         Err(RuntimeError::Provider(format!(
             "provider {} needs an API key in {} (env or `morpheus secrets set {}`)",
             self.name, self.api_key_env, self.api_key_env
         )))
+    }
+
+    /// Read the primary API key from the environment, then the local secret
+    /// store. A missing key is a clean error, never a silently empty
+    /// Authorization header.
+    pub fn api_key(&self) -> Result<String> {
+        let keys = self.api_keys()?;
+        Ok(keys.into_iter().next().unwrap_or_default())
     }
 
     pub fn endpoint(&self) -> String {
@@ -978,20 +1041,137 @@ fn backoff_delay(base: Duration, retry_index: usize) -> Duration {
     base.saturating_mul(multiplier).min(MAX_HTTP_RETRY_DELAY)
 }
 
-/// True when `key` is one of Morpheus's own provider credential variables.
-/// Plugin children have these removed so a repo-authored plugin cannot read
-/// the operator's model API keys.
+/// Strip a trailing numeric key suffix (`_<digits>`) if present.
+pub(crate) fn strip_numbered_key_suffix(key: &str) -> &str {
+    if let Some((base, suffix)) = key.rsplit_once('_') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    key
+}
+
+/// True when `key` is one of Morpheus's own provider credential variables
+/// (including numbered sibling keys `<ENV>_<digits>`).
+/// Plugin and subprocess children have these removed so a repo-authored plugin
+/// or shell command cannot read the operator's model API keys.
 pub fn is_provider_secret_env(key: &str) -> bool {
-    key == "UNSLOTH_STUDIO_AUTH_TOKEN"
+    let base = strip_numbered_key_suffix(key);
+    base == "MORPHEUS_API_KEY"
+        || base == "UNSLOTH_STUDIO_AUTH_TOKEN"
         || PRESETS
             .iter()
-            .any(|preset| !preset.api_key_env.is_empty() && preset.api_key_env == key)
+            .any(|preset| !preset.api_key_env.is_empty() && preset.api_key_env == base)
+}
+
+struct KeySlot {
+    key: String,
+    cooldown_until: Option<Instant>,
+}
+
+struct ApiKeyPoolState {
+    slots: Vec<KeySlot>,
+    next_idx: usize,
+}
+
+/// Thread-safe multi-key cooldown pool for zero-sleep 429/529 rotation.
+struct ApiKeyPool {
+    all_keys: Vec<String>,
+    state: Mutex<ApiKeyPoolState>,
+}
+
+impl ApiKeyPool {
+    fn new(keys: Vec<String>) -> Self {
+        let all_keys = if keys.is_empty() {
+            vec![String::new()]
+        } else {
+            keys
+        };
+        let slots = all_keys
+            .iter()
+            .map(|k| KeySlot {
+                key: k.clone(),
+                cooldown_until: None,
+            })
+            .collect();
+        Self {
+            all_keys,
+            state: Mutex::new(ApiKeyPoolState { slots, next_idx: 0 }),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.all_keys.len()
+    }
+
+    fn acquire(&self) -> (usize, String) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let len = state.slots.len();
+        if len == 0 {
+            return (0, String::new());
+        }
+        for slot in state.slots.iter_mut() {
+            if slot.cooldown_until.is_some_and(|until| until <= now) {
+                slot.cooldown_until = None;
+            }
+        }
+        let start = state.next_idx % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if state.slots[idx].cooldown_until.is_none() {
+                return (idx, state.slots[idx].key.clone());
+            }
+        }
+        // All keys are currently cooling down: pick the one expiring soonest.
+        let mut best_idx = start;
+        let mut best_until = state.slots[start].cooldown_until;
+        for offset in 1..len {
+            let idx = (start + offset) % len;
+            if state.slots[idx].cooldown_until < best_until {
+                best_idx = idx;
+                best_until = state.slots[idx].cooldown_until;
+            }
+        }
+        (best_idx, state.slots[best_idx].key.clone())
+    }
+
+    /// Place `idx` on cooldown (enforcing a non-zero floor so `Retry-After: 0`
+    /// still rotates away from the rate-limited key) and return `true` if at
+    /// least one other key is immediately healthy.
+    fn mark_cooldown_and_has_healthy(&self, idx: usize, duration: Duration) -> bool {
+        let now = Instant::now();
+        let effective = duration.max(Duration::from_secs(1));
+        let until = now.checked_add(effective).unwrap_or(now);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = state.slots.get_mut(idx) {
+            slot.cooldown_until = Some(until);
+        }
+        if !state.slots.is_empty() {
+            state.next_idx = (idx + 1) % state.slots.len();
+        }
+        state
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != idx && s.cooldown_until.is_none_or(|u| u <= now))
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for key in &self.all_keys {
+            if !key.is_empty() {
+                out = scrub_provider_secret(&out, key);
+            }
+        }
+        out
+    }
 }
 
 /// The ureq-backed live connector. Synchronous and tokio-free on purpose.
 pub struct HttpProvider {
     config: ProviderConfig,
-    api_key: String,
+    key_pool: ApiKeyPool,
     agent: ureq::Agent,
     max_retries: usize,
     retry_base_delay: Duration,
@@ -1300,11 +1480,11 @@ fn format_ureq_transport_error(provider: &str, transport: &ureq::Error) -> Strin
 
 impl HttpProvider {
     pub fn new(config: ProviderConfig) -> Result<Self> {
-        let api_key = config.api_key()?;
+        let keys = config.api_keys()?;
         let agent = shared_http_agent();
         Ok(Self {
             config,
-            api_key,
+            key_pool: ApiKeyPool::new(keys),
             agent,
             max_retries: DEFAULT_HTTP_MAX_RETRIES,
             retry_base_delay: DEFAULT_HTTP_RETRY_BASE_DELAY,
@@ -1320,9 +1500,7 @@ impl HttpProvider {
 
     fn scrub_error(&self, err: RuntimeError) -> RuntimeError {
         match err {
-            RuntimeError::Provider(msg) => {
-                RuntimeError::Provider(scrub_provider_secret(&msg, &self.api_key))
-            }
+            RuntimeError::Provider(msg) => RuntimeError::Provider(self.key_pool.scrub(&msg)),
             other => other,
         }
     }
@@ -1331,6 +1509,7 @@ impl HttpProvider {
         &self,
         endpoint: &str,
         body: &Value,
+        api_key: &str,
     ) -> std::result::Result<Value, HttpAttemptError> {
         let mut request = self
             .agent
@@ -1338,13 +1517,13 @@ impl HttpProvider {
             .header("content-type", "application/json");
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
-                if !self.api_key.is_empty() {
-                    request = request.header("authorization", &format!("Bearer {}", self.api_key));
+                if !api_key.is_empty() {
+                    request = request.header("authorization", &format!("Bearer {api_key}"));
                 }
             }
             ProviderKind::Anthropic => {
                 request = request
-                    .header("x-api-key", &self.api_key)
+                    .header("x-api-key", api_key)
                     .header("anthropic-version", "2023-06-01");
             }
         }
@@ -1357,13 +1536,10 @@ impl HttpProvider {
                         retry_after: None,
                         status_code: Some(status),
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format!(
-                                "{} returned HTTP {status} redirect (redirects disabled)",
-                                self.config.name
-                            ),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format!(
+                            "{} returned HTTP {status} redirect (redirects disabled)",
+                            self.config.name
+                        )),
                     });
                 }
                 if !(200..300).contains(&status) {
@@ -1372,10 +1548,10 @@ impl HttpProvider {
                         retry_after: None,
                         status_code: Some(status),
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format!("{} returned unexpected HTTP {status}", self.config.name),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format!(
+                            "{} returned unexpected HTTP {status}",
+                            self.config.name
+                        )),
                     });
                 }
                 let text = read_response_string(response).map_err(|err| match err {
@@ -1384,46 +1560,40 @@ impl HttpProvider {
                         retry_after: None,
                         status_code: None,
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format_transport_io_error(
-                                &format!("{} read response body", self.config.name),
-                                &io_err,
-                            ),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format_transport_io_error(
+                            &format!("{} read response body", self.config.name),
+                            &io_err,
+                        )),
                     },
                     ureq::Error::Timeout(timeout) => HttpAttemptError {
                         retryable: true,
                         retry_after: None,
                         status_code: None,
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format!(
-                                "{} read response body: transport stalled (timed out: {timeout}); retry or resume the turn",
-                                self.config.name
-                            ),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format!(
+                            "{} read response body: transport stalled (timed out: {timeout}); retry or resume the turn",
+                            self.config.name
+                        )),
                     },
                     ureq::Error::Protocol(proto) => HttpAttemptError {
                         retryable: false,
                         retry_after: None,
                         status_code: None,
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format!("{}: malformed HTTP response ({proto})", self.config.name),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format!(
+                            "{}: malformed HTTP response ({proto})",
+                            self.config.name
+                        )),
                     },
                     other => HttpAttemptError {
                         retryable: false,
                         retry_after: None,
                         status_code: None,
                         raw_detail: None,
-                        message: scrub_provider_secret(
-                            &format!("{} read response body: {other}", self.config.name),
-                            &self.api_key,
-                        ),
+                        message: self.key_pool.scrub(&format!(
+                            "{} read response body: {other}",
+                            self.config.name
+                        )),
                     },
                 })?;
                 serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
@@ -1431,17 +1601,16 @@ impl HttpProvider {
                     retry_after: None,
                     status_code: None,
                     raw_detail: None,
-                    message: scrub_provider_secret(
-                        &format!("{} decode response: {err}", self.config.name),
-                        &self.api_key,
-                    ),
+                    message: self
+                        .key_pool
+                        .scrub(&format!("{} decode response: {err}", self.config.name)),
                 })
             }
             Err(SafeUreqError::Status(code, response)) => {
                 let retry_after =
                     parse_retry_after_header(response_header(&response, "retry-after"));
                 let raw_detail = read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
-                let scrubbed_detail = scrub_provider_secret(&raw_detail, &self.api_key);
+                let scrubbed_detail = self.key_pool.scrub(&raw_detail);
                 Err(HttpAttemptError {
                     retryable: is_retryable_http_status(code),
                     retry_after,
@@ -1459,20 +1628,18 @@ impl HttpProvider {
                 retry_after: None,
                 status_code: None,
                 raw_detail: None,
-                message: scrub_provider_secret(
-                    &format_ureq_transport_error(&self.config.name, &transport),
-                    &self.api_key,
-                ),
+                message: self
+                    .key_pool
+                    .scrub(&format_ureq_transport_error(&self.config.name, &transport)),
             }),
             Err(SafeUreqError::MalformedResponse(reason)) => Err(HttpAttemptError {
                 retryable: false,
                 retry_after: None,
                 status_code: None,
                 raw_detail: None,
-                message: scrub_provider_secret(
-                    &format!("{}: {reason}", self.config.name),
-                    &self.api_key,
-                ),
+                message: self
+                    .key_pool
+                    .scrub(&format!("{}: {reason}", self.config.name)),
             }),
         }
     }
@@ -1484,14 +1651,17 @@ impl HttpProvider {
     fn post_json_until(&self, body: &Value, should_stop: &dyn Fn() -> bool) -> Result<Value> {
         let endpoint = self.config.endpoint();
         let total_attempts = self.max_retries.saturating_add(1);
+        let max_key_rotations = self.key_pool.len().saturating_sub(1);
         let mut current_body = body.clone();
         let mut stripped_extensions = false;
         let mut attempt = 0usize;
+        let mut key_rotations = 0usize;
         while attempt < total_attempts {
             if should_stop() {
                 return Err(RuntimeError::Cancelled);
             }
-            match self.post_json_once(&endpoint, &current_body) {
+            let (key_idx, current_key) = self.key_pool.acquire();
+            match self.post_json_once(&endpoint, &current_body, &current_key) {
                 Ok(value) => return Ok(value),
                 Err(err) => {
                     if self.config.kind == ProviderKind::OpenAiCompatible
@@ -1506,6 +1676,16 @@ impl HttpProvider {
                     {
                         stripped_extensions = true;
                         continue;
+                    }
+                    if matches!(err.status_code, Some(429) | Some(529)) {
+                        let cooldown = err.retry_after.unwrap_or(Duration::from_secs(60));
+                        let has_healthy = self
+                            .key_pool
+                            .mark_cooldown_and_has_healthy(key_idx, cooldown);
+                        if has_healthy && key_rotations < max_key_rotations {
+                            key_rotations += 1;
+                            continue;
+                        }
                     }
                     if err.retryable && attempt + 1 < total_attempts {
                         let delay = err
@@ -1522,10 +1702,7 @@ impl HttpProvider {
                     } else {
                         err.message
                     };
-                    return Err(RuntimeError::Provider(scrub_provider_secret(
-                        &msg,
-                        &self.api_key,
-                    )));
+                    return Err(RuntimeError::Provider(self.key_pool.scrub(&msg)));
                 }
             }
         }
@@ -1640,14 +1817,12 @@ impl Provider for HttpProvider {
             ProviderKind::OpenAiCompatible => {
                 let body = openai_body(request);
                 let value = self.post_json(&body)?;
-                parse_openai_response_scrubbed(&value, &self.api_key)
-                    .map_err(|err| self.scrub_error(err))
+                parse_openai_response_scrubbed(&value, "").map_err(|err| self.scrub_error(err))
             }
             ProviderKind::Anthropic => {
                 let body = anthropic_body(request);
                 let value = self.post_json(&body)?;
-                parse_anthropic_response_scrubbed(&value, &self.api_key)
-                    .map_err(|err| self.scrub_error(err))
+                parse_anthropic_response_scrubbed(&value, "").map_err(|err| self.scrub_error(err))
             }
         }
     }
@@ -1697,25 +1872,28 @@ impl Provider for HttpProvider {
             }
         };
         let total_attempts = self.max_retries.saturating_add(1);
+        let max_key_rotations = self.key_pool.len().saturating_sub(1);
         let mut attempt = 0usize;
+        let mut key_rotations = 0usize;
         let mut stripped_extensions = false;
         let response = loop {
             if should_stop() {
                 return Err(RuntimeError::Cancelled);
             }
+            let (key_idx, current_key) = self.key_pool.acquire();
             let mut http = self
                 .agent
                 .post(&endpoint)
                 .header("content-type", "application/json");
             match self.config.kind {
                 ProviderKind::OpenAiCompatible => {
-                    if !self.api_key.is_empty() {
-                        http = http.header("authorization", &format!("Bearer {}", self.api_key));
+                    if !current_key.is_empty() {
+                        http = http.header("authorization", &format!("Bearer {current_key}"));
                     }
                 }
                 ProviderKind::Anthropic => {
                     http = http
-                        .header("x-api-key", &self.api_key)
+                        .header("x-api-key", &current_key)
                         .header("anthropic-version", "2023-06-01");
                 }
             }
@@ -1723,19 +1901,16 @@ impl Provider for HttpProvider {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if (300..400).contains(&status) {
-                        return Err(RuntimeError::Provider(scrub_provider_secret(
-                            &format!(
-                                "{} returned HTTP {status} redirect (redirects disabled)",
-                                self.config.name
-                            ),
-                            &self.api_key,
-                        )));
+                        return Err(RuntimeError::Provider(self.key_pool.scrub(&format!(
+                            "{} returned HTTP {status} redirect (redirects disabled)",
+                            self.config.name
+                        ))));
                     }
                     if !(200..300).contains(&status) {
-                        return Err(RuntimeError::Provider(scrub_provider_secret(
-                            &format!("{} returned unexpected HTTP {status}", self.config.name),
-                            &self.api_key,
-                        )));
+                        return Err(RuntimeError::Provider(self.key_pool.scrub(&format!(
+                            "{} returned unexpected HTTP {status}",
+                            self.config.name
+                        ))));
                     }
                     break response;
                 }
@@ -1744,7 +1919,7 @@ impl Provider for HttpProvider {
                         parse_retry_after_header(response_header(&response, "retry-after"));
                     let raw_detail =
                         read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
-                    let detail = scrub_provider_secret(&raw_detail, &self.api_key);
+                    let detail = self.key_pool.scrub(&raw_detail);
                     if self.config.kind == ProviderKind::OpenAiCompatible
                         && !stripped_extensions
                         && is_unsupported_param_error(code, &detail)
@@ -1752,6 +1927,16 @@ impl Provider for HttpProvider {
                     {
                         stripped_extensions = true;
                         continue;
+                    }
+                    if matches!(code, 429 | 529) {
+                        let cooldown = retry_after.unwrap_or(Duration::from_secs(60));
+                        let has_healthy = self
+                            .key_pool
+                            .mark_cooldown_and_has_healthy(key_idx, cooldown);
+                        if has_healthy && key_rotations < max_key_rotations {
+                            key_rotations += 1;
+                            continue;
+                        }
                     }
                     if is_retryable_http_status(code) && attempt + 1 < total_attempts {
                         let delay = retry_after
@@ -1772,16 +1957,13 @@ impl Provider for HttpProvider {
                     } else {
                         base_msg
                     };
-                    return Err(RuntimeError::Provider(scrub_provider_secret(
-                        &msg,
-                        &self.api_key,
-                    )));
+                    return Err(RuntimeError::Provider(self.key_pool.scrub(&msg)));
                 }
                 Err(SafeUreqError::MalformedResponse(reason)) => {
-                    return Err(RuntimeError::Provider(scrub_provider_secret(
-                        &format!("{}: {reason}", self.config.name),
-                        &self.api_key,
-                    )));
+                    return Err(RuntimeError::Provider(
+                        self.key_pool
+                            .scrub(&format!("{}: {reason}", self.config.name)),
+                    ));
                 }
                 Err(SafeUreqError::Transport(_transport)) => {
                     // A streaming request that never started is safe to retry as a
@@ -1793,13 +1975,13 @@ impl Provider for HttpProvider {
                         ProviderKind::OpenAiCompatible => {
                             let body = openai_body(request);
                             let value = self.post_json_until(&body, should_stop)?;
-                            parse_openai_response_scrubbed(&value, &self.api_key)
+                            parse_openai_response_scrubbed(&value, "")
                                 .map_err(|err| self.scrub_error(err))
                         }
                         ProviderKind::Anthropic => {
                             let body = anthropic_body(request);
                             let value = self.post_json_until(&body, should_stop)?;
-                            parse_anthropic_response_scrubbed(&value, &self.api_key)
+                            parse_anthropic_response_scrubbed(&value, "")
                                 .map_err(|err| self.scrub_error(err))
                         }
                     };
@@ -1808,18 +1990,12 @@ impl Provider for HttpProvider {
         };
         let reader = BufReader::new(response.into_body().into_reader());
         match self.config.kind {
-            ProviderKind::OpenAiCompatible => parse_openai_stream_events_until_scrubbed(
-                reader,
-                should_stop,
-                &self.api_key,
-                on_event,
-            ),
-            ProviderKind::Anthropic => parse_anthropic_stream_events_until_scrubbed(
-                reader,
-                should_stop,
-                &self.api_key,
-                on_event,
-            ),
+            ProviderKind::OpenAiCompatible => {
+                parse_openai_stream_events_until_scrubbed(reader, should_stop, "", on_event)
+            }
+            ProviderKind::Anthropic => {
+                parse_anthropic_stream_events_until_scrubbed(reader, should_stop, "", on_event)
+            }
         }
         .map_err(|err| self.scrub_error(err))
     }
@@ -2145,6 +2321,40 @@ fn parse_openai_stream_events_until<R: BufRead>(
     parse_openai_stream_events_until_scrubbed(reader, should_stop, "", on_event)
 }
 
+const TOOL_CALL_DELTA_SWITCH_TAIL_BYTES: usize = 4096;
+
+fn emit_tool_call_delta_for_slot(
+    last_tool_call_index: &mut Option<usize>,
+    index: usize,
+    prior_tail: &str,
+    delta: &str,
+    on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+) {
+    if delta.is_empty() {
+        return;
+    }
+    let switched = last_tool_call_index.is_some_and(|prev| prev != index);
+    *last_tool_call_index = Some(index);
+    if switched {
+        on_event(ProviderStreamEvent::ToolCallDelta("\n"));
+        if !prior_tail.is_empty() {
+            let tail = if prior_tail.len() > TOOL_CALL_DELTA_SWITCH_TAIL_BYTES {
+                let mut start = prior_tail.len() - TOOL_CALL_DELTA_SWITCH_TAIL_BYTES;
+                while start < prior_tail.len() && !prior_tail.is_char_boundary(start) {
+                    start += 1;
+                }
+                &prior_tail[start..]
+            } else {
+                prior_tail
+            };
+            if !tail.is_empty() {
+                on_event(ProviderStreamEvent::ToolCallDelta(tail));
+            }
+        }
+    }
+    on_event(ProviderStreamEvent::ToolCallDelta(delta));
+}
+
 fn parse_openai_stream_events_until_scrubbed<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
@@ -2154,6 +2364,7 @@ fn parse_openai_stream_events_until_scrubbed<R: BufRead>(
     let mut text = String::new();
     let mut thinking = String::new();
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut last_tool_call_index: Option<usize> = None;
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut cache_read_input_tokens = 0u64;
@@ -2249,15 +2460,40 @@ fn parse_openai_stream_events_until_scrubbed<R: BufRead>(
                         }
                         if let Some(function) = call.get("function") {
                             if let Some(name) = raw_name {
+                                emit_tool_call_delta_for_slot(
+                                    &mut last_tool_call_index,
+                                    index,
+                                    &entry.2,
+                                    name,
+                                    on_event,
+                                );
                                 entry.1.push_str(name);
                             }
                             match function.get("arguments") {
                                 Some(Value::String(arguments)) => {
+                                    if !arguments.is_empty() {
+                                        emit_tool_call_delta_for_slot(
+                                            &mut last_tool_call_index,
+                                            index,
+                                            &entry.2,
+                                            arguments,
+                                            on_event,
+                                        );
+                                    }
                                     entry.2.push_str(arguments);
                                 }
                                 Some(Value::Null) | None => {}
                                 Some(other) => {
                                     if let Ok(serialized) = serde_json::to_string(other) {
+                                        if !serialized.is_empty() {
+                                            emit_tool_call_delta_for_slot(
+                                                &mut last_tool_call_index,
+                                                index,
+                                                &entry.2,
+                                                &serialized,
+                                                on_event,
+                                            );
+                                        }
                                         entry.2.push_str(&serialized);
                                     }
                                 }
@@ -2340,6 +2576,7 @@ fn parse_anthropic_stream_events_until_scrubbed<R: BufRead>(
     let mut text = String::new();
     let mut thinking = String::new();
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut last_tool_call_index: Option<usize> = None;
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut cache_read_input_tokens = 0u64;
@@ -2386,6 +2623,15 @@ fn parse_anthropic_stream_events_until_scrubbed<R: BufRead>(
                             entry.0 = id.to_string();
                         }
                         if let Some(name) = block.get("name").and_then(Value::as_str) {
+                            if !name.is_empty() {
+                                emit_tool_call_delta_for_slot(
+                                    &mut last_tool_call_index,
+                                    index,
+                                    &entry.2,
+                                    name,
+                                    on_event,
+                                );
+                            }
                             entry.1 = name.to_string();
                         }
                     }
@@ -2432,7 +2678,17 @@ fn parse_anthropic_stream_events_until_scrubbed<R: BufRead>(
                     }
                     Some("input_json_delta") => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
-                            tools.entry(index).or_default().2.push_str(partial);
+                            let entry = tools.entry(index).or_default();
+                            if !partial.is_empty() {
+                                emit_tool_call_delta_for_slot(
+                                    &mut last_tool_call_index,
+                                    index,
+                                    &entry.2,
+                                    partial,
+                                    on_event,
+                                );
+                            }
+                            entry.2.push_str(partial);
                         }
                     }
                     _ => {}
@@ -2609,7 +2865,7 @@ fn anthropic_content(message: &Message) -> Vec<Value> {
     content
 }
 
-fn anthropic_body(request: &ProviderRequest) -> Value {
+pub(crate) fn anthropic_body(request: &ProviderRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
 
@@ -3818,6 +4074,7 @@ mod tests {
             &mut |ev| match ev {
                 ProviderStreamEvent::Text(t) => text_deltas.push_str(t),
                 ProviderStreamEvent::Thinking(t) => thinking_deltas.push_str(t),
+                ProviderStreamEvent::ToolCallDelta(_) => {}
             },
         )
         .unwrap();
@@ -3889,6 +4146,7 @@ mod tests {
             &mut |ev| match ev {
                 ProviderStreamEvent::Text(t) => anth_text.push_str(t),
                 ProviderStreamEvent::Thinking(t) => anth_think.push_str(t),
+                ProviderStreamEvent::ToolCallDelta(_) => {}
             },
         )
         .unwrap();
@@ -4530,7 +4788,7 @@ mod tests {
                 api_key_env: String::new(),
                 key_optional: true,
             },
-            api_key: api_key.to_string(),
+            key_pool: ApiKeyPool::new(vec![api_key.to_string()]),
             agent: shared_http_agent(),
             max_retries: 0,
             retry_base_delay: Duration::ZERO,
@@ -4871,5 +5129,323 @@ mod tests {
         let _ = handle.join();
         assert_eq!(ok.text, "healthy after malformed response");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn multi_key_parsing_dedupes_comma_newline_and_numbered_siblings() {
+        let _guard = crate::test_support::env_lock();
+        let env_base = "MORPHEUS_TEST_MULTIKEY_ENV";
+        let env_1 = format!("{env_base}_1");
+        let env_2 = format!("{env_base}_2");
+        unsafe {
+            std::env::set_var(env_base, " key-a, key-b \nkey-a ");
+            std::env::set_var(&env_1, "key-c");
+            std::env::set_var(&env_2, "key-b, key-d");
+        }
+        let cfg = ProviderConfig {
+            name: "test-multi".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key_env: env_base.into(),
+            key_optional: false,
+        };
+        let keys = cfg.api_keys().unwrap();
+        let primary = cfg.api_key().unwrap();
+        unsafe {
+            std::env::remove_var(env_base);
+            std::env::remove_var(&env_1);
+            std::env::remove_var(&env_2);
+        }
+        assert_eq!(keys, vec!["key-a", "key-b", "key-c", "key-d"]);
+        assert_eq!(primary, "key-a");
+    }
+
+    #[test]
+    fn multi_key_pool_rotates_immediately_on_429_with_zero_sleep_and_scrubs_all_keys() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_auth_server = std::sync::Arc::clone(&seen_auth);
+
+        let key1 = "sk-pool-secret-one-11111";
+        let key2 = "sk-pool-secret-two-22222";
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if let Some(auth_line) = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                {
+                    seen_auth_server
+                        .lock()
+                        .unwrap()
+                        .push(auth_line.trim().to_string());
+                }
+                let resp = match idx {
+                    0 => b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit".to_vec(),
+                    1 => ok_openai_http_response("rotated ok"),
+                    _ => {
+                        let body = format!("leaked {key1} and {key2}");
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
+                };
+                let _ = std::io::Write::write_all(&mut stream, &resp);
+            }
+        });
+
+        let provider = HttpProvider {
+            config: ProviderConfig {
+                name: "test-pool".into(),
+                kind: ProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: String::new(),
+                key_optional: true,
+            },
+            key_pool: ApiKeyPool::new(vec![key1.to_string(), key2.to_string()]),
+            agent: shared_http_agent(),
+            max_retries: 0,
+            retry_base_delay: Duration::from_secs(10),
+        };
+
+        // 1) Immediate rotation on 429 with Retry-After: 60 must complete with zero sleep.
+        let started = Instant::now();
+        let resp = provider.complete(&request()).unwrap();
+        assert_eq!(resp.text, "rotated ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "429 key rotation must not sleep for Retry-After: {:?}",
+            started.elapsed()
+        );
+
+        // 2) Error containing both pooled keys must scrub every pooled key.
+        let err = provider.complete(&request()).unwrap_err().to_string();
+        assert!(!err.contains(key1), "key1 leaked in error: {err}");
+        assert!(!err.contains(key2), "key2 leaked in error: {err}");
+
+        let _ = handle.join();
+        let auths = seen_auth.lock().unwrap();
+        assert_eq!(auths.len(), 3);
+        assert!(
+            auths[0].contains(key1),
+            "first attempt must use key1: {:?}",
+            auths
+        );
+        assert!(
+            auths[1].contains(key2),
+            "rotated attempt must use key2: {:?}",
+            auths
+        );
+        assert!(
+            auths[2].contains(key2),
+            "subsequent call must stay on healthy key2: {:?}",
+            auths
+        );
+    }
+
+    #[test]
+    fn is_provider_secret_env_recognizes_numbered_siblings_and_morpheus_key() {
+        for secret in [
+            "OPENAI_API_KEY",
+            "OPENAI_API_KEY_0",
+            "OPENAI_API_KEY_01",
+            "OPENAI_API_KEY_1",
+            "OPENAI_API_KEY_16",
+            "OPENAI_API_KEY_17",
+            "OPENAI_API_KEY_999",
+            "ANTHROPIC_API_KEY_2",
+            "MORPHEUS_API_KEY",
+            "MORPHEUS_API_KEY_1",
+            "MORPHEUS_API_KEY_2",
+            "MORPHEUS_API_KEY_16",
+            "MORPHEUS_API_KEY_99",
+            "UNSLOTH_STUDIO_AUTH_TOKEN",
+            "UNSLOTH_STUDIO_AUTH_TOKEN_1",
+            "UNSLOTH_STUDIO_AUTH_TOKEN_16",
+        ] {
+            assert!(
+                is_provider_secret_env(secret),
+                "expected {secret} to be recognized as provider secret env"
+            );
+        }
+        for non_secret in [
+            "PATH",
+            "HOME",
+            "OPENAI_API_KEY_FOO",
+            "OPENAI_API_KEY_",
+            "MORPHEUS_API_KEY_BETA",
+        ] {
+            assert!(
+                !is_provider_secret_env(non_secret),
+                "expected {non_secret} NOT to be recognized as provider secret env"
+            );
+        }
+    }
+
+    #[test]
+    fn key_pool_429_with_retry_after_zero_rotates_to_next_key() {
+        let pool = ApiKeyPool::new(vec!["k0".into(), "k1".into()]);
+        let (idx0, key0) = pool.acquire();
+        assert_eq!((idx0, key0.as_str()), (0, "k0"));
+
+        // Retry-After: 0 must still enforce a cooldown floor and rotate to key 1.
+        let has_healthy = pool.mark_cooldown_and_has_healthy(idx0, Duration::from_secs(0));
+        assert!(has_healthy, "key 1 must still be healthy");
+
+        let (idx1, key1) = pool.acquire();
+        assert_eq!(
+            (idx1, key1.as_str()),
+            (1, "k1"),
+            "pool must deterministically rotate to key 1 after Retry-After: 0"
+        );
+    }
+
+    #[test]
+    fn has_api_key_matches_api_keys_for_numbered_siblings_and_delimiter_only_values() {
+        let _guard = crate::test_support::env_lock();
+        let prev_home = std::env::var_os("HOME");
+        let tmp_home = crate::test_support::temp_dir("providers-has-api-key-home");
+        let prev_primary = std::env::var_os("OPENAI_API_KEY");
+        let prev_siblings: Vec<_> = (1..=16)
+            .map(|i| {
+                let k = format!("OPENAI_API_KEY_{i}");
+                (k.clone(), std::env::var_os(&k))
+            })
+            .collect();
+
+        unsafe {
+            std::env::set_var("HOME", &tmp_home);
+            std::env::remove_var("OPENAI_API_KEY");
+            for (k, _) in &prev_siblings {
+                std::env::remove_var(k);
+            }
+        }
+
+        let cfg = ProviderConfig::resolve("openai", None).unwrap();
+        assert!(!cfg.has_api_key(), "no key configured must return false");
+
+        // Unset primary + set numbered sibling _1 -> true.
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY_1", "sk-sibling-only-1");
+        }
+        assert!(
+            cfg.has_api_key(),
+            "numbered sibling OPENAI_API_KEY_1 must satisfy has_api_key()"
+        );
+        assert_eq!(cfg.api_keys().unwrap(), vec!["sk-sibling-only-1"]);
+
+        // Delimiter/whitespace-only primary with no siblings -> false.
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY_1");
+            std::env::set_var("OPENAI_API_KEY", " , ");
+        }
+        assert!(
+            !cfg.has_api_key(),
+            "delimiter/whitespace-only OPENAI_API_KEY must return false"
+        );
+        assert!(cfg.api_keys().is_err());
+
+        unsafe {
+            match prev_primary {
+                Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                None => std::env::remove_var("OPENAI_API_KEY"),
+            }
+            for (k, v) in prev_siblings {
+                match v {
+                    Some(val) => std::env::set_var(&k, val),
+                    None => std::env::remove_var(&k),
+                }
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn interleaved_parallel_tool_call_deltas_preserve_contiguous_window_for_ttsr_abort() {
+        let re = crate::hooks::Regex::new("FORBIDDEN_SECRET_TOKEN").unwrap();
+
+        // 1) OpenAI SSE stream interleaving index 0 and index 1 tool call arguments.
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"content\\\":\\\"FORBIDDEN_\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"SECRET_TOKEN\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"_NEVER_REACHED\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stop_openai = AtomicBool::new(false);
+        let mut window_openai = String::new();
+        let res_openai = parse_openai_stream_events_until(
+            std::io::Cursor::new(openai_sse.as_bytes()),
+            &|| stop_openai.load(Ordering::Relaxed),
+            &mut |event| {
+                if let ProviderStreamEvent::ToolCallDelta(delta) = event {
+                    window_openai.push_str(delta);
+                    if re.is_match(&window_openai) {
+                        stop_openai.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        );
+        assert!(
+            stop_openai.load(Ordering::Relaxed),
+            "interleaved OpenAI tool deltas must trip mid-stream TTSR abort: window={window_openai:?}"
+        );
+        assert!(
+            res_openai.is_err(),
+            "aborted OpenAI stream must terminate early before trailing chunks"
+        );
+        assert!(
+            !window_openai.contains("_NEVER_REACHED"),
+            "OpenAI stream must stop before trailing chunk after abort"
+        );
+
+        // 2) Anthropic SSE stream interleaving index 0 and index 1 input_json_delta events.
+        let anthropic_sse = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_0\",\"name\":\"write\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"content\\\":\\\"FORBIDDEN_\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"SECRET_TOKEN\\\"}\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"_NEVER_REACHED\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let stop_anthropic = AtomicBool::new(false);
+        let mut window_anthropic = String::new();
+        let res_anthropic = parse_anthropic_stream_events_until(
+            std::io::Cursor::new(anthropic_sse.as_bytes()),
+            &|| stop_anthropic.load(Ordering::Relaxed),
+            &mut |event| {
+                if let ProviderStreamEvent::ToolCallDelta(delta) = event {
+                    window_anthropic.push_str(delta);
+                    if re.is_match(&window_anthropic) {
+                        stop_anthropic.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        );
+        assert!(
+            stop_anthropic.load(Ordering::Relaxed),
+            "interleaved Anthropic tool deltas must trip mid-stream TTSR abort: window={window_anthropic:?}"
+        );
+        assert!(
+            res_anthropic.is_err(),
+            "aborted Anthropic stream must terminate early before trailing chunks"
+        );
+        assert!(
+            !window_anthropic.contains("_NEVER_REACHED"),
+            "Anthropic stream must stop before trailing chunk after abort"
+        );
     }
 }

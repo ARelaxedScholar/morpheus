@@ -305,6 +305,20 @@ impl MorpheusEngine {
         block
     }
 
+    /// Compiled Time-Traveling Stream Rules (TTSR) active for this workspace.
+    /// Respects workspace trust: untrusted repos never activate workspace TTSR
+    /// rules, while global user rules remain active.
+    pub fn ttsr_rules(&self) -> Vec<crate::instructions::CompiledTtsrRule> {
+        let trusted = crate::trust::is_workspace_trusted(&self.workspace);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let rules = crate::instructions::discover_all_instructions(
+            Some(&self.workspace),
+            home.as_deref(),
+            trusted,
+        );
+        crate::instructions::compile_ttsr_rules(&rules)
+    }
+
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }

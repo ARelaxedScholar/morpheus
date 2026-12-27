@@ -2845,6 +2845,9 @@ fn bound_reviewer_findings(findings: &[ReviewerFinding]) -> (Vec<ReviewerFinding
             severity,
             invariant,
             repro,
+            priority: finding.priority.clone(),
+            confidence: finding.confidence,
+            suggestion: finding.suggestion.clone(),
         });
     }
     (bounded, truncated)
@@ -5479,6 +5482,9 @@ mod tests {
                 severity: "s".repeat(128),
                 invariant: "i".repeat(4096),
                 repro: "r".repeat(8192),
+                priority: None,
+                confidence: None,
+                suggestion: None,
             })
             .collect();
         let outcome = PlanOutcome {

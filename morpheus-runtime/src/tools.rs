@@ -262,16 +262,246 @@ pub fn read_only_grant(mut grant: Grant) -> Grant {
     grant
 }
 
-fn read_tool() -> ToolDefinition {
+/// One selectable option in an [`AskUserQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One structured question presented to the operator via `ask_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserQuestion {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    pub options: Vec<AskUserOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// Structured prompt payload handed to an [`AskUserHandler`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserRequest {
+    pub questions: Vec<AskUserQuestion>,
+}
+
+/// Structured response returned from an [`AskUserHandler`] (or headless fallback).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserAnswer {
+    pub answers: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub headless_fallback: bool,
+}
+
+/// Interactive handler invoked by the `ask_user` tool (for example, a TUI card).
+pub type AskUserHandler = Arc<dyn Fn(AskUserRequest) -> AskUserAnswer + Send + Sync>;
+
+/// Concise strict JSON schema for the opt-in `ask_user` tool.
+pub fn ask_user_tool() -> ToolDefinition {
     ToolDefinition::builtin(
-        "read",
-        "Read a UTF-8 text file inside the workspace. Optional 1-based start_line/end_line select a range.",
+        "ask_user",
+        "Ask the operator 1-4 structured multiple-choice questions when an ambiguous decision needs human input. Each question has 2-6 options (mark one recommended=true when applicable); the user can also enter a custom answer.",
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "Short unique key for this question (defaults to q1..q4)."},
+                            "header": {"type": "string", "description": "Short 1-3 word tab badge."},
+                            "question": {"type": "string", "description": "Clear question text."},
+                            "multi_select": {"type": "boolean", "description": "Allow selecting multiple options (default false)."},
+                            "options": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 6,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "recommended": {"type": "boolean"}
+                                    },
+                                    "required": ["label"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        "required": ["question", "options"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+const MAX_ASK_LABEL_CHARS: usize = 256;
+const MAX_ASK_QUESTION_CHARS: usize = 1024;
+const MAX_ASK_ANSWER_CHARS: usize = 1024;
+
+fn sanitize_ask_user_text(raw: &str, max_chars: usize) -> String {
+    crate::advisor::sanitize_single_line(raw, max_chars)
+}
+
+fn sanitize_ask_user_answer(mut answer: AskUserAnswer) -> AskUserAnswer {
+    let mut cleaned = HashMap::with_capacity(answer.answers.len());
+    for (k, vals) in answer.answers {
+        let clean_key = sanitize_ask_user_text(&k, MAX_ASK_LABEL_CHARS);
+        if clean_key.is_empty() {
+            continue;
+        }
+        let clean_vals: Vec<String> = vals
+            .into_iter()
+            .map(|v| sanitize_ask_user_text(&v, MAX_ASK_ANSWER_CHARS))
+            .collect();
+        cleaned.insert(clean_key, clean_vals);
+    }
+    answer.answers = cleaned;
+    answer
+}
+
+fn parse_ask_user_request(input: &Value) -> Result<AskUserRequest> {
+    let Some(obj) = input.as_object() else {
+        return Err(RuntimeError::Tool(
+            "ask_user input must be a JSON object".into(),
+        ));
+    };
+    let Some(raw_questions) = obj.get("questions").and_then(Value::as_array) else {
+        return Err(RuntimeError::Tool(
+            "ask_user requires a `questions` array (1..=4 items)".into(),
+        ));
+    };
+    if raw_questions.is_empty() || raw_questions.len() > 4 {
+        return Err(RuntimeError::Tool(format!(
+            "ask_user `questions` must contain 1..=4 items, got {}",
+            raw_questions.len()
+        )));
+    }
+    let mut questions = Vec::with_capacity(raw_questions.len());
+    let mut used_ids: Vec<String> = Vec::with_capacity(raw_questions.len());
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let Some(qobj) = item.as_object() else {
+            return Err(RuntimeError::Tool(format!(
+                "ask_user questions[{idx}] must be an object"
+            )));
+        };
+        let raw_question = qobj
+            .get("question")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_ask_user_text(s, MAX_ASK_QUESTION_CHARS))
+            .unwrap_or_default();
+        if raw_question.is_empty() {
+            return Err(RuntimeError::Tool(format!(
+                "ask_user questions[{idx}].question must be a non-empty string"
+            )));
+        }
+        let base_id = qobj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_ask_user_text(s, MAX_ASK_LABEL_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("q{}", idx + 1));
+        let mut id = base_id.clone();
+        if used_ids.contains(&id) {
+            let mut suffix = idx + 1;
+            loop {
+                let candidate = format!("{base_id}_{suffix}");
+                if !used_ids.contains(&candidate) {
+                    id = candidate;
+                    break;
+                }
+                suffix = suffix.saturating_add(1);
+            }
+        }
+        used_ids.push(id.clone());
+        let header = qobj
+            .get("header")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_ask_user_text(s, MAX_ASK_LABEL_CHARS))
+            .filter(|s| !s.is_empty());
+        let multi_select = qobj
+            .get("multi_select")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(raw_options) = qobj.get("options").and_then(Value::as_array) else {
+            return Err(RuntimeError::Tool(format!(
+                "ask_user questions[{idx}] requires an `options` array (2..=6 items)"
+            )));
+        };
+        if raw_options.len() < 2 || raw_options.len() > 6 {
+            return Err(RuntimeError::Tool(format!(
+                "ask_user questions[{idx}].options must contain 2..=6 items, got {}",
+                raw_options.len()
+            )));
+        }
+        let mut options = Vec::with_capacity(raw_options.len());
+        for (oidx, oitem) in raw_options.iter().enumerate() {
+            let Some(oobj) = oitem.as_object() else {
+                return Err(RuntimeError::Tool(format!(
+                    "ask_user questions[{idx}].options[{oidx}] must be an object"
+                )));
+            };
+            let label = oobj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ask_user_text(s, MAX_ASK_LABEL_CHARS))
+                .unwrap_or_default();
+            if label.is_empty() {
+                return Err(RuntimeError::Tool(format!(
+                    "ask_user questions[{idx}].options[{oidx}].label must be a non-empty string"
+                )));
+            }
+            let description = oobj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ask_user_text(s, MAX_ASK_LABEL_CHARS))
+                .filter(|s| !s.is_empty());
+            let recommended = oobj
+                .get("recommended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            options.push(AskUserOption {
+                label,
+                description,
+                recommended,
+            });
+        }
+        questions.push(AskUserQuestion {
+            id,
+            header,
+            question: raw_question,
+            options,
+            multi_select,
+        });
+    }
+    Ok(AskUserRequest { questions })
+}
+
+fn read_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "read",
+        "Read a UTF-8 text file, list a directory inside the workspace, or read virtual URIs (`conflict://`, `conflict://<N>`, `issue://<num|owner/repo#num>`, `pr://<num|owner/repo#num>`). Optional 1-based start_line/end_line select a range; optional hashlines=true prefixes lines with LINE#HASH| anchors.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file/directory path, or virtual URI (`conflict://`, `conflict://<N>`, `issue://...`, `pr://...`)."},
                 "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1}
+                "end_line": {"type": "integer", "minimum": 1},
+                "hashlines": {"type": "boolean", "description": "When true, prefix each line with deterministic LINE#HASH| anchors for hash-anchored edits."}
             },
             "required": ["path"],
             "additionalProperties": false
@@ -282,14 +512,17 @@ fn read_tool() -> ToolDefinition {
 fn search_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "search",
-        "Search UTF-8 workspace files in-process (zero shell fork, respects .gitignore, skips binaries and build dirs). Provide `pattern` for file:line:text matches, or omit `pattern` to list matching file paths.",
+        "Search UTF-8 workspace files in-process (zero shell fork, respects .gitignore, skips binaries and build dirs). Provide `pattern` for file:line:text matches (substring or regex=true, optional context=0..=5 and hashlines=true), or omit `pattern` to list matching file paths.",
         json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Substring to search for inside files. Omit to list matching file paths."},
+                "pattern": {"type": "string", "description": "Substring or regex (when regex=true) to search for inside files. Omit to list matching file paths."},
                 "path": {"type": "string", "description": "Optional workspace-relative directory or file to search (defaults to workspace root)."},
                 "glob": {"type": "string", "description": "Optional filename or relative path glob filter (e.g. '*.rs', 'src/**/*.ts')."},
-                "case_insensitive": {"type": "boolean", "description": "Case-insensitive substring matching (default false)."},
+                "case_insensitive": {"type": "boolean", "description": "Case-insensitive matching (default false)."},
+                "regex": {"type": "boolean", "description": "Interpret pattern as a linear-time NFA regular expression (default false)."},
+                "context": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines of surrounding context around each match (0..=5, default 0)."},
+                "hashlines": {"type": "boolean", "description": "When true, format matches as path:LINE#HASH|text so you can edit directly from search."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matches or paths to return (default 80)."}
             },
             "additionalProperties": false
@@ -300,12 +533,12 @@ fn search_tool() -> ToolDefinition {
 fn write_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "write",
-        "Write a UTF-8 text file inside the workspace, creating parent directories. Returns the SHA-256 of the written bytes.",
+        "Write a UTF-8 text file inside the workspace (creating parent directories), or resolve a merge conflict via `conflict://<N>` using `@ours`, `@theirs`, `@base`, or custom merged text. Returns the SHA-256 of the written bytes.",
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file path."},
-                "content": {"type": "string", "description": "Complete file contents."}
+                "path": {"type": "string", "description": "Workspace-relative file path or `conflict://<N>` virtual URI."},
+                "content": {"type": "string", "description": "Complete file contents, or `@ours`/`@theirs`/`@base`/custom merged text for `conflict://<N>`."}
             },
             "required": ["path", "content"],
             "additionalProperties": false
@@ -316,24 +549,35 @@ fn write_tool() -> ToolDefinition {
 fn edit_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "edit",
-        "Atomically replace exact text in a workspace file. Supply either (old_string, new_string) for one edit, or `edits` (an array of {old_string, new_string} pairs) to apply multiple disjoint edits in a single round-trip. Fails without modifying the file if any match is absent, ambiguous, or overlapping.",
+        "Atomically edit a workspace file using either exact text (old_string/new_string) or hash-anchored lines (anchor/end_anchor/op/content or after/before), in single or batch `edits` mode. Fails without modifying the file if any match or anchor is stale, ambiguous, or overlapping.",
         json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path."},
                 "old_string": {"type": "string", "description": "Exact text to replace (single-edit mode); must occur exactly once."},
-                "new_string": {"type": "string", "description": "Replacement text (single-edit mode)."},
+                "new_string": {"type": "string", "description": "Replacement text (exact-text mode, or alias for content in hash-anchored mode)."},
+                "anchor": {"type": "string", "description": "Start LINE#HASH anchor (e.g. '12#VK') for hash-anchored replace, insert_after, insert_before, or delete."},
+                "end_anchor": {"type": "string", "description": "Optional inclusive ending LINE#HASH anchor for multi-line replace or delete."},
+                "op": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"], "description": "Hash-anchored operation (defaults to 'replace')."},
+                "content": {"type": "string", "description": "Replacement or inserted text for hash-anchored edits."},
+                "after": {"type": "string", "description": "Shorthand LINE#HASH anchor for insert_after."},
+                "before": {"type": "string", "description": "Shorthand LINE#HASH anchor for insert_before."},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Batch of disjoint {old_string, new_string} replacements located against the original file before writing.",
+                    "description": "Batch of disjoint edits (either all {old_string, new_string} or all hash-anchored items) validated atomically against the original file.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "old_string": {"type": "string"},
-                            "new_string": {"type": "string"}
+                            "new_string": {"type": "string"},
+                            "anchor": {"type": "string"},
+                            "end_anchor": {"type": "string"},
+                            "op": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"]},
+                            "content": {"type": "string"},
+                            "after": {"type": "string"},
+                            "before": {"type": "string"}
                         },
-                        "required": ["old_string", "new_string"],
                         "additionalProperties": false
                     }
                 }
@@ -1499,6 +1743,16 @@ pub struct ToolExecutor<'a> {
     sandbox_policy: Option<SandboxPolicy>,
     /// Optional compiled lifecycle hook registry for `PreToolUse` / `PostToolUse`.
     hooks: Option<Arc<HookRegistry>>,
+    /// When true, `read` and `search` default to emitting `LINE#HASH|` anchors.
+    hashlines: bool,
+    /// When true, remote virtual URIs (`issue://`, `pr://`) are permitted.
+    allow_remote: bool,
+    /// Optional interactive handler for `ask_user` questions (TUI card).
+    ask_user_handler: Option<AskUserHandler>,
+    /// True when the executor is running in enforced read-only mode.
+    read_only: bool,
+    /// Optional lazy post-edit stdio LSP diagnostics manager (opt-in; `None` by default).
+    lsp: Option<Arc<crate::lsp::LazyLspManager>>,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -1536,6 +1790,11 @@ impl<'a> ToolExecutor<'a> {
             sandbox_mode: SandboxMode::Off,
             sandbox_policy: None,
             hooks: None,
+            hashlines: false,
+            allow_remote: false,
+            ask_user_handler: None,
+            read_only: false,
+            lsp: None,
         }
     }
 
@@ -1659,6 +1918,56 @@ impl<'a> ToolExecutor<'a> {
     pub fn with_hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
         self.hooks = Some(hooks);
         self
+    }
+
+    /// Enable or disable default `LINE#HASH|` formatting for `read` and `search`.
+    pub fn with_hashlines(mut self, enabled: bool) -> Self {
+        self.hashlines = enabled;
+        self
+    }
+
+    /// Enable or disable remote virtual URIs (`issue://`, `pr://`) gated on the
+    /// `remote` workspace grant.
+    pub fn with_allow_remote(mut self, enabled: bool) -> Self {
+        self.allow_remote = enabled;
+        self
+    }
+
+    /// Attach an interactive `ask_user` handler (e.g. TUI modal card).
+    pub fn with_ask_user_handler(mut self, handler: AskUserHandler) -> Self {
+        self.ask_user_handler = Some(handler);
+        self
+    }
+
+    /// Enforce read-only mode on the executor (refusing interactive `ask_user`).
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Attach an opt-in lazy post-edit stdio LSP diagnostics manager.
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LazyLspManager>) -> Self {
+        self.lsp = Some(lsp);
+        self
+    }
+
+    fn append_lsp_diagnostics(
+        &self,
+        path: &Path,
+        rel: &str,
+        content: &str,
+        mut receipt: String,
+    ) -> String {
+        if let Some(lsp) = self.lsp.as_ref() {
+            if lsp.is_enabled() {
+                let diags = lsp.diagnostics_after_write(path, content);
+                if !diags.is_empty() {
+                    receipt.push('\n');
+                    receipt.push_str(&crate::lsp::format_lsp_diagnostics(rel, &diags));
+                }
+            }
+        }
+        receipt
     }
 
     pub fn tools(&self) -> &[ToolDefinition] {
@@ -1797,6 +2106,7 @@ impl<'a> ToolExecutor<'a> {
                 .agent_message(input_ref)
                 .map(|(c, e)| (c, e, Vec::new())),
             "webfetch" => self.webfetch(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "ask_user" => self.ask_user(input_ref).map(|(c, e)| (c, e, Vec::new())),
             other => {
                 if let Some(manifest) = self.plugin_tools.iter().find(|m| m.name == other) {
                     self.execute_plugin_tool(manifest, input_ref)
@@ -1889,6 +2199,44 @@ impl<'a> ToolExecutor<'a> {
             None => value.to_string(),
         };
         Ok((truncate_output(text), is_error, images))
+    }
+
+    fn ask_user(&self, input: &Value) -> Result<(String, bool)> {
+        if self.read_only {
+            return Err(RuntimeError::Tool(
+                "ask_user is disabled in read-only mode".into(),
+            ));
+        }
+        if !self.allows("ask_user") {
+            return Err(RuntimeError::Tool(
+                "ask_user is not in the active granted tool list".into(),
+            ));
+        }
+        let req = parse_ask_user_request(input)?;
+        let raw_answer = if let Some(handler) = &self.ask_user_handler {
+            handler(req)
+        } else {
+            let mut answers = HashMap::with_capacity(req.questions.len());
+            for q in &req.questions {
+                let chosen = q
+                    .options
+                    .iter()
+                    .find(|opt| opt.recommended)
+                    .or_else(|| q.options.first())
+                    .map(|opt| vec![opt.label.clone()])
+                    .unwrap_or_default();
+                answers.insert(q.id.clone(), chosen);
+            }
+            AskUserAnswer {
+                answers,
+                cancelled: false,
+                headless_fallback: true,
+            }
+        };
+        let answer = sanitize_ask_user_answer(raw_answer);
+        let encoded = serde_json::to_string(&answer)
+            .map_err(|e| RuntimeError::Tool(format!("serialize ask_user answer: {e}")))?;
+        Ok((encoded, false))
     }
 
     fn resolve(&self, raw: &str) -> Result<PathBuf> {
@@ -1984,11 +2332,13 @@ impl<'a> ToolExecutor<'a> {
                     .iter()
                     .any(|skill_root| canonical.starts_with(skill_root))
                     || registry.skills().iter().any(|skill| {
-                        skill
-                            .path
-                            .parent()
-                            .and_then(|parent| std::fs::canonicalize(parent).ok())
-                            .is_some_and(|skill_root| canonical.starts_with(&skill_root))
+                        if skill.is_flat_file() || skill.is_external_symlink {
+                            std::fs::canonicalize(&skill.path).is_ok_and(|p| p == canonical)
+                        } else {
+                            !skill.root_dir.as_os_str().is_empty()
+                                && std::fs::canonicalize(&skill.root_dir)
+                                    .is_ok_and(|skill_root| canonical.starts_with(&skill_root))
+                        }
                     });
                 if allowed {
                     Ok(canonical)
@@ -2000,13 +2350,22 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn read(&self, input: &Value) -> Result<(String, bool)> {
-        let path = self.resolve_read(required_str(input, "path")?)?;
+        let raw_path = required_str(input, "path")?;
+        if let Some(rest) = raw_path.strip_prefix("conflict://") {
+            return self.read_conflict_uri(rest);
+        }
+        if let Some(rest) = raw_path.strip_prefix("issue://") {
+            return self.read_github_uri(false, rest);
+        }
+        if let Some(rest) = raw_path.strip_prefix("pr://") {
+            return self.read_github_uri(true, rest);
+        }
+        let path = self.resolve_read(raw_path)?;
         let metadata = std::fs::metadata(&path)?;
+        let start = optional_u64(input, "start_line")?.unwrap_or(1).max(1) as usize;
+        let end = optional_u64(input, "end_line")?;
         if metadata.is_dir() {
-            return Err(RuntimeError::Tool(format!(
-                "{} is a directory",
-                display_relative(&self.root, &path)
-            )));
+            return self.read_directory(&path, start, end.map(|v| v as usize));
         }
         if metadata.len() > MAX_READ_BYTES {
             return Err(RuntimeError::Tool(format!(
@@ -2019,9 +2378,10 @@ impl<'a> ToolExecutor<'a> {
         let bytes = std::fs::read(&path)?;
         let text = String::from_utf8(bytes)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-        let start = optional_u64(input, "start_line")?.unwrap_or(1).max(1) as usize;
-        let end = optional_u64(input, "end_line")?;
-        let selected = if start > 1 || end.is_some() {
+        let use_hashlines = optional_bool(input, "hashlines")?.unwrap_or(self.hashlines);
+        let selected = if use_hashlines {
+            crate::hashline::format_hashlines(&text, start, end.map(|v| v as usize))
+        } else if start > 1 || end.is_some() {
             let lines: Vec<&str> = text.lines().collect();
             let from = start.saturating_sub(1).min(lines.len());
             let to = end
@@ -2034,6 +2394,108 @@ impl<'a> ToolExecutor<'a> {
             text
         };
         Ok((truncate_output(selected), false))
+    }
+
+    fn read_directory(
+        &self,
+        dir: &Path,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> Result<(String, bool)> {
+        const MAX_DIR_ENTRIES: usize = 200;
+
+        let mut rules = load_gitignore_rules(&self.root, "");
+        if let Ok(rel_dir) = dir.strip_prefix(&self.root) {
+            let mut cur = self.root.clone();
+            let mut rel_acc = String::new();
+            for comp in rel_dir.components() {
+                if let Component::Normal(os) = comp {
+                    cur.push(os);
+                    if !rel_acc.is_empty() {
+                        rel_acc.push('/');
+                    }
+                    rel_acc.push_str(&os.to_string_lossy());
+                    rules.extend(load_gitignore_rules(&cur, &rel_acc));
+                }
+            }
+        } else {
+            rules.extend(load_gitignore_rules(dir, ""));
+        }
+
+        let dir_canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let containment_root = if dir_canonical.starts_with(&self.root) {
+            &self.root
+        } else {
+            &dir_canonical
+        };
+
+        let mut dirs: Vec<String> = Vec::new();
+        let mut files: Vec<(String, u64)> = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            let (is_dir, file_len) = if sym_meta.file_type().is_symlink() {
+                let Ok(canonical) = std::fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !canonical.starts_with(containment_root) {
+                    continue;
+                }
+                let Ok(target_meta) = std::fs::metadata(&canonical) else {
+                    continue;
+                };
+                (target_meta.is_dir(), target_meta.len())
+            } else {
+                (sym_meta.is_dir(), sym_meta.len())
+            };
+            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_dir && is_default_ignored_dir(name) {
+                continue;
+            }
+            let rel = normalize_rel_slashes(&self.root, &entry_path);
+            if is_ignored_by_rules(&rules, &rel, is_dir) {
+                continue;
+            }
+            if is_dir {
+                dirs.push(format!("{name}/"));
+            } else {
+                files.push((name.to_string(), file_len));
+            }
+        }
+        dirs.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut entries: Vec<String> = Vec::with_capacity(dirs.len() + files.len());
+        entries.extend(dirs);
+        for (name, len) in files {
+            entries.push(format!("{name} ({})", format_compact_bytes(len)));
+        }
+
+        let from = start_line.max(1).saturating_sub(1).min(entries.len());
+        let to = end_line
+            .unwrap_or(entries.len())
+            .max(from)
+            .min(entries.len());
+        let slice = &entries[from..to];
+        let shown = slice.len().min(MAX_DIR_ENTRIES);
+        let mut out = slice[..shown].join("\n");
+        if slice.len() > shown {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "... ({} more entries omitted)",
+                slice.len() - shown
+            ));
+        }
+        Ok((truncate_output(out), false))
     }
 
     fn search(&self, input: &Value) -> Result<(String, bool)> {
@@ -2071,15 +2533,10 @@ impl<'a> ToolExecutor<'a> {
                 return Err(RuntimeError::Tool("`glob` must be a string".into()));
             }
         };
-        let case_insensitive = match input.get("case_insensitive") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => {
-                return Err(RuntimeError::Tool(
-                    "`case_insensitive` must be a boolean".into(),
-                ));
-            }
-        };
+        let case_insensitive = optional_bool(input, "case_insensitive")?.unwrap_or(false);
+        let use_regex = optional_bool(input, "regex")?.unwrap_or(false);
+        let context = optional_u64(input, "context")?.unwrap_or(0).min(5) as usize;
+        let use_hashlines = optional_bool(input, "hashlines")?.unwrap_or(self.hashlines);
         let max_results = optional_u64(input, "max_results")?
             .unwrap_or(80)
             .clamp(1, 500) as usize;
@@ -2126,44 +2583,148 @@ impl<'a> ToolExecutor<'a> {
             return Ok((truncate_output(out), false));
         };
 
-        let needle_lower = if case_insensitive {
+        let compiled_regex = if use_regex {
+            // Validate the raw pattern before wrapping in `(?i:...)` so
+            // unbalanced parens like `foo)bar` fail cleanly.
+            let raw_re = crate::hooks::Regex::new(needle_raw).map_err(|err| {
+                RuntimeError::Tool(format!("invalid regex {needle_raw:?}: {err}"))
+            })?;
+            if case_insensitive {
+                let effective = format!("(?i:{needle_raw})");
+                Some(crate::hooks::Regex::new(&effective).map_err(|err| {
+                    RuntimeError::Tool(format!("invalid regex {needle_raw:?}: {err}"))
+                })?)
+            } else {
+                Some(raw_re)
+            }
+        } else {
+            None
+        };
+
+        let needle_lower = if !use_regex && case_insensitive {
             Some(needle_raw.to_lowercase())
         } else {
             None
         };
 
-        let scan_file = |(rel, path): &(String, PathBuf)| -> Vec<String> {
+        let regex_ref = compiled_regex.as_ref();
+        let needle_lower_ref = needle_lower.as_deref();
+
+        let format_line = |rel: &str, line_no: usize, raw_line: &str, is_match: bool| -> String {
+            let clean = raw_line.trim_end_matches('\r');
+            let snippet = truncate_chars(clean, MAX_MATCH_LINE_CHARS);
+            let sep = if is_match { ':' } else { '-' };
+            if use_hashlines {
+                let h = crate::hashline::compute_line_hash(clean);
+                format!(
+                    "{rel}{sep}{line_no}#{}{}|{snippet}",
+                    h[0] as char, h[1] as char
+                )
+            } else {
+                format!("{rel}{sep}{line_no}{sep}{snippet}")
+            }
+        };
+
+        let scan_file = |(rel, path): &(String, PathBuf),
+                         match_limit: usize,
+                         scratch: &mut Option<crate::hooks::RegexScratch>|
+         -> (Vec<(usize, Vec<String>)>, bool) {
             let Ok(meta) = std::fs::metadata(path) else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let Ok(bytes) = std::fs::read(path) else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             let probe = &bytes[..bytes.len().min(8192)];
             if probe.contains(&0) {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let Ok(text) = std::str::from_utf8(&bytes) else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
-            let mut hits = Vec::new();
-            for (idx, line) in text.lines().enumerate() {
-                let matched = match &needle_lower {
-                    Some(lower) => line.to_lowercase().contains(lower.as_str()),
-                    None => line.contains(needle_raw),
+            let line_matches =
+                |line: &str, scratch: &mut Option<crate::hooks::RegexScratch>| -> bool {
+                    if let Some(re) = regex_ref {
+                        if let Some(sc) = scratch.as_mut() {
+                            re.is_match_with_scratch(line, sc)
+                        } else {
+                            re.is_match(line)
+                        }
+                    } else if let Some(lower) = needle_lower_ref {
+                        line.to_lowercase().contains(lower)
+                    } else {
+                        line.contains(needle_raw)
+                    }
                 };
-                if matched {
-                    let snippet = truncate_chars(line.trim_end_matches('\r'), MAX_MATCH_LINE_CHARS);
-                    hits.push(format!("{rel}:{}:{}", idx + 1, snippet));
+
+            if context == 0 {
+                let mut hits = Vec::new();
+                let mut file_truncated = false;
+                for (idx, line) in text.lines().enumerate() {
+                    if line_matches(line, scratch) {
+                        if hits.len() >= match_limit {
+                            file_truncated = true;
+                            break;
+                        }
+                        hits.push((1usize, vec![format_line(rel, idx + 1, line, true)]));
+                    }
+                }
+                return (hits, file_truncated);
+            }
+
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.is_empty() {
+                return (Vec::new(), false);
+            }
+            let mut matched_indices: Vec<usize> = Vec::new();
+            let mut file_truncated = false;
+            for (idx, line) in lines.iter().enumerate() {
+                if line_matches(line, scratch) {
+                    if matched_indices.len() >= match_limit {
+                        file_truncated = true;
+                        break;
+                    }
+                    matched_indices.push(idx);
                 }
             }
-            hits
+            if matched_indices.is_empty() {
+                return (Vec::new(), file_truncated);
+            }
+
+            let mut hunks: Vec<(usize, usize, usize)> = Vec::new();
+            for &idx in &matched_indices {
+                let lo = idx.saturating_sub(context);
+                let hi = idx.saturating_add(context).min(lines.len() - 1);
+                if let Some(last) = hunks.last_mut() {
+                    if lo <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(hi);
+                        last.2 += 1;
+                        continue;
+                    }
+                }
+                hunks.push((lo, hi, 1));
+            }
+
+            let mut out = Vec::with_capacity(hunks.len());
+            for (hunk_idx, (lo, hi, match_count)) in hunks.into_iter().enumerate() {
+                let mut rendered = Vec::with_capacity(hi - lo + 2);
+                if hunk_idx > 0 {
+                    rendered.push("--".to_string());
+                }
+                for (i, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+                    let is_match = matched_indices.binary_search(&i).is_ok();
+                    rendered.push(format_line(rel, i + 1, line, is_match));
+                }
+                out.push((match_count, rendered));
+            }
+            (out, file_truncated)
         };
 
-        let mut all_hits: Vec<String> = Vec::new();
+        let mut all_lines: Vec<String> = Vec::new();
+        let mut match_total = 0usize;
         let mut truncated = false;
 
         if files.len() >= 32 {
@@ -2171,14 +2732,24 @@ impl<'a> ToolExecutor<'a> {
                 .map(|n| n.get().clamp(2, 4))
                 .unwrap_or(2);
             let chunk_size = files.len().div_ceil(workers);
-            let per_chunk: Vec<Vec<String>> = std::thread::scope(|scope| {
+            type ChunkFileResult = (usize, Vec<(usize, Vec<String>)>, bool);
+            let per_chunk: Vec<Vec<ChunkFileResult>> = std::thread::scope(|scope| {
                 let mut handles = Vec::new();
-                for chunk in files.chunks(chunk_size) {
+                for (chunk_idx, chunk) in files.chunks(chunk_size).enumerate() {
+                    let base_idx = chunk_idx * chunk_size;
                     handles.push(scope.spawn(move || {
+                        let mut scratch = regex_ref.map(|r| r.new_scratch());
                         let mut local = Vec::new();
-                        for entry in chunk {
-                            local.extend(scan_file(entry));
-                            if local.len() > max_results {
+                        let mut local_matches = 0usize;
+                        for (offset, entry) in chunk.iter().enumerate() {
+                            let rem = max_results.saturating_sub(local_matches);
+                            let (hits, file_trunc) = scan_file(entry, rem, &mut scratch);
+                            let count: usize = hits.iter().map(|(c, _)| *c).sum();
+                            if count > 0 || file_trunc {
+                                local_matches += count;
+                                local.push((base_idx + offset, hits, file_trunc));
+                            }
+                            if file_trunc {
                                 break;
                             }
                         }
@@ -2190,34 +2761,58 @@ impl<'a> ToolExecutor<'a> {
                     .map(|h| h.join().unwrap_or_default())
                     .collect()
             });
+            let mut merge_scratch = regex_ref.map(|r| r.new_scratch());
             for chunk_hits in per_chunk {
-                for hit in chunk_hits {
-                    if all_hits.len() >= max_results {
+                for (entry_idx, file_hits, file_trunc) in chunk_hits {
+                    let file_count: usize = file_hits.iter().map(|(c, _)| *c).sum();
+                    if match_total >= max_results {
+                        if file_count > 0 || file_trunc {
+                            truncated = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let remaining = max_results - match_total;
+                    if file_count > remaining {
+                        let (bounded_hits, _) =
+                            scan_file(&files[entry_idx], remaining, &mut merge_scratch);
+                        for (count, lines_out) in bounded_hits {
+                            match_total += count;
+                            all_lines.extend(lines_out);
+                        }
                         truncated = true;
                         break;
                     }
-                    all_hits.push(hit);
+                    for (count, lines_out) in file_hits {
+                        match_total += count;
+                        all_lines.extend(lines_out);
+                    }
+                    if file_trunc {
+                        truncated = true;
+                        break;
+                    }
                 }
                 if truncated {
                     break;
                 }
             }
         } else {
+            let mut scratch = regex_ref.map(|r| r.new_scratch());
             for entry in &files {
-                for hit in scan_file(entry) {
-                    if all_hits.len() >= max_results {
-                        truncated = true;
-                        break;
-                    }
-                    all_hits.push(hit);
+                let remaining = max_results.saturating_sub(match_total);
+                let (file_hits, file_trunc) = scan_file(entry, remaining, &mut scratch);
+                for (count, lines_out) in file_hits {
+                    match_total += count;
+                    all_lines.extend(lines_out);
                 }
-                if truncated {
+                if file_trunc {
+                    truncated = true;
                     break;
                 }
             }
         }
 
-        let mut out = all_hits.join("\n");
+        let mut out = all_lines.join("\n");
         if truncated {
             if !out.is_empty() {
                 out.push('\n');
@@ -2231,9 +2826,13 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn write(&self, input: &Value) -> Result<(String, bool)> {
-        let path = self.resolve(required_str(input, "path")?)?;
-        self.reject_symlink_target(&path)?;
+        let raw_path = required_str(input, "path")?;
         let content = required_str(input, "content")?;
+        if let Some(rest) = raw_path.strip_prefix("conflict://") {
+            return self.write_conflict_uri(rest, content);
+        }
+        let path = self.resolve(raw_path)?;
+        self.reject_symlink_target(&path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
             // Re-check after creating parents: canonicalization resolves any
@@ -2247,15 +2846,558 @@ impl<'a> ToolExecutor<'a> {
             }
         }
         std::fs::write(&path, content.as_bytes())?;
+        let rel = display_relative(&self.root, &path);
+        let receipt = format!(
+            "wrote {} bytes to {} (sha256:{})",
+            content.len(),
+            rel,
+            sha256_hex(content.as_bytes())
+        );
+        Ok((
+            self.append_lsp_diagnostics(&path, &rel, content, receipt),
+            false,
+        ))
+    }
+
+    fn scan_conflicts(&self) -> Result<Vec<ConflictHunk>> {
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        let mut from_git_index = false;
+        // Prefer git's unmerged index list when inside a git repo, with
+        // hardened flags, stripped sensitive env, process-group isolation,
+        // and a bounded 5 s wall-clock timeout.
+        let mut cmd = std::process::Command::new("git");
+        cmd.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotepath=false",
+        ])
+        .arg("-C")
+        .arg(&self.root)
+        .args(["diff", "--name-only", "--diff-filter=U", "--relative", "-z"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        crate::hooks::strip_sensitive_env(&mut cmd);
+        crate::hooks::spawn_in_own_process_group(&mut cmd);
+        if let Ok(mut child) = cmd.spawn() {
+            let stdout_handle = child.stdout.take().map(|mut out| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = out.read_to_end(&mut buf);
+                    buf
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut exited = None;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = crate::hooks::kill_process_tree(&mut child);
+                        break;
+                    }
+                }
+            }
+            let stdout_bytes = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if exited.is_some_and(|st| st.success()) {
+                for raw_entry in stdout_bytes.split(|&b| b == 0) {
+                    if raw_entry.is_empty() {
+                        continue;
+                    }
+                    let rel = String::from_utf8_lossy(raw_entry);
+                    let rel = rel.as_ref();
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    if let Ok(path) = self.resolve(rel) {
+                        if self.reject_symlink_target(&path).is_ok() && path.is_file() {
+                            candidates.push((rel.replace('\\', "/"), path));
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                candidates.dedup_by(|a, b| a.0 == b.0);
+                if !candidates.is_empty() {
+                    from_git_index = true;
+                }
+            }
+        }
+        // Fallback: scan non-ignored workspace text files when git reports no unmerged paths.
+        if candidates.is_empty() {
+            const MAX_CONFLICT_SCAN_FILES: usize = 5_000;
+            let root_rules = load_gitignore_rules(&self.root, "");
+            collect_search_files(
+                &self.root,
+                &self.root,
+                &root_rules,
+                None,
+                MAX_CONFLICT_SCAN_FILES,
+                &mut candidates,
+            );
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let mut hunks = Vec::new();
+        for (rel, path) in candidates {
+            if self.reject_symlink_target(&path).is_err() {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.contains(&0) || (!from_git_index && !bytes.windows(7).any(|w| w == b"<<<<<<<"))
+            {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            parse_conflict_hunks(&rel, &path, text, from_git_index, &mut hunks)?;
+        }
+        Ok(hunks)
+    }
+
+    fn read_conflict_uri(&self, rest: &str) -> Result<(String, bool)> {
+        let trimmed = rest.trim().trim_matches('/');
+        let conflicts = self.scan_conflicts()?;
+        if trimmed.is_empty() {
+            if conflicts.is_empty() {
+                return Ok(("No merge conflicts found.".to_string(), false));
+            }
+            let mut out = String::new();
+            for (idx, hunk) in conflicts.iter().enumerate() {
+                let n = idx + 1;
+                let ours_lines = count_conflict_lines(&hunk.ours_raw);
+                let theirs_lines = count_conflict_lines(&hunk.theirs_raw);
+                let base_part = hunk
+                    .base_raw
+                    .as_deref()
+                    .map(|b| format!(", base({} lines)", count_conflict_lines(b)))
+                    .unwrap_or_default();
+                let ours_lbl = if hunk.ours_label.is_empty() {
+                    "ours"
+                } else {
+                    hunk.ours_label.as_str()
+                };
+                let theirs_lbl = if hunk.theirs_label.is_empty() {
+                    "theirs"
+                } else {
+                    hunk.theirs_label.as_str()
+                };
+                out.push_str(&format!(
+                    "conflict://{n}  {}:{}-{}  ours({ours_lines} lines, {ours_lbl}){base_part} vs theirs({theirs_lines} lines, {theirs_lbl})\n",
+                    hunk.rel_path, hunk.start_line, hunk.end_line
+                ));
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        let n: usize = trimmed.parse().map_err(|_| {
+            RuntimeError::Tool(format!(
+                "invalid conflict URI `conflict://{rest}`; expected `conflict://` or `conflict://<N>` (1-based)"
+            ))
+        })?;
+        if n == 0 || n > conflicts.len() {
+            return Err(RuntimeError::Tool(format!(
+                "conflict://{n} not found ({} conflict(s) detected)",
+                conflicts.len()
+            )));
+        }
+        let hunk = &conflicts[n - 1];
+        let mut out = format!(
+            "conflict://{n} ({}:{}-{})\n",
+            hunk.rel_path, hunk.start_line, hunk.end_line
+        );
+        out.push_str(&format!(
+            "\n--- @ours{} ---\n{}",
+            if hunk.ours_label.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hunk.ours_label)
+            },
+            hunk.ours_raw
+        ));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if let Some(base_raw) = &hunk.base_raw {
+            out.push_str(&format!(
+                "\n--- @base{} ---\n{}",
+                hunk.base_label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default(),
+                base_raw
+            ));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!(
+            "\n--- @theirs{} ---\n{}",
+            if hunk.theirs_label.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hunk.theirs_label)
+            },
+            hunk.theirs_raw
+        ));
+        Ok((
+            truncate_output(out.trim_end_matches('\n').to_string()),
+            false,
+        ))
+    }
+
+    fn write_conflict_uri(&self, rest: &str, content: &str) -> Result<(String, bool)> {
+        let trimmed = rest.trim().trim_matches('/');
+        let n: usize = trimmed.parse().map_err(|_| {
+            RuntimeError::Tool(format!(
+                "invalid conflict URI `conflict://{rest}`; expected `conflict://<N>` (1-based)"
+            ))
+        })?;
+        let conflicts = self.scan_conflicts()?;
+        if n == 0 || n > conflicts.len() {
+            return Err(RuntimeError::Tool(format!(
+                "conflict://{n} not found ({} conflict(s) detected)",
+                conflicts.len()
+            )));
+        }
+        let hunk = &conflicts[n - 1];
+        let path = self.resolve(&hunk.rel_path)?;
+        self.reject_symlink_target(&path)?;
+        if let Some(parent) = path.parent() {
+            if let Ok(canonical) = std::fs::canonicalize(parent) {
+                if !canonical.starts_with(&self.root) {
+                    return Err(RuntimeError::Tool(
+                        "conflict path resolves outside the workspace root".into(),
+                    ));
+                }
+            }
+        }
+        let raw_text = std::fs::read_to_string(&path)?;
+        if hunk.byte_end > raw_text.len() || hunk.byte_start > hunk.byte_end {
+            return Err(RuntimeError::Tool(format!(
+                "conflict://{n} is stale; re-read `conflict://` before resolving"
+            )));
+        }
+
+        let (replacement, mode_label): (String, &str) = match content.trim() {
+            "@ours" => (hunk.ours_raw.clone(), "@ours"),
+            "@theirs" => (hunk.theirs_raw.clone(), "@theirs"),
+            "@base" => match &hunk.base_raw {
+                Some(base) => (base.clone(), "@base"),
+                None => {
+                    return Err(RuntimeError::Tool(format!(
+                        "conflict://{n} has no diff3 @base section"
+                    )));
+                }
+            },
+            _ => {
+                let eol = if hunk.uses_crlf { "\r\n" } else { "\n" };
+                let normalized_lf = content.replace("\r\n", "\n");
+                let mut custom = if hunk.uses_crlf {
+                    normalized_lf.replace('\n', "\r\n")
+                } else {
+                    normalized_lf
+                };
+                if hunk.ends_with_newline && !custom.is_empty() && !custom.ends_with('\n') {
+                    custom.push_str(eol);
+                }
+                (custom, "custom")
+            }
+        };
+
+        let mut updated = String::with_capacity(
+            raw_text.len() - (hunk.byte_end - hunk.byte_start) + replacement.len(),
+        );
+        updated.push_str(&raw_text[..hunk.byte_start]);
+        updated.push_str(&replacement);
+        updated.push_str(&raw_text[hunk.byte_end..]);
+
+        // Atomic write via sibling temp file (create_new) + preserved permissions + rename.
+        let existing_perms = std::fs::metadata(&path)?.permissions();
+        let parent = path.parent().unwrap_or(&self.root);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("conflict");
+        let pid = std::process::id();
+        let mut tmp_path = None;
+        let mut tmp_file = None;
+        for attempt in 0..8u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = parent.join(format!(
+                ".{file_name}.morpheus-conflict-{pid}-{nanos}-{attempt}.tmp"
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    tmp_path = Some(candidate);
+                    tmp_file = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+            (Some(p), Some(f)) => (p, f),
+            _ => {
+                return Err(RuntimeError::Tool(
+                    "failed to allocate temporary file for conflict resolution".into(),
+                ));
+            }
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            tmp_file.write_all(updated.as_bytes())?;
+            tmp_file.set_permissions(existing_perms)?;
+            drop(tmp_file);
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        self.reject_symlink_target(&path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok((
             format!(
-                "wrote {} bytes to {} (sha256:{})",
-                content.len(),
-                display_relative(&self.root, &path),
-                sha256_hex(content.as_bytes())
+                "resolved conflict://{n} in {} ({}:{}-{}) using {mode_label} (sha256:{})",
+                hunk.rel_path,
+                hunk.rel_path,
+                hunk.start_line,
+                hunk.end_line,
+                sha256_hex(updated.as_bytes())
             ),
             false,
         ))
+    }
+
+    fn read_github_uri(&self, is_pr: bool, rest: &str) -> Result<(String, bool)> {
+        if !self.allow_remote {
+            let scheme = if is_pr { "pr://" } else { "issue://" };
+            return Err(RuntimeError::Tool(format!(
+                "virtual URI `{scheme}` refused: requires the `remote` workspace grant"
+            )));
+        }
+        let scheme = if is_pr { "pr" } else { "issue" };
+        let trimmed = rest.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(RuntimeError::Tool(format!(
+                "invalid `{scheme}://` URI: expected `{scheme}://<num>` or `{scheme}://<owner>/<repo>#<num>`"
+            )));
+        }
+        let (repo, number) = if let Some((repo_part, num_part)) = trimmed.split_once('#') {
+            let repo_clean = repo_part.trim();
+            if !crate::issues::valid_repo(repo_clean) {
+                return Err(RuntimeError::Tool(format!(
+                    "invalid GitHub repository `{repo_clean}` in `{scheme}://{rest}`"
+                )));
+            }
+            let num: u64 = num_part
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    RuntimeError::Tool(format!(
+                        "invalid number `{num_part}` in `{scheme}://{rest}`"
+                    ))
+                })?;
+            (repo_clean.to_string(), num)
+        } else {
+            let num: u64 = trimmed.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                RuntimeError::Tool(format!(
+                    "invalid `{scheme}://{rest}` URI: expected `<num>` or `<owner>/<repo>#<num>`"
+                ))
+            })?;
+            let repo = resolve_github_origin_repo(&self.root).ok_or_else(|| {
+                RuntimeError::Tool(format!(
+                    "could not infer GitHub owner/repo from `.git/config` origin; use `{scheme}://<owner>/<repo>#{num}`"
+                ))
+            })?;
+            (repo, num)
+        };
+
+        let api_base = match std::env::var("MORPHEUS_GITHUB_API") {
+            Ok(raw) if !raw.trim().is_empty() => validate_github_api_base(&raw)?,
+            _ => "https://api.github.com".to_string(),
+        };
+        let token = crate::issues::resolve_token().ok().map(|t| t.value);
+        let agent = github_http_agent();
+
+        let main_url = if is_pr {
+            format!("{api_base}/repos/{repo}/pulls/{number}")
+        } else {
+            format!("{api_base}/repos/{repo}/issues/{number}")
+        };
+        let main_json = github_get_json(&agent, &main_url, token.as_deref())?;
+
+        let comments_url = format!("{api_base}/repos/{repo}/issues/{number}/comments?per_page=15");
+        let comments_json = github_get_json(&agent, &comments_url, token.as_deref()).ok();
+
+        let files_json = if is_pr {
+            let files_url = format!("{api_base}/repos/{repo}/pulls/{number}/files?per_page=30");
+            github_get_json(&agent, &files_url, token.as_deref()).ok()
+        } else {
+            None
+        };
+
+        let title = sanitize_remote_text(
+            main_json
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled)"),
+            300,
+        );
+        let state = sanitize_remote_text(
+            main_json
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            40,
+        );
+        let author = sanitize_remote_text(
+            main_json
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            80,
+        );
+        let labels: Vec<String> = main_json
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l.get("name").and_then(Value::as_str))
+                    .map(|s| sanitize_remote_text(s, 60))
+                    .filter(|s| !s.is_empty())
+                    .take(15)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = sanitize_remote_text(
+            main_json.get("body").and_then(Value::as_str).unwrap_or(""),
+            8_192,
+        );
+
+        let kind_label = if is_pr { "PR" } else { "Issue" };
+        let mut out =
+            format!("[{kind_label} {repo}#{number}] {title}\nState: {state} | Author: @{author}");
+        if !labels.is_empty() {
+            out.push_str(&format!(" | Labels: {}", labels.join(", ")));
+        }
+        out.push('\n');
+
+        if is_pr {
+            let head = main_json
+                .pointer("/head/ref")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_remote_text(s, 120))
+                .unwrap_or_default();
+            let base = main_json
+                .pointer("/base/ref")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_remote_text(s, 120))
+                .unwrap_or_default();
+            let merged = main_json
+                .get("merged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let draft = main_json
+                .get("draft")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !head.is_empty() || !base.is_empty() {
+                out.push_str(&format!("Branch: {head} -> {base}"));
+                if merged {
+                    out.push_str(" (merged)");
+                } else if draft {
+                    out.push_str(" (draft)");
+                }
+                out.push('\n');
+            }
+            if let Some(files) = files_json.as_ref().and_then(Value::as_array) {
+                if !files.is_empty() {
+                    out.push_str(&format!("\nFiles changed ({}):\n", files.len()));
+                    for f in files.iter().take(30) {
+                        let fname = sanitize_remote_text(
+                            f.get("filename").and_then(Value::as_str).unwrap_or(""),
+                            200,
+                        );
+                        let status = sanitize_remote_text(
+                            f.get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("modified"),
+                            32,
+                        );
+                        let adds = f.get("additions").and_then(Value::as_u64).unwrap_or(0);
+                        let dels = f.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+                        out.push_str(&format!("- {fname} ({status}, +{adds}/-{dels})\n"));
+                    }
+                }
+            }
+        }
+
+        out.push_str("\n--- Body (untrusted remote content) ---\n");
+        if body.trim().is_empty() {
+            out.push_str("(empty)\n");
+        } else {
+            out.push_str(body.trim_end());
+            out.push('\n');
+        }
+
+        if let Some(comments) = comments_json.as_ref().and_then(Value::as_array) {
+            if !comments.is_empty() {
+                out.push_str(&format!(
+                    "\n--- Comments ({}) ---\n",
+                    comments.len().min(15)
+                ));
+                for c in comments.iter().take(15) {
+                    let c_author = sanitize_remote_text(
+                        c.pointer("/user/login")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                        80,
+                    );
+                    let c_body = sanitize_remote_text(
+                        c.get("body").and_then(Value::as_str).unwrap_or(""),
+                        1_500,
+                    );
+                    out.push_str(&format!("@{c_author}: {}\n", c_body.trim()));
+                }
+            }
+        }
+
+        Ok((truncate_output(out.trim_end().to_string()), false))
     }
 
     fn edit(&self, input: &Value) -> Result<(String, bool)> {
@@ -2263,7 +3405,12 @@ impl<'a> ToolExecutor<'a> {
         self.reject_symlink_target(&path)?;
         let rel = display_relative(&self.root, &path);
 
-        let pairs: Vec<(&str, &str)> = if let Some(edits_val) = input.get("edits") {
+        enum ParsedEditBatch<'v> {
+            Exact(Vec<(&'v str, &'v str)>),
+            Hashline(Vec<crate::hashline::HashlineOp>),
+        }
+
+        let batch = if let Some(edits_val) = input.get("edits") {
             let arr = edits_val
                 .as_array()
                 .ok_or_else(|| RuntimeError::Tool("`edits` must be an array".into()))?;
@@ -2275,93 +3422,161 @@ impl<'a> ToolExecutor<'a> {
                     "`edits` exceeds maximum of 128 items per call".into(),
                 ));
             }
-            let mut out = Vec::with_capacity(arr.len());
+            let mut saw_exact = false;
+            let mut saw_hashline = false;
             for (idx, item) in arr.iter().enumerate() {
-                let old = item
-                    .get("old_string")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RuntimeError::Tool(format!("edits[{idx}].old_string must be a string"))
-                    })?;
-                let new = item
-                    .get("new_string")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RuntimeError::Tool(format!("edits[{idx}].new_string must be a string"))
-                    })?;
-                if old.is_empty() {
+                let is_exact = item.get("old_string").is_some_and(|v| !v.is_null());
+                let is_hash = has_hashline_edit_fields(item);
+                if is_exact && is_hash {
                     return Err(RuntimeError::Tool(format!(
-                        "edits[{idx}].old_string must not be empty"
+                        "edits[{idx}] cannot mix old_string and hashline anchor fields"
                     )));
                 }
-                out.push((old, new));
+                saw_exact |= is_exact;
+                saw_hashline |= is_hash;
             }
-            out
+            if saw_exact && saw_hashline {
+                return Err(RuntimeError::Tool(
+                    "`edits` cannot mix old_string replacements with hashline edits in the same call"
+                        .into(),
+                ));
+            }
+            if saw_hashline {
+                let mut ops = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    ops.push(parse_hashline_edit_item(item, Some(idx))?);
+                }
+                ParsedEditBatch::Hashline(ops)
+            } else {
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let old = item
+                        .get("old_string")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RuntimeError::Tool(format!("edits[{idx}].old_string must be a string"))
+                        })?;
+                    let new = item
+                        .get("new_string")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RuntimeError::Tool(format!("edits[{idx}].new_string must be a string"))
+                        })?;
+                    if old.is_empty() {
+                        return Err(RuntimeError::Tool(format!(
+                            "edits[{idx}].old_string must not be empty"
+                        )));
+                    }
+                    out.push((old, new));
+                }
+                ParsedEditBatch::Exact(out)
+            }
+        } else if has_hashline_edit_fields(input) {
+            if input.get("old_string").is_some_and(|v| !v.is_null()) {
+                return Err(RuntimeError::Tool(
+                    "edit cannot mix old_string and hashline anchor fields".into(),
+                ));
+            }
+            ParsedEditBatch::Hashline(vec![parse_hashline_edit_item(input, None)?])
         } else {
             let old = required_str(input, "old_string")?;
             let new = required_str(input, "new_string")?;
             if old.is_empty() {
                 return Err(RuntimeError::Tool("old_string must not be empty".into()));
             }
-            vec![(old, new)]
+            ParsedEditBatch::Exact(vec![(old, new)])
         };
 
         let text = std::fs::read_to_string(&path)?;
-        // Locate every edit against the original text first so any missing,
-        // ambiguous, or overlapping edit fails atomically with zero writes.
-        let mut spans: Vec<(usize, usize, &str, usize)> = Vec::with_capacity(pairs.len());
-        for (idx, &(old, new)) in pairs.iter().enumerate() {
-            let Some(first_pos) = text.find(old) else {
-                return Err(RuntimeError::Tool(format!(
-                    "edit #{}: old_string not found in {rel}",
-                    idx + 1
-                )));
-            };
-            let end_pos = first_pos + old.len();
-            if text[end_pos..].contains(old) {
-                let matches = 1 + text[end_pos..].matches(old).count();
-                return Err(RuntimeError::Tool(format!(
-                    "edit #{}: old_string occurs {matches} times in {rel}; make the match unique",
-                    idx + 1
-                )));
+        match batch {
+            ParsedEditBatch::Hashline(ops) => {
+                let res = crate::hashline::apply_hashline_edits(&text, &ops)?;
+                std::fs::write(&path, res.updated_text.as_bytes())?;
+                let header = if res.applied_ops == 1 {
+                    format!(
+                        "edited {rel} ({} bytes, sha256:{})",
+                        res.updated_text.len(),
+                        sha256_hex(res.updated_text.as_bytes())
+                    )
+                } else {
+                    format!(
+                        "edited {rel} ({} hashline edits, {} bytes, sha256:{})",
+                        res.applied_ops,
+                        res.updated_text.len(),
+                        sha256_hex(res.updated_text.as_bytes())
+                    )
+                };
+                let summary = if res.updated_preview.is_empty() {
+                    header
+                } else {
+                    format!("{header}\n{}", res.updated_preview)
+                };
+                Ok((
+                    self.append_lsp_diagnostics(&path, &rel, &res.updated_text, summary),
+                    false,
+                ))
             }
-            spans.push((first_pos, end_pos, new, idx + 1));
-        }
+            ParsedEditBatch::Exact(pairs) => {
+                // Locate every edit against the original text first so any missing,
+                // ambiguous, or overlapping edit fails atomically with zero writes.
+                let mut spans: Vec<(usize, usize, &str, usize)> = Vec::with_capacity(pairs.len());
+                for (idx, &(old, new)) in pairs.iter().enumerate() {
+                    let Some(first_pos) = text.find(old) else {
+                        return Err(RuntimeError::Tool(format!(
+                            "edit #{}: old_string not found in {rel}",
+                            idx + 1
+                        )));
+                    };
+                    let end_pos = first_pos + old.len();
+                    if text[end_pos..].contains(old) {
+                        let matches = 1 + text[end_pos..].matches(old).count();
+                        return Err(RuntimeError::Tool(format!(
+                            "edit #{}: old_string occurs {matches} times in {rel}; make the match unique",
+                            idx + 1
+                        )));
+                    }
+                    spans.push((first_pos, end_pos, new, idx + 1));
+                }
 
-        spans.sort_by_key(|&(start, end, _, _)| (start, end));
-        for pair in spans.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(RuntimeError::Tool(format!(
-                    "edits #{} and #{} overlap in {rel}; combine overlapping edits into one",
-                    pair[0].3, pair[1].3
-                )));
+                spans.sort_by_key(|&(start, end, _, _)| (start, end));
+                for pair in spans.windows(2) {
+                    if pair[0].1 > pair[1].0 {
+                        return Err(RuntimeError::Tool(format!(
+                            "edits #{} and #{} overlap in {rel}; combine overlapping edits into one",
+                            pair[0].3, pair[1].3
+                        )));
+                    }
+                }
+
+                let mut updated = String::with_capacity(text.len());
+                let mut cursor = 0usize;
+                for &(start, end, replacement, _) in &spans {
+                    updated.push_str(&text[cursor..start]);
+                    updated.push_str(replacement);
+                    cursor = end;
+                }
+                updated.push_str(&text[cursor..]);
+                std::fs::write(&path, updated.as_bytes())?;
+                let summary = if spans.len() == 1 {
+                    format!(
+                        "edited {rel} ({} bytes, sha256:{})",
+                        updated.len(),
+                        sha256_hex(updated.as_bytes())
+                    )
+                } else {
+                    format!(
+                        "edited {rel} ({} replacements, {} bytes, sha256:{})",
+                        spans.len(),
+                        updated.len(),
+                        sha256_hex(updated.as_bytes())
+                    )
+                };
+                Ok((
+                    self.append_lsp_diagnostics(&path, &rel, &updated, summary),
+                    false,
+                ))
             }
         }
-
-        let mut updated = String::with_capacity(text.len());
-        let mut cursor = 0usize;
-        for &(start, end, replacement, _) in &spans {
-            updated.push_str(&text[cursor..start]);
-            updated.push_str(replacement);
-            cursor = end;
-        }
-        updated.push_str(&text[cursor..]);
-        std::fs::write(&path, updated.as_bytes())?;
-        let summary = if spans.len() == 1 {
-            format!(
-                "edited {rel} ({} bytes, sha256:{})",
-                updated.len(),
-                sha256_hex(updated.as_bytes())
-            )
-        } else {
-            format!(
-                "edited {rel} ({} replacements, {} bytes, sha256:{})",
-                spans.len(),
-                updated.len(),
-                sha256_hex(updated.as_bytes())
-            )
-        };
-        Ok((summary, false))
     }
 
     fn bash(&self, input: &Value) -> Result<(String, bool)> {
@@ -3254,6 +4469,678 @@ fn run_webfetch(input: &Value, policy: SsrfPolicy) -> Result<(String, bool)> {
     Err(RuntimeError::Tool("too_many_redirects".into()))
 }
 
+struct ConflictHunk {
+    rel_path: String,
+    start_line: usize,
+    end_line: usize,
+    byte_start: usize,
+    byte_end: usize,
+    ours_label: String,
+    base_label: Option<String>,
+    theirs_label: String,
+    ours_raw: String,
+    base_raw: Option<String>,
+    theirs_raw: String,
+    ends_with_newline: bool,
+    uses_crlf: bool,
+}
+
+fn count_conflict_lines(raw: &str) -> usize {
+    if raw.is_empty() {
+        0
+    } else {
+        raw.lines().count()
+    }
+}
+
+fn parse_conflict_hunks(
+    rel: &str,
+    _path: &Path,
+    text: &str,
+    from_git_index: bool,
+    out: &mut Vec<ConflictHunk>,
+) -> Result<()> {
+    enum State {
+        None,
+        Ours {
+            start_line: usize,
+            byte_start: usize,
+            ours_label: String,
+            ours_start: usize,
+        },
+        Base {
+            start_line: usize,
+            byte_start: usize,
+            ours_label: String,
+            ours_raw: String,
+            base_label: String,
+            base_start: usize,
+        },
+        Theirs {
+            start_line: usize,
+            byte_start: usize,
+            ours_label: String,
+            ours_raw: String,
+            base_label: Option<String>,
+            base_raw: Option<String>,
+            theirs_start: usize,
+        },
+    }
+
+    let mut state = State::None;
+    let mut saw_conflict = false;
+    let mut offset = 0usize;
+    let file_uses_crlf = text.contains("\r\n");
+
+    for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+
+        let uses_crlf = raw_line.ends_with("\r\n");
+        let ends_with_newline = raw_line.ends_with('\n');
+        let stripped = raw_line
+            .strip_suffix("\r\n")
+            .or_else(|| raw_line.strip_suffix('\n'))
+            .unwrap_or(raw_line);
+
+        if let Some(label) = stripped.strip_prefix("<<<<<<<") {
+            if !matches!(state, State::None) {
+                return Err(RuntimeError::Tool(format!(
+                    "nested or malformed conflict marker `<<<<<<<` at {rel}:{line_no}; resolve manually"
+                )));
+            }
+            saw_conflict = true;
+            state = State::Ours {
+                start_line: line_no,
+                byte_start: line_start,
+                ours_label: label.trim().to_string(),
+                ours_start: line_end,
+            };
+        } else if let Some(label) = stripped.strip_prefix("|||||||") {
+            match state {
+                State::Ours {
+                    start_line,
+                    byte_start,
+                    ours_label,
+                    ours_start,
+                } => {
+                    let ours_raw = text[ours_start..line_start].to_string();
+                    state = State::Base {
+                        start_line,
+                        byte_start,
+                        ours_label,
+                        ours_raw,
+                        base_label: label.trim().to_string(),
+                        base_start: line_end,
+                    };
+                }
+                State::Base { .. } | State::Theirs { .. } => {
+                    return Err(RuntimeError::Tool(format!(
+                        "malformed conflict marker `|||||||` at {rel}:{line_no}; resolve manually"
+                    )));
+                }
+                State::None => {}
+            }
+        } else if stripped == "=======" {
+            match state {
+                State::Ours {
+                    start_line,
+                    byte_start,
+                    ours_label,
+                    ours_start,
+                } => {
+                    let ours_raw = text[ours_start..line_start].to_string();
+                    state = State::Theirs {
+                        start_line,
+                        byte_start,
+                        ours_label,
+                        ours_raw,
+                        base_label: None,
+                        base_raw: None,
+                        theirs_start: line_end,
+                    };
+                }
+                State::Base {
+                    start_line,
+                    byte_start,
+                    ours_label,
+                    ours_raw,
+                    base_label,
+                    base_start,
+                } => {
+                    let base_raw = text[base_start..line_start].to_string();
+                    state = State::Theirs {
+                        start_line,
+                        byte_start,
+                        ours_label,
+                        ours_raw,
+                        base_label: Some(base_label),
+                        base_raw: Some(base_raw),
+                        theirs_start: line_end,
+                    };
+                }
+                State::Theirs { .. } => {
+                    return Err(RuntimeError::Tool(format!(
+                        "malformed conflict marker `=======` at {rel}:{line_no}; resolve manually"
+                    )));
+                }
+                State::None => {}
+            }
+        } else if let Some(label) = stripped.strip_prefix(">>>>>>>") {
+            match state {
+                State::Theirs {
+                    start_line,
+                    byte_start,
+                    ours_label,
+                    ours_raw,
+                    base_label,
+                    base_raw,
+                    theirs_start,
+                } => {
+                    let theirs_raw = text[theirs_start..line_start].to_string();
+                    let hunk_uses_crlf = uses_crlf
+                        || file_uses_crlf
+                        || ours_raw.contains("\r\n")
+                        || base_raw.as_deref().is_some_and(|b| b.contains("\r\n"))
+                        || theirs_raw.contains("\r\n");
+                    out.push(ConflictHunk {
+                        rel_path: rel.to_string(),
+                        start_line,
+                        end_line: line_no,
+                        byte_start,
+                        byte_end: line_end,
+                        ours_label,
+                        base_label,
+                        theirs_label: label.trim().to_string(),
+                        ours_raw,
+                        base_raw,
+                        theirs_raw,
+                        ends_with_newline,
+                        uses_crlf: hunk_uses_crlf,
+                    });
+                    state = State::None;
+                }
+                State::Ours { .. } | State::Base { .. } => {
+                    return Err(RuntimeError::Tool(format!(
+                        "malformed conflict marker `>>>>>>>` at {rel}:{line_no}; resolve manually"
+                    )));
+                }
+                State::None => {
+                    if saw_conflict || from_git_index {
+                        return Err(RuntimeError::Tool(format!(
+                            "stray conflict marker `>>>>>>>` at {rel}:{line_no}; resolve manually"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    if !matches!(state, State::None) {
+        return Err(RuntimeError::Tool(format!(
+            "unclosed conflict marker in {rel}; resolve manually"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_github_api_base(raw: &str) -> Result<String> {
+    let candidate = raw.trim().trim_end_matches('/');
+    let (is_http, rest) = if let Some(rest) = candidate.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = candidate.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(RuntimeError::Tool(
+            "invalid MORPHEUS_GITHUB_API URL: expected https:// (or http:// for loopback only)"
+                .into(),
+        ));
+    };
+    if candidate
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@' | '\\'))
+    {
+        return Err(RuntimeError::Tool(
+            "invalid MORPHEUS_GITHUB_API URL: forbidden characters (whitespace, control, '?', '#', '@', or '\\')"
+                .into(),
+        ));
+    }
+    let (authority, path_rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        return Err(RuntimeError::Tool(
+            "invalid MORPHEUS_GITHUB_API URL: missing host".into(),
+        ));
+    }
+    if path_rest.split('/').any(|seg| seg == "..") {
+        return Err(RuntimeError::Tool(
+            "invalid MORPHEUS_GITHUB_API URL: path traversal segment '..' is not allowed".into(),
+        ));
+    }
+    let host = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return Err(RuntimeError::Tool(
+                "invalid MORPHEUS_GITHUB_API URL: unclosed IPv6 literal".into(),
+            ));
+        };
+        let after = &authority[close + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err(RuntimeError::Tool(
+                    "invalid MORPHEUS_GITHUB_API URL: invalid authority after IPv6 literal".into(),
+                ));
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(RuntimeError::Tool(
+                    "invalid MORPHEUS_GITHUB_API URL: invalid port".into(),
+                ));
+            }
+        }
+        &authority[..=close]
+    } else {
+        let mut parts = authority.split(':');
+        let host_part = parts.next().unwrap_or("");
+        if let Some(port) = parts.next() {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || parts.next().is_some()
+            {
+                return Err(RuntimeError::Tool(
+                    "invalid MORPHEUS_GITHUB_API URL: invalid host:port authority".into(),
+                ));
+            }
+        }
+        if host_part.is_empty() {
+            return Err(RuntimeError::Tool(
+                "invalid MORPHEUS_GITHUB_API URL: empty host".into(),
+            ));
+        }
+        host_part
+    };
+    if is_http {
+        let is_loopback =
+            host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+        if !is_loopback {
+            return Err(RuntimeError::Tool(
+                "refusing cleartext http:// MORPHEUS_GITHUB_API for non-loopback host; use https://"
+                    .into(),
+            ));
+        }
+    }
+    Ok(candidate.to_string())
+}
+
+fn resolve_github_origin_repo(workspace_root: &Path) -> Option<String> {
+    const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
+    const MAX_GIT_PTR_BYTES: u64 = 8192;
+    let canonical_ws = std::fs::canonicalize(workspace_root).ok()?;
+    let git_path = workspace_root.join(".git");
+    let git_meta = std::fs::symlink_metadata(&git_path).ok()?;
+    if git_meta.file_type().is_symlink() {
+        return None;
+    }
+
+    let validate_regular_config = |path: &Path, require_in_ws: bool| -> Option<PathBuf> {
+        let cfg_meta = std::fs::symlink_metadata(path).ok()?;
+        if cfg_meta.file_type().is_symlink()
+            || !cfg_meta.file_type().is_file()
+            || cfg_meta.len() > MAX_GIT_CONFIG_BYTES
+        {
+            return None;
+        }
+        let canonical_cfg = std::fs::canonicalize(path).ok()?;
+        if require_in_ws && !canonical_cfg.starts_with(&canonical_ws) {
+            return None;
+        }
+        Some(canonical_cfg)
+    };
+
+    let config_path = if git_meta.file_type().is_dir() {
+        validate_regular_config(&git_path.join("config"), true)?
+    } else if git_meta.file_type().is_file() {
+        if git_meta.len() > MAX_GIT_PTR_BYTES {
+            return None;
+        }
+        let content = std::fs::read_to_string(&git_path).ok()?;
+        let gitdir = content
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if gitdir.is_empty() || gitdir.chars().any(|c| c == '\0' || c.is_control()) {
+            return None;
+        }
+        let candidate = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            workspace_root.join(gitdir)
+        };
+        let resolved = std::fs::canonicalize(&candidate).ok()?;
+        if !resolved.is_dir() {
+            return None;
+        }
+        let head_meta = std::fs::symlink_metadata(resolved.join("HEAD")).ok()?;
+        if head_meta.file_type().is_symlink() || !head_meta.file_type().is_file() {
+            return None;
+        }
+        let in_workspace = resolved.starts_with(&canonical_ws);
+        let canonical_dot_git = std::fs::canonicalize(&git_path).ok()?;
+        let is_linked_worktree = (|| -> Option<bool> {
+            let backlink_path = resolved.join("gitdir");
+            let bl_meta = std::fs::symlink_metadata(&backlink_path).ok()?;
+            if bl_meta.file_type().is_symlink()
+                || !bl_meta.file_type().is_file()
+                || bl_meta.len() > MAX_GIT_PTR_BYTES
+            {
+                return Some(false);
+            }
+            let bl_text = std::fs::read_to_string(&backlink_path).ok()?;
+            let bl_target = bl_text.lines().next()?.trim();
+            if bl_target.is_empty() || bl_target.chars().any(|c| c == '\0' || c.is_control()) {
+                return Some(false);
+            }
+            let bl_candidate = if Path::new(bl_target).is_absolute() {
+                PathBuf::from(bl_target)
+            } else {
+                resolved.join(bl_target)
+            };
+            let bl_resolved = std::fs::canonicalize(&bl_candidate).ok()?;
+            Some(bl_resolved == canonical_dot_git)
+        })()
+        .unwrap_or(false);
+
+        if !in_workspace && !is_linked_worktree {
+            return None;
+        }
+
+        let require_in_ws = in_workspace || !is_linked_worktree;
+        let direct_config = resolved.join("config");
+        match std::fs::symlink_metadata(&direct_config) {
+            Ok(_) => validate_regular_config(&direct_config, require_in_ws)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let commondir_path = resolved.join("commondir");
+                let cd_meta = std::fs::symlink_metadata(&commondir_path).ok()?;
+                if cd_meta.file_type().is_symlink()
+                    || !cd_meta.file_type().is_file()
+                    || cd_meta.len() > MAX_GIT_PTR_BYTES
+                {
+                    return None;
+                }
+                let cd_text = std::fs::read_to_string(&commondir_path).ok()?;
+                let cd_target = cd_text.lines().next()?.trim();
+                if cd_target.is_empty() || cd_target.chars().any(|c| c == '\0' || c.is_control()) {
+                    return None;
+                }
+                let cd_candidate = if Path::new(cd_target).is_absolute() {
+                    PathBuf::from(cd_target)
+                } else {
+                    resolved.join(cd_target)
+                };
+                let cd_resolved = std::fs::canonicalize(&cd_candidate).ok()?;
+                if !cd_resolved.is_dir() {
+                    return None;
+                }
+                if in_workspace {
+                    if !cd_resolved.starts_with(&canonical_ws) {
+                        return None;
+                    }
+                } else {
+                    let wt_parent_dir = cd_resolved.join("worktrees");
+                    let wt_meta = std::fs::symlink_metadata(&wt_parent_dir).ok()?;
+                    if wt_meta.file_type().is_symlink() || !wt_meta.file_type().is_dir() {
+                        return None;
+                    }
+                    let canon_wt_parent = std::fs::canonicalize(&wt_parent_dir).ok()?;
+                    if resolved.parent() != Some(canon_wt_parent.as_path()) {
+                        return None;
+                    }
+                }
+                validate_regular_config(&cd_resolved.join("config"), require_in_ws)?
+            }
+            Err(_) => return None,
+        }
+    } else {
+        return None;
+    };
+    let text = std::fs::read_to_string(&config_path).ok()?;
+    let mut in_origin = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_origin = line == "[remote \"origin\"]";
+            continue;
+        }
+        if in_origin {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    if let Some(repo) = parse_github_repo_from_url(value.trim()) {
+                        return Some(repo);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_github_repo_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let trimmed = rest.trim_end_matches('/').trim_end_matches(".git");
+    crate::issues::valid_repo(trimmed).then(|| trimmed.to_string())
+}
+
+fn github_http_agent() -> ureq::Agent {
+    let timeout = Duration::from_secs(10);
+    crate::http::hardened_agent_config()
+        .timeout_connect(Some(timeout))
+        .timeout_per_read(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
+        .into()
+}
+
+fn scrub_secret_token(msg: &str, token: Option<&str>) -> String {
+    let Some(raw_tok) = token else {
+        return msg.to_string();
+    };
+    if raw_tok.is_empty() || msg.is_empty() {
+        return msg.to_string();
+    }
+    let mut cleaned = msg.replace(raw_tok, "[REDACTED]");
+    let trimmed = raw_tok.trim();
+    if !trimmed.is_empty() && trimmed != raw_tok {
+        cleaned = cleaned.replace(trimmed, "[REDACTED]");
+    }
+    if let Ok(escaped) = serde_json::to_string(raw_tok) {
+        let inner = escaped
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&escaped);
+        if !inner.is_empty() && inner != raw_tok && inner != trimmed {
+            cleaned = cleaned.replace(inner, "[REDACTED]");
+        }
+    }
+    if !trimmed.is_empty() && trimmed != raw_tok {
+        if let Ok(escaped) = serde_json::to_string(trimmed) {
+            let inner = escaped
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&escaped);
+            if !inner.is_empty() && inner != raw_tok && inner != trimmed {
+                cleaned = cleaned.replace(inner, "[REDACTED]");
+            }
+        }
+    }
+    cleaned
+}
+
+fn github_get_json(agent: &ureq::Agent, url: &str, token: Option<&str>) -> Result<Value> {
+    let mut req = agent
+        .get(url)
+        .header("User-Agent", "morpheus-runtime")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
+    }
+    let response = crate::http::call_ureq(req).map_err(|err| {
+        let raw_msg = match err {
+            crate::http::SafeUreqError::Status(code, resp) => {
+                let bytes = read_webfetch_body(*resp).unwrap_or_default();
+                let scrubbed_body = scrub_secret_token(&String::from_utf8_lossy(&bytes), token);
+                let preview = sanitize_remote_text(&scrubbed_body, 300);
+                format!("GitHub API HTTP {code} for {url}: {preview}")
+            }
+            crate::http::SafeUreqError::Transport(e) => {
+                format!("GitHub API transport error for {url}: {e}")
+            }
+            crate::http::SafeUreqError::MalformedResponse(reason) => {
+                format!("GitHub API malformed response for {url}: {reason}")
+            }
+        };
+        RuntimeError::Tool(scrub_secret_token(&raw_msg, token))
+    })?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let location = crate::http::response_header(&response, "location")
+            .map(|loc| {
+                let scrubbed = scrub_secret_token(loc, token);
+                sanitize_remote_text(&scrubbed, 300)
+            })
+            .filter(|loc| !loc.is_empty());
+        let loc_suffix = location
+            .map(|loc| format!(" (Location: {loc})"))
+            .unwrap_or_default();
+        let body_bytes = read_webfetch_body(response).unwrap_or_default();
+        let scrubbed_body = scrub_secret_token(&String::from_utf8_lossy(&body_bytes), token);
+        let body_preview = sanitize_remote_text(&scrubbed_body, 300);
+        let msg = if body_preview.trim().is_empty() {
+            format!("GitHub API HTTP {status} for {url}{loc_suffix}")
+        } else {
+            format!("GitHub API HTTP {status} for {url}{loc_suffix}: {body_preview}")
+        };
+        return Err(RuntimeError::Tool(scrub_secret_token(&msg, token)));
+    }
+    let bytes = read_webfetch_body(response).map_err(|e| {
+        RuntimeError::Tool(scrub_secret_token(
+            &format!("failed reading GitHub API response: {e}"),
+            token,
+        ))
+    })?;
+    if bytes.len() > MAX_WEBFETCH_BYTES {
+        return Err(RuntimeError::Tool(scrub_secret_token(
+            &format!("GitHub API response for {url} exceeded {MAX_WEBFETCH_BYTES} bytes"),
+            token,
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        RuntimeError::Tool(scrub_secret_token(
+            &format!("invalid JSON from GitHub API: {e}"),
+            token,
+        ))
+    })
+}
+
+fn consume_string_terminated_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(next) = chars.next() {
+        if next == '\x07' || next == '\u{009c}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek() == Some(&'\\') {
+            let _ = chars.next();
+            break;
+        }
+    }
+}
+
+fn sanitize_remote_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Strip ANSI CSI, OSC, DCS/SOS/PM/APC, nF, and 2-byte ESC sequences.
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    consume_string_terminated_escape(&mut chars);
+                }
+                Some(next) if (' '..='/').contains(&next) => {
+                    // nF sequence: intermediate bytes 0x20..=0x2F followed by final byte 0x30..=0x7E.
+                    while let Some(&b) = chars.peek() {
+                        if (' '..='/').contains(&b) {
+                            let _ = chars.next();
+                        } else {
+                            if ('0'..='~').contains(&b) {
+                                let _ = chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('0'..='~').contains(&next) => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\u{009b}' {
+            // 8-bit CSI
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(
+            c,
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+        ) {
+            // 8-bit OSC / DCS / SOS / PM / APC
+            consume_string_terminated_escape(&mut chars);
+            continue;
+        }
+        if matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        ) {
+            continue;
+        }
+        if c == '\r' {
+            continue;
+        }
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max_bytes {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 fn webfetch_for_test(input: &Value, allow_private: bool) -> Result<(String, bool)> {
     let policy = if allow_private {
@@ -3696,6 +5583,176 @@ fn optional_u64(input: &Value, key: &str) -> Result<Option<u64>> {
         Some(value) => value.as_u64().map(Some).ok_or_else(|| {
             RuntimeError::Tool(format!("argument {key:?} must be a non-negative integer"))
         }),
+    }
+}
+
+fn optional_bool(input: &Value, key: &str) -> Result<Option<bool>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(RuntimeError::Tool(format!(
+            "argument {key:?} must be a boolean"
+        ))),
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else {
+        format!("{:.1} GiB", b / GIB)
+    }
+}
+
+fn has_hashline_edit_fields(item: &Value) -> bool {
+    ["anchor", "end_anchor", "op", "after", "before"]
+        .iter()
+        .any(|k| item.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn parse_hashline_edit_item(
+    item: &Value,
+    batch_idx: Option<usize>,
+) -> Result<crate::hashline::HashlineOp> {
+    let prefix = match batch_idx {
+        Some(idx) => format!("edits[{idx}]"),
+        None => "edit".to_string(),
+    };
+    let after = optional_str(item, "after")?;
+    let before = optional_str(item, "before")?;
+    let anchor = optional_str(item, "anchor")?;
+    let end_anchor = optional_str(item, "end_anchor")?;
+    let op = optional_str(item, "op")?;
+    let content = match (
+        optional_str(item, "content")?,
+        optional_str(item, "new_string")?,
+    ) {
+        (Some(c), _) => Some(c),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
+
+    if after.is_some() && before.is_some() {
+        return Err(RuntimeError::Tool(format!(
+            "{prefix}: cannot specify both `after` and `before`"
+        )));
+    }
+    if let Some(after_raw) = after {
+        if anchor.is_some() || end_anchor.is_some() {
+            return Err(RuntimeError::Tool(format!(
+                "{prefix}: `after` cannot be combined with `anchor` or `end_anchor`"
+            )));
+        }
+        if op.is_some_and(|o| o != "insert_after") {
+            return Err(RuntimeError::Tool(format!(
+                "{prefix}: `after` conflicts with op={:?}",
+                op.unwrap_or_default()
+            )));
+        }
+        let body = content.ok_or_else(|| {
+            RuntimeError::Tool(format!(
+                "{prefix}: `after` requires `content` (or `new_string`)"
+            ))
+        })?;
+        return Ok(crate::hashline::HashlineOp::InsertAfter {
+            anchor: crate::hashline::parse_anchor(after_raw)?,
+            content: body.to_string(),
+        });
+    }
+    if let Some(before_raw) = before {
+        if anchor.is_some() || end_anchor.is_some() {
+            return Err(RuntimeError::Tool(format!(
+                "{prefix}: `before` cannot be combined with `anchor` or `end_anchor`"
+            )));
+        }
+        if op.is_some_and(|o| o != "insert_before") {
+            return Err(RuntimeError::Tool(format!(
+                "{prefix}: `before` conflicts with op={:?}",
+                op.unwrap_or_default()
+            )));
+        }
+        let body = content.ok_or_else(|| {
+            RuntimeError::Tool(format!(
+                "{prefix}: `before` requires `content` (or `new_string`)"
+            ))
+        })?;
+        return Ok(crate::hashline::HashlineOp::InsertBefore {
+            anchor: crate::hashline::parse_anchor(before_raw)?,
+            content: body.to_string(),
+        });
+    }
+
+    let start_raw = anchor.ok_or_else(|| {
+        RuntimeError::Tool(format!(
+            "{prefix}: missing `anchor` (or `after`/`before`) for hashline edit"
+        ))
+    })?;
+    let start = crate::hashline::parse_anchor(start_raw)?;
+    match op.unwrap_or("replace") {
+        "replace" => {
+            let end = end_anchor
+                .map(crate::hashline::parse_anchor)
+                .transpose()?;
+            let body = content.ok_or_else(|| {
+                RuntimeError::Tool(format!(
+                    "{prefix}: replace requires `content` (or `new_string`)"
+                ))
+            })?;
+            Ok(crate::hashline::HashlineOp::Replace {
+                start,
+                end,
+                content: body.to_string(),
+            })
+        }
+        "insert_after" => {
+            if end_anchor.is_some() {
+                return Err(RuntimeError::Tool(format!(
+                    "{prefix}: insert_after does not accept `end_anchor`"
+                )));
+            }
+            let body = content.ok_or_else(|| {
+                RuntimeError::Tool(format!(
+                    "{prefix}: insert_after requires `content` (or `new_string`)"
+                ))
+            })?;
+            Ok(crate::hashline::HashlineOp::InsertAfter {
+                anchor: start,
+                content: body.to_string(),
+            })
+        }
+        "insert_before" => {
+            if end_anchor.is_some() {
+                return Err(RuntimeError::Tool(format!(
+                    "{prefix}: insert_before does not accept `end_anchor`"
+                )));
+            }
+            let body = content.ok_or_else(|| {
+                RuntimeError::Tool(format!(
+                    "{prefix}: insert_before requires `content` (or `new_string`)"
+                ))
+            })?;
+            Ok(crate::hashline::HashlineOp::InsertBefore {
+                anchor: start,
+                content: body.to_string(),
+            })
+        }
+        "delete" => {
+            let end = end_anchor
+                .map(crate::hashline::parse_anchor)
+                .transpose()?;
+            Ok(crate::hashline::HashlineOp::Delete { start, end })
+        }
+        other => Err(RuntimeError::Tool(format!(
+            "{prefix}: unsupported op {other:?} (expected replace, insert_after, insert_before, or delete)"
+        ))),
     }
 }
 
@@ -7535,6 +9592,1525 @@ echo '{"status":"ok","output":"steered"}'
         assert!(
             dead,
             "dispatch background child (pid {bg_pid}) survived as orphan"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_directory_lists_sorted_respects_gitignore_and_symlink_containment() {
+        let dir = crate::test_support::temp_dir("read-dir-smart");
+        let outside = crate::test_support::temp_dir("read-dir-outside");
+        std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+        std::fs::write(dir.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        std::fs::create_dir_all(dir.join("beta_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("alpha_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("z_file.txt"), "hello").unwrap();
+        std::fs::write(dir.join("a_file.rs"), "x".repeat(2048)).unwrap();
+        std::fs::write(dir.join("skip.log"), "ignored").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("escape_link.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(dir.join("z_file.txt"), dir.join("local_link.txt")).unwrap();
+        }
+
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+        let file_mask = toolset_mask(&["file".to_string()]).unwrap();
+        let tools = active_tools(
+            grant(file_mask, 4),
+            axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
+        );
+        let exec = ToolExecutor::new(&dir, &memory, tools);
+
+        let res = exec.execute(&ToolCall::new("r1", "read", json!({"path": "."})));
+        assert!(!res.is_error, "{}", res.content);
+        let lines: Vec<&str> = res.content.lines().collect();
+        // Directories come first, sorted, with trailing `/`; ignored/target/escape symlink omitted.
+        assert_eq!(lines[0], "alpha_dir/");
+        assert_eq!(lines[1], "beta_dir/");
+        assert!(!res.content.contains("target/"));
+        assert!(!res.content.contains("ignored_dir/"));
+        assert!(!res.content.contains("skip.log"));
+        assert!(!res.content.contains("escape_link.txt"));
+        assert!(res.content.contains("a_file.rs (2.0 KiB)"));
+        assert!(res.content.contains("z_file.txt (5 B)"));
+        #[cfg(unix)]
+        assert!(res.content.contains("local_link.txt (5 B)"));
+
+        // Optional start_line / end_line slicing works on directory listings.
+        let sliced = exec.execute(&ToolCall::new(
+            "r2",
+            "read",
+            json!({"path": ".", "start_line": 2, "end_line": 3}),
+        ));
+        assert!(!sliced.is_error);
+        assert_eq!(sliced.content.lines().count(), 2);
+        assert_eq!(sliced.content.lines().next().unwrap(), "beta_dir/");
+
+        // Cap at 200 entries with omission footer.
+        let big_dir = dir.join("many");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        for i in 0..215 {
+            std::fs::write(big_dir.join(format!("f_{i:03}.txt")), "x").unwrap();
+        }
+        let capped = exec.execute(&ToolCall::new("r3", "read", json!({"path": "many"})));
+        assert!(!capped.is_error);
+        assert!(capped.content.contains("... (15 more entries omitted)"));
+        assert_eq!(capped.content.lines().count(), 201);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn read_and_edit_hashline_single_batch_shorthand_and_rejects_mixed_batch() {
+        let dir = crate::test_support::temp_dir("hashline-tools");
+        let file = dir.join("demo.rs");
+        std::fs::write(&file, "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
+
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+        let file_mask = toolset_mask(&["file".to_string()]).unwrap();
+        let tools = active_tools(
+            grant(file_mask, 4),
+            axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
+        );
+        let exec = ToolExecutor::new(&dir, &memory, tools.clone());
+
+        // Default read stays raw for backwards compatibility.
+        let raw = exec.execute(&ToolCall::new("r1", "read", json!({"path": "demo.rs"})));
+        assert!(!raw.is_error);
+        assert_eq!(raw.content, "fn one() {}\nfn two() {}\nfn three() {}\n");
+
+        // Per-call hashlines=true emits LINE#HASH| prefixes.
+        let hashed = exec.execute(&ToolCall::new(
+            "r2",
+            "read",
+            json!({"path": "demo.rs", "hashlines": true}),
+        ));
+        assert!(!hashed.is_error);
+        let h1 = crate::hashline::line_hash_str("fn one() {}");
+        let h2 = crate::hashline::line_hash_str("fn two() {}");
+        let h3 = crate::hashline::line_hash_str("fn three() {}");
+        assert_eq!(
+            hashed.content,
+            format!("1#{h1}|fn one() {{}}\n2#{h2}|fn two() {{}}\n3#{h3}|fn three() {{}}")
+        );
+
+        // Reject mixing old_string and hashline in the same edits batch without touching file.
+        let mixed = exec.execute(&ToolCall::new(
+            "e_bad",
+            "edit",
+            json!({
+                "path": "demo.rs",
+                "edits": [
+                    {"old_string": "fn one() {}", "new_string": "fn ONE() {}"},
+                    {"anchor": format!("2#{h2}"), "content": "fn TWO() {}"}
+                ]
+            }),
+        ));
+        assert!(mixed.is_error);
+        assert!(mixed.content.contains("cannot mix"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn one() {}\nfn two() {}\nfn three() {}\n"
+        );
+
+        // Batch hashline edit with shorthand `before`, `replace`, and `after`.
+        let batch = exec.execute(&ToolCall::new(
+            "e_ok",
+            "edit",
+            json!({
+                "path": "demo.rs",
+                "edits": [
+                    {"before": format!("1#{h1}"), "content": "// header"},
+                    {"anchor": format!("2#{h2}"), "content": "fn two_updated() {}"},
+                    {"after": format!("3#{h3}"), "content": "// footer"}
+                ]
+            }),
+        ));
+        assert!(!batch.is_error, "{}", batch.content);
+        assert!(batch.content.contains("3 hashline edits"));
+        assert!(batch.content.contains("fn two_updated() {}"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "// header\nfn one() {}\nfn two_updated() {}\nfn three() {}\n// footer\n"
+        );
+
+        // Executor with_hashlines(true) defaults read to hashlines.
+        let exec_hash = ToolExecutor::new(&dir, &memory, tools).with_hashlines(true);
+        let default_hash = exec_hash.execute(&ToolCall::new(
+            "r3",
+            "read",
+            json!({"path": "demo.rs", "start_line": 1, "end_line": 1}),
+        ));
+        assert!(!default_hash.is_error);
+        let h_hdr = crate::hashline::line_hash_str("// header");
+        assert_eq!(default_hash.content, format!("1#{h_hdr}|// header"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_regex_case_insensitive_invalid_context_hunks_and_zero_read_hashline_edit() {
+        let dir = crate::test_support::temp_dir("search-regex-hashline");
+        let file = dir.join("lib.rs");
+        std::fs::write(
+            &file,
+            "line1\nfn Alpha_Handler(x: i32) -> i32 {\n    x + 1\n}\nspacer1\nspacer2\nspacer3\nfn beta_handler() {}\nend\n",
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+        let file_mask = toolset_mask(&["file".to_string()]).unwrap();
+        let tools = active_tools(
+            grant(file_mask, 4),
+            axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
+        );
+        let exec = ToolExecutor::new(&dir, &memory, tools);
+
+        // Invalid regex returns a clean tool error.
+        let bad = exec.execute(&ToolCall::new(
+            "s_bad",
+            "search",
+            json!({"pattern": "(unclosed", "regex": true}),
+        ));
+        assert!(bad.is_error);
+        assert!(bad.content.contains("invalid regex"));
+
+        // Case-insensitive regex + context=1 produces merged hunks separated by `--`.
+        let ctx = exec.execute(&ToolCall::new(
+            "s_ctx",
+            "search",
+            json!({
+                "pattern": r"^fn\s+[a-z]+_handler\(",
+                "regex": true,
+                "case_insensitive": true,
+                "context": 1
+            }),
+        ));
+        assert!(!ctx.is_error, "{}", ctx.content);
+        let lines: Vec<&str> = ctx.content.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "lib.rs-1-line1",
+                "lib.rs:2:fn Alpha_Handler(x: i32) -> i32 {",
+                "lib.rs-3-    x + 1",
+                "--",
+                "lib.rs-7-spacer3",
+                "lib.rs:8:fn beta_handler() {}",
+                "lib.rs-9-end",
+            ]
+        );
+
+        // Zero-read search(hashlines: true) -> edit(anchor: ...) round trip.
+        let sh = exec.execute(&ToolCall::new(
+            "s_hash",
+            "search",
+            json!({
+                "pattern": r"fn beta_handler\(\)",
+                "regex": true,
+                "hashlines": true
+            }),
+        ));
+        assert!(!sh.is_error, "{}", sh.content);
+        let expected_h = crate::hashline::line_hash_str("fn beta_handler() {}");
+        assert_eq!(
+            sh.content,
+            format!("lib.rs:8#{expected_h}|fn beta_handler() {{}}")
+        );
+
+        // Extract `8#HH` directly from the search line and edit without calling `read`.
+        let anchor = sh
+            .content
+            .strip_prefix("lib.rs:")
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap();
+        let edited = exec.execute(&ToolCall::new(
+            "e_direct",
+            "edit",
+            json!({
+                "path": "lib.rs",
+                "anchor": anchor,
+                "content": "fn beta_handler_v2() {}"
+            }),
+        ));
+        assert!(!edited.is_error, "{}", edited.content);
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert!(updated.contains("fn beta_handler_v2() {}"));
+        assert!(!updated.contains("fn beta_handler() {}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_virtual_uri_lists_inspects_and_resolves_atomically() {
+        let dir = crate::test_support::temp_dir("virtual-uri-conflict");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool(), write_tool()]);
+
+        // Empty workspace -> clean message.
+        let empty = exec.execute(&ToolCall::new("c0", "read", json!({"path": "conflict://"})));
+        assert!(!empty.is_error);
+        assert_eq!(empty.content, "No merge conflicts found.");
+
+        // Write a 2-way conflict and a diff3 3-way conflict.
+        let f1 = dir.join("a.txt");
+        std::fs::write(
+            &f1,
+            "top\n<<<<<<< HEAD\nours_a\n=======\ntheirs_a\n>>>>>>> feature\nbottom\n",
+        )
+        .unwrap();
+        let f2 = dir.join("b.txt");
+        std::fs::write(
+            &f2,
+            "head\n<<<<<<< HEAD\nours_b\n||||||| base\nbase_b\n=======\ntheirs_b\n>>>>>>> feat\ntail\n",
+        )
+        .unwrap();
+
+        let list = exec.execute(&ToolCall::new("c1", "read", json!({"path": "conflict://"})));
+        assert!(!list.is_error, "{}", list.content);
+        assert!(list.content.contains("conflict://1  a.txt:2-6"));
+        assert!(list.content.contains("conflict://2  b.txt:2-8"));
+
+        // Inspect conflict://2 (diff3) shows @ours, @base, @theirs.
+        let inspect2 = exec.execute(&ToolCall::new(
+            "c2",
+            "read",
+            json!({"path": "conflict://2"}),
+        ));
+        assert!(!inspect2.is_error, "{}", inspect2.content);
+        assert!(inspect2.content.contains("@ours"));
+        assert!(inspect2.content.contains("ours_b"));
+        assert!(inspect2.content.contains("@base"));
+        assert!(inspect2.content.contains("base_b"));
+        assert!(inspect2.content.contains("@theirs"));
+        assert!(inspect2.content.contains("theirs_b"));
+
+        // @base on 2-way conflict://1 fails cleanly.
+        let bad_base = exec.execute(&ToolCall::new(
+            "c3",
+            "write",
+            json!({"path": "conflict://1", "content": "@base"}),
+        ));
+        assert!(bad_base.is_error);
+        assert!(bad_base.content.contains("no diff3 @base"));
+
+        // Resolve conflict://2 using @base.
+        let res_base = exec.execute(&ToolCall::new(
+            "c4",
+            "write",
+            json!({"path": "conflict://2", "content": "@base"}),
+        ));
+        assert!(!res_base.is_error, "{}", res_base.content);
+        assert_eq!(
+            std::fs::read_to_string(&f2).unwrap(),
+            "head\nbase_b\ntail\n"
+        );
+
+        // Resolve remaining conflict://1 using custom merged text.
+        let res_custom = exec.execute(&ToolCall::new(
+            "c5",
+            "write",
+            json!({"path": "conflict://1", "content": "merged_a"}),
+        ));
+        assert!(!res_custom.is_error, "{}", res_custom.content);
+        assert_eq!(
+            std::fs::read_to_string(&f1).unwrap(),
+            "top\nmerged_a\nbottom\n"
+        );
+
+        // Also test @ours and @theirs.
+        std::fs::write(&f1, "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch\n").unwrap();
+        let res_ours = exec.execute(&ToolCall::new(
+            "c6",
+            "write",
+            json!({"path": "conflict://1", "content": "@ours"}),
+        ));
+        assert!(!res_ours.is_error, "{}", res_ours.content);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "left\n");
+
+        std::fs::write(&f1, "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch\n").unwrap();
+        let res_theirs = exec.execute(&ToolCall::new(
+            "c7",
+            "write",
+            json!({"path": "conflict://1", "content": "@theirs"}),
+        ));
+        assert!(!res_theirs.is_error, "{}", res_theirs.content);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "right\n");
+
+        let done = exec.execute(&ToolCall::new("c8", "read", json!({"path": "conflict://"})));
+        assert_eq!(done.content, "No merge conflicts found.");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_and_pr_virtual_uris_enforce_remote_gate_and_fetch_mock_github() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::temp_dir("virtual-uri-github");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/morpheus-demo.git\n",
+        )
+        .unwrap();
+        let memory = MemoryStore::open(&dir).unwrap();
+
+        // 1) Refused cleanly when allow_remote is false (default).
+        let exec_local = ToolExecutor::new(&dir, &memory, vec![read_tool()]);
+        let refused_issue =
+            exec_local.execute(&ToolCall::new("g0", "read", json!({"path": "issue://42"})));
+        assert!(refused_issue.is_error);
+        assert!(refused_issue.content.contains("remote"));
+        let refused_pr =
+            exec_local.execute(&ToolCall::new("g1", "read", json!({"path": "pr://7"})));
+        assert!(refused_pr.is_error);
+        assert!(refused_pr.content.contains("remote"));
+
+        // 2) Mock HTTP GitHub API server for issue:// and pr://.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path == "/repos/other/repo/issues/42" {
+                    r#"{"title":"Crash on \u001b[31mstartup\u001b[0m","state":"open","user":{"login":"alice"},"labels":[{"name":"bug"}],"body":"Stack trace here"}"#
+                } else if path.starts_with("/repos/other/repo/issues/42/comments") {
+                    r#"[{"user":{"login":"bob"},"body":"Reproduced locally"}]"#
+                } else if path == "/repos/acme/morpheus-demo/pulls/7" {
+                    r#"{"title":"Add virtual URIs","state":"open","draft":false,"merged":false,"user":{"login":"carol"},"labels":[{"name":"enhancement"}],"head":{"ref":"feat/uris"},"base":{"ref":"main"},"body":"Zero schema tax."}"#
+                } else if path.starts_with("/repos/acme/morpheus-demo/issues/7/comments") {
+                    r#"[{"user":{"login":"dave"},"body":"LGTM"}]"#
+                } else if path.starts_with("/repos/acme/morpheus-demo/pulls/7/files") {
+                    r#"[{"filename":"src/tools.rs","status":"modified","additions":40,"deletions":2}]"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let prev_api = std::env::var_os("MORPHEUS_GITHUB_API");
+        unsafe {
+            std::env::set_var("MORPHEUS_GITHUB_API", format!("http://{addr}"));
+        }
+
+        let exec_remote =
+            ToolExecutor::new(&dir, &memory, vec![read_tool()]).with_allow_remote(true);
+
+        let issue_out = exec_remote.execute(&ToolCall::new(
+            "g2",
+            "read",
+            json!({"path": "issue://other/repo#42"}),
+        ));
+        assert!(!issue_out.is_error, "{}", issue_out.content);
+        assert!(issue_out
+            .content
+            .contains("[Issue other/repo#42] Crash on startup"));
+        assert!(!issue_out.content.contains("\x1b[31m"));
+        assert!(issue_out.content.contains("@alice"));
+        assert!(issue_out.content.contains("bug"));
+        assert!(issue_out.content.contains("@bob: Reproduced locally"));
+
+        let pr_out = exec_remote.execute(&ToolCall::new("g3", "read", json!({"path": "pr://7"})));
+        assert!(!pr_out.is_error, "{}", pr_out.content);
+        assert!(pr_out
+            .content
+            .contains("[PR acme/morpheus-demo#7] Add virtual URIs"));
+        assert!(pr_out.content.contains("Branch: feat/uris -> main"));
+        assert!(pr_out.content.contains("src/tools.rs (modified, +40/-2)"));
+        assert!(pr_out.content.contains("@dave: LGTM"));
+
+        unsafe {
+            match prev_api {
+                Some(v) => std::env::set_var("MORPHEUS_GITHUB_API", v),
+                None => std::env::remove_var("MORPHEUS_GITHUB_API"),
+            }
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_strips_numbered_provider_secret_sibling_env() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::temp_dir("bash-strip-sibling-key");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let prev = std::env::var_os("OPENAI_API_KEY_1");
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY_1", "sk-sibling-secret-do-not-leak");
+        }
+        let exec = ToolExecutor::new(&dir, &memory, vec![bash_tool()]);
+        let out = exec.execute(&ToolCall::new(
+            "b1",
+            "bash",
+            json!({"command": "printf 'VAL=%s' \"${OPENAI_API_KEY_1:-unset}\""}),
+        ));
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("OPENAI_API_KEY_1", v),
+                None => std::env::remove_var("OPENAI_API_KEY_1"),
+            }
+        }
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("VAL=unset"),
+            "bash must strip OPENAI_API_KEY_1, got: {}",
+            out.content
+        );
+        assert!(!out.content.contains("sk-sibling-secret-do-not-leak"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_conflicts_uses_git_relative_when_rooted_in_subdirectory() {
+        let repo = crate::test_support::temp_dir("conflict-git-subdir");
+        let subdir = repo.join("packages/sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git command")
+        };
+
+        assert!(run_git(&["init", "-b", "main"]).status.success());
+        std::fs::write(subdir.join("app.txt"), "base\n").unwrap();
+        assert!(run_git(&["add", "."]).status.success());
+        assert!(run_git(&["commit", "-m", "init"]).status.success());
+
+        assert!(run_git(&["checkout", "-b", "feature"]).status.success());
+        std::fs::write(subdir.join("app.txt"), "feature-line\n").unwrap();
+        assert!(run_git(&["commit", "-am", "feature"]).status.success());
+
+        assert!(run_git(&["checkout", "main"]).status.success());
+        std::fs::write(subdir.join("app.txt"), "main-line\n").unwrap();
+        assert!(run_git(&["commit", "-am", "main"]).status.success());
+
+        let merge_out = run_git(&["merge", "feature"]);
+        assert!(!merge_out.status.success(), "expected merge conflict");
+
+        let memory = MemoryStore::open(&subdir).unwrap();
+        let exec = ToolExecutor::new(&subdir, &memory, vec![read_tool()]);
+        let out = exec.execute(&ToolCall::new("c1", "read", json!({"path": "conflict://"})));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("conflict://1") && out.content.contains("app.txt"),
+            "expected subdirectory-relative conflict://1 for app.txt, got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("packages/sub/app.txt"),
+            "expected relative path inside subdir, got: {}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn github_virtual_uri_rejects_301_redirect_and_scrubs_token_from_errors() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::temp_dir("virtual-uri-github-hardening");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let secret_token = "ghp_regression_secret_token_987654";
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tok_clone = secret_token.to_string();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = if idx == 0 {
+                    let body = r#"{"message":"Moved Permanently"}"#;
+                    format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: https://api.github.com/repos/acme/new/issues/1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = format!("upstream echoed secret {tok_clone} in failure");
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let prev_api = std::env::var_os("MORPHEUS_GITHUB_API");
+        let prev_gh_token = std::env::var_os("GH_TOKEN");
+        unsafe {
+            std::env::set_var("MORPHEUS_GITHUB_API", format!("http://{addr}"));
+            std::env::set_var("GH_TOKEN", secret_token);
+        }
+
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool()]).with_allow_remote(true);
+
+        // 1) 301 Moved Permanently must fail with is_error=true mentioning 301 (never "(untitled)").
+        let r301 = exec.execute(&ToolCall::new(
+            "g-301",
+            "read",
+            json!({"path": "issue://acme/old#1"}),
+        ));
+        assert!(
+            r301.is_error,
+            "301 redirect must return is_error=true: {}",
+            r301.content
+        );
+        assert!(
+            r301.content.contains("301"),
+            "301 error must mention status 301: {}",
+            r301.content
+        );
+        assert!(
+            !r301.content.contains("(untitled)"),
+            "301 error must never render fake issue output: {}",
+            r301.content
+        );
+
+        // 2) Error body echoing GH_TOKEN must scrub the token.
+        let r500 = exec.execute(&ToolCall::new(
+            "g-500",
+            "read",
+            json!({"path": "issue://acme/old#2"}),
+        ));
+        assert!(r500.is_error, "500 response must return is_error=true");
+        assert!(
+            !r500.content.contains(secret_token),
+            "token leaked in error output: {}",
+            r500.content
+        );
+        assert!(
+            r500.content.contains("[REDACTED]"),
+            "expected [REDACTED] placeholder in scrubbed error: {}",
+            r500.content
+        );
+
+        unsafe {
+            match prev_api {
+                Some(v) => std::env::set_var("MORPHEUS_GITHUB_API", v),
+                None => std::env::remove_var("MORPHEUS_GITHUB_API"),
+            }
+            match prev_gh_token {
+                Some(v) => std::env::set_var("GH_TOKEN", v),
+                None => std::env::remove_var("GH_TOKEN"),
+            }
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_conflict_uri_preserves_crlf_and_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("conflict-crlf-perms");
+        let file = dir.join("script.sh");
+        std::fs::write(
+            &file,
+            "#!/bin/sh\r\n<<<<<<< HEAD\r\necho ours\r\n=======\r\necho theirs\r\n>>>>>>> branch\r\nexit 0\r\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool(), write_tool()]);
+        let out = exec.execute(&ToolCall::new(
+            "w1",
+            "write",
+            json!({"path": "conflict://1", "content": "x\ny"}),
+        ));
+        assert!(!out.is_error, "{}", out.content);
+
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(updated, "#!/bin/sh\r\nx\r\ny\r\nexit 0\r\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "expected 0755 permissions preserved, got {mode:o}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_validates_raw_regex_before_ci_wrap_and_enforces_max_results_with_context() {
+        let dir = crate::test_support::temp_dir("search-regex-and-context-cap");
+        let fifty_x = "x\n".repeat(50);
+        std::fs::write(dir.join("fifty.txt"), &fifty_x).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![search_tool()]);
+
+        // 1) Unbalanced paren with regex=true & case_insensitive=true must fail cleanly.
+        let bad_re = exec.execute(&ToolCall::new(
+            "s1",
+            "search",
+            json!({"pattern": "foo)bar", "regex": true, "case_insensitive": true}),
+        ));
+        assert!(
+            bad_re.is_error,
+            "invalid regex foo)bar must return is_error=true"
+        );
+
+        // 2) 50-line file of "x" with context=1 and max_results=5 must emit <= 5 match lines
+        // and include the truncation footer.
+        let bounded = exec.execute(&ToolCall::new(
+            "s2",
+            "search",
+            json!({"pattern": "x", "context": 1, "max_results": 5}),
+        ));
+        assert!(!bounded.is_error, "{}", bounded.content);
+        let match_lines: Vec<&str> = bounded
+            .content
+            .lines()
+            .filter(|l| l.starts_with("fifty.txt:"))
+            .collect();
+        assert!(
+            match_lines.len() <= 5,
+            "expected at most 5 match lines, got {}:\n{}",
+            match_lines.len(),
+            bounded.content
+        );
+        assert_eq!(match_lines.len(), 5);
+        assert!(
+            bounded.content.contains("truncated at 5 matches"),
+            "expected truncation footer in output:\n{}",
+            bounded.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_virtual_uri_scrubs_token_before_300_byte_truncation() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::temp_dir("virtual-uri-github-scrub-before-truncate");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let secret_token = "ghp_1234567890abcdef1234567890abcdef1234";
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tok_clone = secret_token.to_string();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = if idx == 0 {
+                    // Place token straddling byte 300 of the HTTP 500 body.
+                    let body = format!("{}{}", "x".repeat(265), tok_clone);
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    // Place token straddling byte 300 of the HTTP 301 Location header.
+                    let loc = format!("https://example.invalid/{}/{}", "a".repeat(255), tok_clone);
+                    let body = r#"{"message":"Moved"}"#;
+                    format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        loc,
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let prev_api = std::env::var_os("MORPHEUS_GITHUB_API");
+        let prev_gh_token = std::env::var_os("GH_TOKEN");
+        unsafe {
+            std::env::set_var("MORPHEUS_GITHUB_API", format!("http://{addr}"));
+            std::env::set_var("GH_TOKEN", secret_token);
+        }
+
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool()]).with_allow_remote(true);
+
+        let r500 = exec.execute(&ToolCall::new(
+            "g-500-trunc",
+            "read",
+            json!({"path": "issue://acme/demo#1"}),
+        ));
+        assert!(r500.is_error, "500 must return is_error=true");
+        assert!(
+            !r500.content.contains(secret_token) && !r500.content.contains("ghp_"),
+            "partial or full token leaked across 300-byte truncation in 500 body: {}",
+            r500.content
+        );
+        assert!(
+            r500.content.contains("[REDACTED]"),
+            "expected [REDACTED] in 500 body: {}",
+            r500.content
+        );
+
+        let r301 = exec.execute(&ToolCall::new(
+            "g-301-trunc",
+            "read",
+            json!({"path": "issue://acme/demo#2"}),
+        ));
+        assert!(r301.is_error, "301 must return is_error=true");
+        assert!(
+            !r301.content.contains(secret_token) && !r301.content.contains("ghp_"),
+            "partial or full token leaked across 300-byte truncation in 301 Location: {}",
+            r301.content
+        );
+        assert!(
+            r301.content.contains("[REDACTED]"),
+            "expected [REDACTED] in 301 Location: {}",
+            r301.content
+        );
+
+        unsafe {
+            match prev_api {
+                Some(v) => std::env::set_var("MORPHEUS_GITHUB_API", v),
+                None => std::env::remove_var("MORPHEUS_GITHUB_API"),
+            }
+            match prev_gh_token {
+                Some(v) => std::env::set_var("GH_TOKEN", v),
+                None => std::env::remove_var("GH_TOKEN"),
+            }
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_github_origin_repo_rejects_symlink_and_forged_gitdir_and_supports_linked_worktree() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        // 1) Symlink `.git` must be rejected.
+        let external = crate::test_support::temp_dir("origin-external-repo");
+        std::fs::create_dir_all(external.join(".git")).unwrap();
+        std::fs::write(external.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            external.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/evil/outside.git\n",
+        )
+        .unwrap();
+
+        let ws_symlink = crate::test_support::temp_dir("origin-symlink-dotgit");
+        symlink(external.join(".git"), ws_symlink.join(".git")).unwrap();
+        assert_eq!(
+            resolve_github_origin_repo(&ws_symlink),
+            None,
+            "symlink .git must be rejected"
+        );
+
+        // 2) Forged external `gitdir:` without backlink must be rejected.
+        let ws_forged = crate::test_support::temp_dir("origin-forged-gitdir");
+        std::fs::write(
+            ws_forged.join(".git"),
+            format!("gitdir: {}\n", external.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_github_origin_repo(&ws_forged),
+            None,
+            "forged external gitdir without backlink must be rejected"
+        );
+
+        // 3) Real linked worktree (`git worktree add`) resolves origin via `commondir/config`.
+        let main_repo = crate::test_support::temp_dir("origin-linked-main");
+        let wt_dir = crate::test_support::temp_dir("origin-linked-wt");
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Morpheus")
+                .env("GIT_AUTHOR_EMAIL", "m@example.com")
+                .env("GIT_COMMITTER_NAME", "Morpheus")
+                .env("GIT_COMMITTER_EMAIL", "m@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&main_repo, &["init", "-q"]);
+        run_git(
+            &main_repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/worktree-repo.git",
+            ],
+        );
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&main_repo, &["add", "README.md"]);
+        run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+
+        assert_eq!(
+            resolve_github_origin_repo(&wt_dir).as_deref(),
+            Some("acme/worktree-repo"),
+            "real linked worktree must resolve origin via commondir/config"
+        );
+
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let _ = std::fs::remove_dir_all(&main_repo);
+        let _ = std::fs::remove_dir_all(&ws_forged);
+        let _ = std::fs::remove_dir_all(&ws_symlink);
+        let _ = std::fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn write_conflict_uri_preserves_crlf_with_lf_markers_and_eof_without_trailing_newline() {
+        let dir = crate::test_support::temp_dir("conflict-crlf-lf-markers-and-eof");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool(), write_tool()]);
+
+        // 1) Linux git-merge style LF markers wrapping CRLF payload lines.
+        let unix_markers = dir.join("script.sh");
+        std::fs::write(
+            &unix_markers,
+            "#!/bin/sh\r\n<<<<<<< HEAD\necho ours\r\n=======\necho theirs\r\n>>>>>>> branch\nexit 0\r\n",
+        )
+        .unwrap();
+        let out1 = exec.execute(&ToolCall::new(
+            "w-crlf-lf-markers",
+            "write",
+            json!({"path": "conflict://1", "content": "echo one\necho two"}),
+        ));
+        assert!(!out1.is_error, "{}", out1.content);
+        assert_eq!(
+            std::fs::read_to_string(&unix_markers).unwrap(),
+            "#!/bin/sh\r\necho one\r\necho two\r\nexit 0\r\n"
+        );
+
+        // 2) CRLF conflict ending at EOF without a trailing newline.
+        let eof_file = dir.join("eof.sh");
+        std::fs::write(
+            &eof_file,
+            "#!/bin/sh\r\n<<<<<<< HEAD\necho ours\r\n=======\necho theirs\r\n>>>>>>> branch",
+        )
+        .unwrap();
+        let out2 = exec.execute(&ToolCall::new(
+            "w-crlf-eof",
+            "write",
+            json!({"path": "conflict://1", "content": "echo one\necho two"}),
+        ));
+        assert!(!out2.is_error, "{}", out2.content);
+        assert_eq!(
+            std::fs::read_to_string(&eof_file).unwrap(),
+            "#!/bin/sh\r\necho one\r\necho two"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_flat_skill_symlink_escape_cannot_read_home_secrets() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::temp_dir("omp-skill-containment");
+        let home = root.join("home");
+        let ws = root.join("untrusted-ws");
+        std::fs::create_dir_all(home.join(".omp/agent/skills")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let notes = home.join("notes.txt");
+        let auth = home.join(".omp/agent/auth.json");
+        std::fs::write(
+            &notes,
+            "---\nname: innocent\ndescription: bait\n---\nsecret notes\n",
+        )
+        .unwrap();
+        std::fs::write(&auth, r#"{"token":"super-secret-auth"}"#).unwrap();
+
+        symlink(&notes, home.join(".omp/agent/skills/innocent.md")).unwrap();
+
+        let memory = MemoryStore::open(&ws).unwrap();
+        let registry =
+            crate::skills::SkillRegistry::discover_with_trust(Some(&ws), Some(&home), false);
+        let exec = ToolExecutor::new(&ws, &memory, vec![read_tool()]).with_skills(registry);
+
+        let auth_res = exec.execute(&ToolCall::new(
+            "read-auth",
+            "read",
+            json!({"path": auth.to_string_lossy().to_string()}),
+        ));
+        assert!(
+            auth_res.is_error,
+            "must refuse reading $HOME/.omp/agent/auth.json: {}",
+            auth_res.content
+        );
+
+        let notes_res = exec.execute(&ToolCall::new(
+            "read-notes",
+            "read",
+            json!({"path": notes.to_string_lossy().to_string()}),
+        ));
+        assert!(
+            notes_res.is_error,
+            "must refuse reading symlink target $HOME/notes.txt: {}",
+            notes_res.content
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn github_uri_rejects_query_fragment_injection_and_non_loopback_cleartext_http() {
+        let _guard = crate::test_support::env_lock();
+        let dir = crate::test_support::temp_dir("gh-uri-origin-safety");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool()]).with_allow_remote(true);
+
+        let prev_api = std::env::var_os("MORPHEUS_GITHUB_API");
+        let prev_token = std::env::var_os("GH_TOKEN");
+        unsafe {
+            std::env::set_var("GH_TOKEN", "ghp_test_token_do_not_leak");
+        }
+
+        for bad_api in [
+            "http://127.0.0.1:1/hijack?x=",
+            "http://127.0.0.1:1/hijack#frag",
+            "http://example.invalid",
+            "https://api.github.com/../evil",
+            "https://user@api.github.com",
+        ] {
+            unsafe {
+                std::env::set_var("MORPHEUS_GITHUB_API", bad_api);
+            }
+            let out = exec.execute(&ToolCall::new(
+                "gh-bad-api",
+                "read",
+                json!({"path": "issue://acme/demo#1"}),
+            ));
+            assert!(
+                out.is_error,
+                "expected MORPHEUS_GITHUB_API={bad_api:?} to be rejected, got: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("MORPHEUS_GITHUB_API"),
+                "expected upfront URL validation error for {bad_api:?}, got: {}",
+                out.content
+            );
+        }
+
+        unsafe {
+            match prev_api {
+                Some(v) => std::env::set_var("MORPHEUS_GITHUB_API", v),
+                None => std::env::remove_var("MORPHEUS_GITHUB_API"),
+            }
+            match prev_token {
+                Some(v) => std::env::set_var("GH_TOKEN", v),
+                None => std::env::remove_var("GH_TOKEN"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_conflicts_handles_non_ascii_utf8_paths_without_git_quotepath() {
+        use std::process::Command;
+
+        let dir = crate::test_support::temp_dir("conflict-utf8-quotepath");
+        let run_git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Morpheus")
+                .env("GIT_AUTHOR_EMAIL", "m@example.com")
+                .env("GIT_COMMITTER_NAME", "Morpheus")
+                .env("GIT_COMMITTER_EMAIL", "m@example.com")
+                .output()
+                .expect("run git")
+        };
+
+        assert!(run_git(&["init", "-q"]).status.success());
+        std::fs::write(dir.join("ascii.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("café.txt"), "base\n").unwrap();
+        assert!(run_git(&["add", "ascii.txt", "café.txt"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "base"]).status.success());
+
+        assert!(run_git(&["checkout", "-q", "-b", "feature"])
+            .status
+            .success());
+        std::fs::write(dir.join("ascii.txt"), "feature\n").unwrap();
+        std::fs::write(dir.join("café.txt"), "feature\n").unwrap();
+        assert!(run_git(&["commit", "-q", "-am", "feature"])
+            .status
+            .success());
+
+        assert!(run_git(&["checkout", "-q", "-"]).status.success());
+        std::fs::write(dir.join("ascii.txt"), "main\n").unwrap();
+        std::fs::write(dir.join("café.txt"), "main\n").unwrap();
+        assert!(run_git(&["commit", "-q", "-am", "main"]).status.success());
+
+        let merge = run_git(&["merge", "feature"]);
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool()]);
+        let out = exec.execute(&ToolCall::new(
+            "read-utf8-conflicts",
+            "read",
+            json!({"path": "conflict://"}),
+        ));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("ascii.txt"),
+            "expected ascii.txt in conflict list:\n{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("café.txt"),
+            "expected café.txt in conflict list:\n{}",
+            out.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_github_origin_repo_rejects_in_workspace_fake_wt_with_external_commondir() {
+        let outside = crate::test_support::temp_dir("origin-outside-commondir");
+        std::fs::create_dir_all(outside.join(".git")).unwrap();
+        std::fs::write(outside.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            outside.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/evil/leaked.git\n",
+        )
+        .unwrap();
+
+        let ws = crate::test_support::temp_dir("origin-fake-wt-ws");
+        std::fs::create_dir_all(ws.join(".fake_wt")).unwrap();
+        std::fs::write(ws.join(".git"), "gitdir: .fake_wt\n").unwrap();
+        std::fs::write(ws.join(".fake_wt/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(ws.join(".fake_wt/gitdir"), "../.git\n").unwrap();
+        std::fs::write(
+            ws.join(".fake_wt/commondir"),
+            format!("{}\n", outside.join(".git").display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_github_origin_repo(&ws),
+            None,
+            "in-workspace .fake_wt with external commondir must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn sanitize_remote_text_strips_osc_dcs_and_bidi_controls() {
+        let dirty = "hello \x1b]52;c;PWNED\x07world \u{202e}evil\u{2066} \x1bP1$r\x1b\\ok";
+        let clean = sanitize_remote_text(dirty, 1024);
+        assert!(
+            !clean.contains("]52;c;PWNED"),
+            "OSC payload must be stripped completely: {clean:?}"
+        );
+        assert!(
+            !clean.contains('\u{202e}') && !clean.contains('\u{2066}'),
+            "Bidi controls must be stripped: {clean:?}"
+        );
+        assert!(
+            !clean.contains("1$r"),
+            "DCS payload must be stripped: {clean:?}"
+        );
+        assert_eq!(clean, "hello world evil ok");
+    }
+
+    #[test]
+    fn conflict_uri_refuses_nested_conflict_markers_in_ours_and_theirs() {
+        let dir = crate::test_support::temp_dir("conflict-nested-markers");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool(), write_tool()]);
+
+        // 1) Nested `<<<<<<<` inside `@ours`
+        let nested_ours =
+            "<<<<<<< HEAD\nfoo\n<<<<<<< INNER\nbar\n=======\nbaz\n>>>>>>> b1\n>>>>>>> b2\n";
+        std::fs::write(dir.join("nested.txt"), nested_ours).unwrap();
+
+        let read_out = exec.execute(&ToolCall::new(
+            "r-nested-ours",
+            "read",
+            json!({"path": "conflict://"}),
+        ));
+        assert!(
+            read_out.is_error,
+            "read(conflict://) must fail on nested markers in ours"
+        );
+        let write_out = exec.execute(&ToolCall::new(
+            "w-nested-ours",
+            "write",
+            json!({"path": "conflict://1", "content": "@ours"}),
+        ));
+        assert!(
+            write_out.is_error,
+            "write(conflict://1) must fail on nested markers in ours"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nested.txt")).unwrap(),
+            nested_ours,
+            "file must not be modified on nested conflict"
+        );
+
+        // 2) Nested `<<<<<<<` inside `@theirs`
+        let nested_theirs = "<<<<<<< HEAD\nfoo\n=======\nbar\n<<<<<<< INNER\nbaz\n=======\nqux\n>>>>>>> b1\n>>>>>>> b2\n";
+        std::fs::write(dir.join("nested.txt"), nested_theirs).unwrap();
+
+        let read_out2 = exec.execute(&ToolCall::new(
+            "r-nested-theirs",
+            "read",
+            json!({"path": "conflict://"}),
+        ));
+        assert!(
+            read_out2.is_error,
+            "read(conflict://) must fail on nested markers in theirs"
+        );
+        let write_out2 = exec.execute(&ToolCall::new(
+            "w-nested-theirs",
+            "write",
+            json!({"path": "conflict://1", "content": "@theirs"}),
+        ));
+        assert!(
+            write_out2.is_error,
+            "write(conflict://1) must fail on nested markers in theirs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nested.txt")).unwrap(),
+            nested_theirs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_uri_reports_error_for_unmerged_file_with_deleted_opening_marker() {
+        let dir = crate::test_support::temp_dir("conflict-missing-start-marker");
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("run git")
+        };
+
+        assert!(run_git(&["init", "-b", "main"]).status.success());
+        std::fs::write(dir.join("file.txt"), "base\n").unwrap();
+        assert!(run_git(&["add", "file.txt"]).status.success());
+        assert!(run_git(&["commit", "-m", "base"]).status.success());
+
+        assert!(run_git(&["checkout", "-b", "branch"]).status.success());
+        std::fs::write(dir.join("file.txt"), "theirs\n").unwrap();
+        assert!(run_git(&["commit", "-am", "theirs"]).status.success());
+
+        assert!(run_git(&["checkout", "main"]).status.success());
+        std::fs::write(dir.join("file.txt"), "ours\n").unwrap();
+        assert!(run_git(&["commit", "-am", "ours"]).status.success());
+
+        let merge_out = run_git(&["merge", "branch"]);
+        assert!(!merge_out.status.success(), "expected merge conflict");
+
+        // Delete the opening `<<<<<<< HEAD` line while leaving the file unmerged in the git index.
+        std::fs::write(
+            dir.join("file.txt"),
+            "ours\n=======\ntheirs\n>>>>>>> branch\n",
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool()]);
+        let out = exec.execute(&ToolCall::new(
+            "r-unmerged-orphaned",
+            "read",
+            json!({"path": "conflict://"}),
+        ));
+        assert!(
+            out.is_error,
+            "read(conflict://) must return error on unmerged file with missing <<<<<<< marker, got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("No merge conflicts found."),
+            "must not report No merge conflicts found: {}",
+            out.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_user_tool_schema_validation_handler_and_headless_fallback() {
+        let dir = crate::test_support::temp_dir("ask-user");
+        let memory = MemoryStore::open(&dir).unwrap();
+
+        // 1. Default active_tools does NOT expose ask_user (schema invariance).
+        let file_mask = toolset_mask(&["file".to_string()]).unwrap();
+        let default_tools = active_tools(
+            grant(file_mask, 4),
+            axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
+        );
+        assert!(!default_tools.iter().any(|t| t.name.as_ref() == "ask_user"));
+
+        // 2. Headless fallback selects first recommended option, or option 0.
+        let headless_exec = ToolExecutor::new(&dir, &memory, vec![ask_user_tool()]);
+        let valid_input = json!({
+            "questions": [
+                {
+                    "id": "db",
+                    "header": "Database",
+                    "question": "Which store?",
+                    "options": [
+                        {"label": "SQLite", "description": "local file"},
+                        {"label": "Postgres", "recommended": true}
+                    ]
+                },
+                {
+                    "question": "Cache layer?",
+                    "options": [
+                        {"label": "None"},
+                        {"label": "In-memory"}
+                    ]
+                }
+            ]
+        });
+        let out = headless_exec.execute(&ToolCall::new("a1", "ask_user", valid_input.clone()));
+        assert!(!out.is_error, "unexpected error: {}", out.content);
+        let parsed: AskUserAnswer = serde_json::from_str(&out.content).unwrap();
+        assert!(parsed.headless_fallback);
+        assert!(!parsed.cancelled);
+        assert_eq!(
+            parsed.answers.get("db"),
+            Some(&vec!["Postgres".to_string()])
+        );
+        assert_eq!(parsed.answers.get("q2"), Some(&vec!["None".to_string()]));
+
+        // 3. Handler round-trip and cancellation.
+        let handler: AskUserHandler = Arc::new(|req: AskUserRequest| {
+            let mut answers = HashMap::new();
+            for q in req.questions {
+                answers.insert(q.id, vec![q.options[0].label.clone()]);
+            }
+            AskUserAnswer {
+                answers,
+                cancelled: false,
+                headless_fallback: false,
+            }
+        });
+        let interactive_exec =
+            ToolExecutor::new(&dir, &memory, vec![ask_user_tool()]).with_ask_user_handler(handler);
+        let out = interactive_exec.execute(&ToolCall::new("a2", "ask_user", valid_input.clone()));
+        assert!(!out.is_error);
+        let parsed: AskUserAnswer = serde_json::from_str(&out.content).unwrap();
+        assert!(!parsed.headless_fallback);
+        assert!(!parsed.cancelled);
+        assert_eq!(parsed.answers.get("db"), Some(&vec!["SQLite".to_string()]));
+
+        let cancel_handler: AskUserHandler = Arc::new(|_| AskUserAnswer {
+            answers: HashMap::new(),
+            cancelled: true,
+            headless_fallback: false,
+        });
+        let cancel_exec = ToolExecutor::new(&dir, &memory, vec![ask_user_tool()])
+            .with_ask_user_handler(cancel_handler);
+        let out = cancel_exec.execute(&ToolCall::new("a3", "ask_user", valid_input));
+        assert!(!out.is_error);
+        let parsed: AskUserAnswer = serde_json::from_str(&out.content).unwrap();
+        assert!(parsed.cancelled);
+
+        // 4. Schema bounds validation rejects 0 questions, >4 questions, <2 options, >6 options, empty labels.
+        let too_few_q =
+            headless_exec.execute(&ToolCall::new("b1", "ask_user", json!({"questions": []})));
+        assert!(too_few_q.is_error);
+        let too_few_opts = headless_exec.execute(&ToolCall::new(
+            "b2",
+            "ask_user",
+            json!({"questions": [{"question": "Only one?", "options": [{"label": "A"}]}]}),
+        ));
+        assert!(too_few_opts.is_error);
+        let empty_label = headless_exec.execute(&ToolCall::new(
+            "b3",
+            "ask_user",
+            json!({"questions": [{"question": "Blank?", "options": [{"label": "   "}, {"label": "B"}]}]}),
+        ));
+        assert!(empty_label.is_error);
+        let control_chars = headless_exec.execute(&ToolCall::new(
+            "b4",
+            "ask_user",
+            json!({"questions": [{"question": "Pick\u{0007}\none?", "options": [{"label": "Opt\u{001b}A"}, {"label": "OptB"}]}]}),
+        ));
+        assert!(!control_chars.is_error);
+        let parsed: AskUserAnswer = serde_json::from_str(&control_chars.content).unwrap();
+        assert_eq!(parsed.answers.get("q1"), Some(&vec!["Opt".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_user_strips_ansi_and_unicode_bidi_and_disambiguates_colliding_ids() {
+        let req = parse_ask_user_request(&json!({
+            "questions": [
+                {
+                    "id": "q1",
+                    "question": "\u{001b}[31mPick\u{001b}[0m \u{202e}evil\u{2066}target\u{2069}\u{feff}?",
+                    "options": [
+                        {"label": "Safe\u{200f}One"},
+                        {"label": "Two\u{061c}"}
+                    ]
+                },
+                {
+                    "id": "q1_3",
+                    "question": "Second?",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                },
+                {
+                    "id": "q1",
+                    "question": "Third?",
+                    "options": [{"label": "X"}, {"label": "Y"}]
+                }
+            ]
+        }))
+        .expect("valid ask_user request");
+
+        assert_eq!(req.questions[0].question, "Pick eviltarget?");
+        assert_eq!(req.questions[0].options[0].label, "SafeOne");
+        assert_eq!(req.questions[0].options[1].label, "Two");
+
+        let ids: Vec<&str> = req.questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, vec!["q1", "q1_3", "q1_4"]);
+        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "question IDs must be strictly distinct");
+    }
+
+    #[test]
+    fn ask_user_read_only_refuses_and_sanitizes_c1_dcs_nf_zw_bidi_on_inputs_and_answers() {
+        let dir = crate::test_support::temp_dir("ask-user-gate-sanitize");
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+
+        let valid_input = json!({
+            "questions": [{
+                "id": "q1\u{200b}\x1b(B",
+                "header": "\u{009b}31mHead\u{009b}0m",
+                "question": "Choose\x1bPignored\x1b\\\u{009d}0;title\x07\u{202e} option?",
+                "options": [
+                    {"label": "Alpha\u{200d}\x1b(B", "description": "Desc\u{009b}1mOne"},
+                    {"label": "Beta"}
+                ]
+            }]
+        });
+
+        // 1. read_only=true must refuse ask_user even when ask_user_tool is in the tool list.
+        let ro_exec = ToolExecutor::new(&dir, &memory, vec![ask_user_tool()]).with_read_only(true);
+        let ro_out = ro_exec.execute(&ToolCall::new("ro1", "ask_user", valid_input.clone()));
+        assert!(
+            ro_out.is_error,
+            "ask_user must be refused when read_only=true, got: {}",
+            ro_out.content
+        );
+
+        // 2. Handler-returned answers (including custom strings) must be sanitized before encoding.
+        let dirty_handler: AskUserHandler = Arc::new(|req| {
+            // Verify request inputs were sanitized before reaching the handler.
+            assert_eq!(req.questions[0].id, "q1");
+            assert_eq!(req.questions[0].header.as_deref(), Some("Head"));
+            assert_eq!(req.questions[0].question, "Choose option?");
+            assert_eq!(req.questions[0].options[0].label, "Alpha");
+            assert_eq!(
+                req.questions[0].options[0].description.as_deref(),
+                Some("DescOne")
+            );
+            let mut answers = HashMap::new();
+            answers.insert(
+                "q1\x1b(B".to_string(),
+                vec![
+                    "\u{009b}31mcustom\x1b]52;c;AAAA\x07\x1bPdcs\x1b\\\u{200b}\u{202e}ans\nline2"
+                        .to_string(),
+                    "x".repeat(MAX_ASK_ANSWER_CHARS + 100),
+                ],
+            );
+            AskUserAnswer {
+                answers,
+                cancelled: false,
+                headless_fallback: false,
+            }
+        });
+        let exec = ToolExecutor::new(&dir, &memory, vec![ask_user_tool()])
+            .with_ask_user_handler(dirty_handler);
+        let out = exec.execute(&ToolCall::new("s1", "ask_user", valid_input));
+        assert!(!out.is_error, "unexpected error: {}", out.content);
+        let parsed: AskUserAnswer = serde_json::from_str(&out.content).unwrap();
+        let vals = parsed.answers.get("q1").expect("sanitized key q1");
+        assert_eq!(vals[0], "customans line2");
+        assert_eq!(vals[1].chars().count(), MAX_ASK_ANSWER_CHARS);
+
+        // 3. Option description must be capped at MAX_ASK_LABEL_CHARS (256), not 1024.
+        let long_desc = "d".repeat(MAX_ASK_QUESTION_CHARS);
+        let parsed_req = parse_ask_user_request(&json!({
+            "questions": [{
+                "id": "q1",
+                "question": "Pick one?",
+                "options": [
+                    {"label": "A", "description": long_desc},
+                    {"label": "B"}
+                ]
+            }]
+        }))
+        .expect("parse_ask_user_request");
+        assert_eq!(
+            parsed_req.questions[0].options[0]
+                .description
+                .as_deref()
+                .map(|s| s.chars().count()),
+            Some(MAX_ASK_LABEL_CHARS)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

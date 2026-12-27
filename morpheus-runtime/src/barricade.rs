@@ -24,6 +24,52 @@ pub struct ReviewerFinding {
     pub severity: String,
     pub invariant: String,
     pub repro: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+impl ReviewerFinding {
+    /// Canonical priority tier (`P0`..`P3`), preferring explicit `priority`
+    /// and otherwise mapping `severity` (`critical`->`P0`, `high`->`P1`,
+    /// `medium`->`P2`, `low`/`info`->`P3`).
+    pub fn effective_priority(&self) -> &'static str {
+        if let Some(raw) = self.priority.as_deref() {
+            if let Some(canon) = canonical_priority(raw) {
+                return canon;
+            }
+        }
+        match self.severity.trim().to_ascii_lowercase().as_str() {
+            "p0" | "critical" | "blocker" | "sev0" | "s0" => "P0",
+            "p1" | "high" | "major" | "error" | "sev1" | "s1" => "P1",
+            "p2" | "medium" | "moderate" | "warning" | "warn" | "sev2" | "s2" => "P2",
+            "p3" | "low" | "minor" | "info" | "nit" | "sev3" | "s3" => "P3",
+            _ => "P2",
+        }
+    }
+
+    /// Numeric sort rank for [`Self::effective_priority`] (`P0` = 0 .. `P3` = 3).
+    pub fn priority_rank(&self) -> u8 {
+        match self.effective_priority() {
+            "P0" => 0,
+            "P1" => 1,
+            "P2" => 2,
+            _ => 3,
+        }
+    }
+}
+
+fn canonical_priority(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "P0" => Some("P0"),
+        "P1" => Some("P1"),
+        "P2" => Some("P2"),
+        "P3" => Some("P3"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +102,39 @@ pub fn reviewer_verdict_schema() -> Value {
                         "severity": { "type": "string" },
                         "invariant": { "type": "string" },
                         "repro": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Strict JSON Schema for ranked P0-P3 [`ReviewerVerdict`] sweeps (used by `/review`).
+pub fn ranked_reviewer_verdict_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["verdict", "findings"],
+        "additionalProperties": false,
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["PASS", "NEEDS_FIX"]
+            },
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["file", "line", "severity", "invariant", "repro", "priority", "confidence"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "file": { "type": "string" },
+                        "line": { "type": "integer", "minimum": 0 },
+                        "severity": { "type": "string" },
+                        "invariant": { "type": "string" },
+                        "repro": { "type": "string" },
+                        "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+                        "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "suggestion": { "type": "string" }
                     }
                 }
             }
@@ -207,12 +286,80 @@ fn normalize_finding(value: &Value) -> std::result::Result<ReviewerFinding, Stri
         Some(Value::String(text)) => text.clone(),
         Some(_) => return Err(format!("reviewer finding {file:?} repro must be a string")),
     };
+    let priority = match object.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Some(canon) = canonical_priority(trimmed) {
+                Some(canon.to_string())
+            } else {
+                return Err(format!(
+                    "reviewer finding {file:?} priority must be P0..P3, got {trimmed:?}"
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "reviewer finding {file:?} priority must be a string"
+            ))
+        }
+    };
+    let confidence = match object.get("confidence") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(num)) => {
+            if let Some(u) = num.as_u64() {
+                if u <= 100 {
+                    Some(u as u8)
+                } else {
+                    return Err(format!(
+                        "reviewer finding {file:?} confidence must be 0..=100, got {u}"
+                    ));
+                }
+            } else if let Some(f) = num.as_f64() {
+                if (0.0..=1.0).contains(&f) {
+                    Some((f * 100.0).round().clamp(0.0, 100.0) as u8)
+                } else if (0.0..=100.0).contains(&f) {
+                    Some(f.round().clamp(0.0, 100.0) as u8)
+                } else {
+                    return Err(format!(
+                        "reviewer finding {file:?} confidence out of range: {f}"
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "reviewer finding {file:?} confidence must be a number in 0..=100"
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "reviewer finding {file:?} confidence must be a number"
+            ))
+        }
+    };
+    let suggestion = match object.get("suggestion") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(format!(
+                "reviewer finding {file:?} suggestion must be a string"
+            ))
+        }
+    };
     Ok(ReviewerFinding {
         file,
         line,
         severity,
         invariant,
         repro,
+        priority,
+        confidence,
+        suggestion,
     })
 }
 
@@ -845,5 +992,64 @@ mod tests {
         }
         assert_eq!(item["properties"]["line"]["type"], "integer");
         assert_eq!(item["properties"]["line"]["minimum"], 0);
+    }
+
+    #[test]
+    fn ranked_finding_fields_priority_mapping_and_confidence_coercion() {
+        let raw = serde_json::json!({
+            "verdict": "NEEDS_FIX",
+            "findings": [
+                {
+                    "file": "src/a.rs",
+                    "line": 12,
+                    "severity": "critical",
+                    "invariant": "no panic",
+                    "repro": "cargo test",
+                    "priority": "p0",
+                    "confidence": 0.92,
+                    "suggestion": "return Result instead of unwrap"
+                },
+                {
+                    "file": "src/b.rs",
+                    "line": 4,
+                    "severity": "high",
+                    "invariant": "bounds check",
+                    "repro": "pass empty slice",
+                    "confidence": 85
+                },
+                {
+                    "file": "src/c.rs",
+                    "line": 9,
+                    "severity": "low",
+                    "invariant": "style",
+                    "repro": "n/a"
+                }
+            ]
+        })
+        .to_string();
+        let verdict = extract_reviewer_verdict(&raw).unwrap().unwrap();
+        assert_eq!(verdict.findings.len(), 3);
+        assert_eq!(verdict.findings[0].priority.as_deref(), Some("P0"));
+        assert_eq!(verdict.findings[0].effective_priority(), "P0");
+        assert_eq!(verdict.findings[0].priority_rank(), 0);
+        assert_eq!(verdict.findings[0].confidence, Some(92));
+        assert_eq!(
+            verdict.findings[0].suggestion.as_deref(),
+            Some("return Result instead of unwrap")
+        );
+
+        assert_eq!(verdict.findings[1].priority, None);
+        assert_eq!(verdict.findings[1].effective_priority(), "P1");
+        assert_eq!(verdict.findings[1].priority_rank(), 1);
+        assert_eq!(verdict.findings[1].confidence, Some(85));
+
+        assert_eq!(verdict.findings[2].effective_priority(), "P3");
+        assert_eq!(verdict.findings[2].priority_rank(), 3);
+
+        let schema = ranked_reviewer_verdict_schema();
+        assert_eq!(
+            schema["properties"]["findings"]["items"]["properties"]["priority"]["enum"],
+            serde_json::json!(["P0", "P1", "P2", "P3"])
+        );
     }
 }

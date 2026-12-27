@@ -74,6 +74,7 @@ const MAX_TITLE_CHARS: usize = 160;
 pub enum SessionSource {
     MorpheusTab,
     Pi,
+    Omp,
     Claude,
     Codex,
     Reasonix,
@@ -87,6 +88,7 @@ impl SessionSource {
         match self {
             Self::MorpheusTab => "morpheus",
             Self::Pi => "pi",
+            Self::Omp => "omp",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Reasonix => "reasonix",
@@ -1416,7 +1418,7 @@ fn line_might_have_user_text(line: &[u8], source: &SessionSource) -> bool {
         | SessionSource::Claude
         | SessionSource::Reasonix
         | SessionSource::Qwen => bytes_contain(line, b"\"user\""),
-        SessionSource::Pi => {
+        SessionSource::Pi | SessionSource::Omp => {
             bytes_contain(line, b"\"user\"") && bytes_contain(line, b"\"message\"")
         }
         SessionSource::Codex => {
@@ -1976,6 +1978,11 @@ fn collect_foreign_candidates(
         (
             SessionSource::Pi,
             home.join(".pi").join("agent").join("sessions"),
+            3,
+        ),
+        (
+            SessionSource::Omp,
+            home.join(".omp").join("agent").join("sessions"),
             3,
         ),
         (
@@ -2574,7 +2581,7 @@ fn user_text(value: &Value, source: &SessionSource) -> Option<String> {
         SessionSource::MorpheusTab => (value["role"] == "user")
             .then(|| value["text"].as_str().map(str::to_owned))
             .flatten(),
-        SessionSource::Pi => {
+        SessionSource::Pi | SessionSource::Omp => {
             if value.get("type").and_then(Value::as_str) != Some("message") {
                 return None;
             }
@@ -2924,7 +2931,7 @@ fn replay_line_maybe_relevant(line: &str, source: &SessionSource) -> bool {
             }
             true
         }
-        SessionSource::Pi => {
+        SessionSource::Pi | SessionSource::Omp => {
             if !(line.contains("\"message\"") || line.contains("\"model_change\"")) {
                 return false;
             }
@@ -3003,7 +3010,7 @@ impl ReplayAccumulator {
             SessionSource::Agy => self.ingest_agy(value),
             SessionSource::Claude => self.ingest_claude(value),
             SessionSource::Codex => self.ingest_codex(value),
-            SessionSource::Pi => self.ingest_pi(value),
+            SessionSource::Pi | SessionSource::Omp => self.ingest_pi(value),
             SessionSource::Reasonix => self.ingest_reasonix(value),
             SessionSource::Qwen => self.ingest_qwen(value),
         }
@@ -5810,5 +5817,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&state);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn discovers_and_parses_omp_sessions_read_only() {
+        let root = crate::test_support::temp_dir("sessions-omp");
+        let home = root.join("home");
+        let state = root.join("state");
+        let sess_dir = home.join(".omp/agent/sessions/project-a");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let sess_file = sess_dir.join("omp-session-1.jsonl");
+        std::fs::write(
+            &sess_file,
+            concat!(
+                "{\"type\":\"session\",\"id\":\"omp-1\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Inspect omp session\"}]}}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Inspected cleanly.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        let sessions = discover_resumable_sessions_in(&state, "host", &home);
+        let omp = sessions
+            .iter()
+            .find(|s| s.source == SessionSource::Omp)
+            .expect("omp session discovered");
+        assert_eq!(omp.source.prefix(), "omp");
+        let intent = extract_verbatim_intent(&omp.path, SessionSource::Omp).unwrap();
+        assert!(intent.contains("Inspect omp session"));
+        let replay = extract_conversation_replay(&omp.path, SessionSource::Omp).unwrap();
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[0].text, "Inspect omp session");
+        assert_eq!(replay.messages[1].text, "Inspected cleanly.");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -219,35 +219,91 @@ pub(super) fn draw_failover_banner(
             detail_part,
             Style::default().fg(p.text_dim).bg(p.surface_alt),
         ));
-    } else {
+        spans.push(Span::styled(
+            "[Tab]",
+            Style::default()
+                .fg(p.accent_alt)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            tab_text,
+            Style::default().fg(p.text_dim).bg(p.surface_alt),
+        ));
+        spans.push(Span::styled(
+            "[Esc]",
+            Style::default()
+                .fg(p.muted)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " dismiss ",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+    } else if base_w + 3 + controls_w <= area.width as usize {
         spans.push(Span::styled(
             " · ",
             Style::default().fg(p.muted).bg(p.surface_alt),
         ));
+        spans.push(Span::styled(
+            "[Tab]",
+            Style::default()
+                .fg(p.accent_alt)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            tab_text,
+            Style::default().fg(p.text_dim).bg(p.surface_alt),
+        ));
+        spans.push(Span::styled(
+            "[Esc]",
+            Style::default()
+                .fg(p.muted)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " dismiss ",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+    } else if base_w + str_display_width(" · [Tab] · [Esc] ") <= area.width as usize {
+        spans.push(Span::styled(
+            " · ",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+        spans.push(Span::styled(
+            "[Tab]",
+            Style::default()
+                .fg(p.accent_alt)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " · ",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+        spans.push(Span::styled(
+            "[Esc] ",
+            Style::default()
+                .fg(p.muted)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if base_w + str_display_width(" · [Esc] ") <= area.width as usize {
+        spans.push(Span::styled(
+            " · ",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+        spans.push(Span::styled(
+            "[Esc] ",
+            Style::default()
+                .fg(p.muted)
+                .bg(p.surface_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
-
-    spans.push(Span::styled(
-        "[Tab]",
-        Style::default()
-            .fg(p.accent_alt)
-            .bg(p.surface_alt)
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(
-        tab_text,
-        Style::default().fg(p.text_dim).bg(p.surface_alt),
-    ));
-    spans.push(Span::styled(
-        "[Esc]",
-        Style::default()
-            .fg(p.muted)
-            .bg(p.surface_alt)
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(
-        " dismiss ",
-        Style::default().fg(p.muted).bg(p.surface_alt),
-    ));
 
     let total_w: usize = spans
         .iter()

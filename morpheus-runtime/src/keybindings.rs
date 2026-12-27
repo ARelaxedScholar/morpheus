@@ -35,6 +35,9 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "app.voice",
     "app.stash",
     "app.ask",
+    "app.palette",
+    "app.inbox",
+    "app.gitview",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,23 +140,28 @@ pub struct KeymapLoad {
 
 impl Keymap {
     pub fn defaults() -> Self {
-        let rules = [
-            ("mod+p", "app.models"),
-            ("mod+g", "app.team"),
-            ("mod+o", "app.tools"),
-            ("mod+i", "app.inspector"),
-            ("alt+a", "app.agents"),
-            ("alt+p", "app.plan"),
-            ("mod+z", "app.suspend"),
+        let rules: &[(&str, &str, Option<&str>)] = &[
+            ("mod+p", "app.models", None),
+            ("mod+g", "app.team", None),
+            ("mod+o", "app.tools", None),
+            ("mod+i", "app.inspector", None),
+            ("mod+k", "app.palette", Some("composerEmpty")),
+            ("alt+k", "app.palette", None),
+            ("alt+n", "app.inbox", None),
+            ("alt+g", "app.gitview", None),
+            ("alt+a", "app.agents", None),
+            ("alt+p", "app.plan", None),
+            ("mod+z", "app.suspend", None),
         ];
         let mut keymap = Keymap::default();
-        for (key, command) in rules {
+        for (key, command, when_raw) in rules {
             if let Ok(chord) = parse_chord(key) {
+                let when = when_raw.and_then(|expr| parse_when(expr).ok());
                 keymap.bindings.push(Binding {
                     chord,
-                    command: command.into(),
-                    when: None,
-                    when_source: None,
+                    command: (*command).into(),
+                    when,
+                    when_source: when_raw.map(str::to_string),
                 });
             }
         }
@@ -540,6 +548,31 @@ mod tests {
         assert_eq!(
             keymap.resolve(&event("p", false, true, false, false), &context),
             Some("app.plan")
+        );
+        // Ctrl+K opens palette only when composer_empty == true; otherwise yields to Emacs kill_to_end.
+        assert_eq!(
+            keymap.resolve(&event("k", true, false, false, false), &context),
+            None
+        );
+        let empty_ctx = Context {
+            composer_empty: true,
+            ..context
+        };
+        assert_eq!(
+            keymap.resolve(&event("k", true, false, false, false), &empty_ctx),
+            Some("app.palette")
+        );
+        assert_eq!(
+            keymap.resolve(&event("k", false, true, false, false), &context),
+            Some("app.palette")
+        );
+        assert_eq!(
+            keymap.resolve(&event("n", false, true, false, false), &context),
+            Some("app.inbox")
+        );
+        assert_eq!(
+            keymap.resolve(&event("g", false, true, false, false), &context),
+            Some("app.gitview")
         );
     }
 

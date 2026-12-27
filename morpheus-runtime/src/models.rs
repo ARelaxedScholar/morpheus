@@ -249,6 +249,7 @@ pub(crate) fn discover_models_with_trust(
     let mut models = match canonical {
         "reasonix" => discover_reasonix(workspace_dir, home, live),
         "pi" => discover_pi(home),
+        "omp" => discover_omp(home),
         "opencode" => discover_opencode(home, live),
         "claude" => discover_claude(home),
         "codex" => discover_codex(home),
@@ -403,7 +404,7 @@ fn default_model_fast_with_trust(
             checked.retain(|m| {
                 !(m.source == "builtin"
                     && m.provider.as_deref() == Some("ollama")
-                    && m.id == "qwen3.5:cloud")
+                    && m.id == "kimi-k2.6:cloud")
             });
         }
         for model in &mut checked {
@@ -745,6 +746,19 @@ fn discover_pi(home: Option<&Path>) -> Vec<DiscoveredModel> {
     pi_fallback()
 }
 
+fn discover_omp(home: Option<&Path>) -> Vec<DiscoveredModel> {
+    if let Some(home) = home {
+        let path = home.join(".omp/agent/models.json");
+        if let Some(text) = read_config(&path) {
+            let models = parse_pi_config(&text, &path.display().to_string());
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    pi_fallback()
+}
+
 /// `providers.<name>.models[].id` becomes `name/id`; the first entry is the
 /// default when the harness does not flag one.
 fn parse_pi_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
@@ -789,7 +803,7 @@ fn pi_fallback() -> Vec<DiscoveredModel> {
             "fallback",
         ),
         make(
-            "ollama/qwen3.5:cloud",
+            "ollama/kimi-k2.6:cloud",
             Some("ollama".into()),
             false,
             "fallback",
@@ -1693,7 +1707,7 @@ const MORPHEUS_CATALOG: &[(&str, &str, &str)] = &[
     ("gpt-6-luna", "openai", "GPT-6 Luna"),
     ("gpt-5.6-luna", "openai", "GPT-5.6 Luna"),
     ("gemini-4-neon", "gemini", "Gemini 4 Neon"),
-    ("qwen3.5:cloud", "ollama", "Qwen 3.5 Cloud"),
+    ("kimi-k2.6:cloud", "ollama", "Kimi K2.6 Cloud"),
 ];
 
 #[derive(Debug, Default, Deserialize)]
@@ -1829,13 +1843,13 @@ fn morpheus_models_with_trust(
             .iter()
             .any(|m| m.provider.as_deref() == Some("ollama"));
         if has_live_ollama {
-            // Replace the synthetic `qwen3.5:cloud` placeholder with the
+            // Replace the synthetic `kimi-k2.6:cloud` placeholder with the
             // user's actual locally pulled Ollama models (unless they
             // explicitly pinned it in `models.toml`).
             models.retain(|m| {
                 !(m.source == "builtin"
                     && m.provider.as_deref() == Some("ollama")
-                    && m.id == "qwen3.5:cloud")
+                    && m.id == "kimi-k2.6:cloud")
             });
         }
         for model in &mut models {
@@ -3595,13 +3609,13 @@ tier = "lower"
             "untrusted workspace models.toml must not be picked by default_model_fast: {untrusted_picked:?}"
         );
 
-        // Trusted workspace: live local sglang model must win over `qwen3.5:cloud`.
+        // Trusted workspace: live local sglang model must win over `kimi-k2.6:cloud`.
         let picked = default_model_fast_with_trust("morpheus", Some(&workspace), Some(&home), true)
             .expect("expected a resolved default model");
         assert_eq!(picked.id, "qwen2.5-coder-32b-instruct");
         assert_eq!(picked.provider.as_deref(), Some("sglang"));
         assert!(picked.available);
-        assert_ne!(picked.id, "qwen3.5:cloud");
+        assert_ne!(picked.id, "kimi-k2.6:cloud");
 
         // Also exercise public `default_model_fast` via home `models.toml`
         // (always trusted regardless of workspace trust).
@@ -3805,5 +3819,25 @@ tier = "lower"
         assert!(remote_ollama.available);
         assert_eq!(zero_probes, 0);
         assert!(!probed.contains_key("https://remote-ollama.invalid/v1"));
+    }
+
+    #[test]
+    fn discovers_omp_models_from_omp_agent_models_json() {
+        let root = crate::test_support::temp_dir("models-omp");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+        std::fs::write(
+            home.join(".omp/agent/models.json"),
+            r#"{"providers":{"anthropic":{"apiKey":"sk-secret-do-not-store","models":[{"id":"claude-sonnet-4-6"}]}}}"#,
+        )
+        .unwrap();
+
+        let models = discover_models_with("omp", None, Some(&home), false);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "anthropic/claude-sonnet-4-6");
+        assert!(models[0].is_default);
+        assert!(!format!("{:?}", models).contains("sk-secret-do-not-store"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

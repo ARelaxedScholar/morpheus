@@ -52,6 +52,14 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "off|auto|strict")]
     pub sandbox: Option<SandboxArg>,
 
+    /// Enable LINE#HASH| anchors on built-in `read` and `search` (also honours MORPHEUS_HASHLINES=1|true).
+    #[arg(long, global = true)]
+    pub hashlines: bool,
+
+    /// Enable opt-in lazy post-edit stdio LSP diagnostics on built-in `write`/`edit` (also honours MORPHEUS_LSP=1|true).
+    #[arg(long, global = true)]
+    pub lsp: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -88,6 +96,40 @@ pub fn effective_sandbox_mode() -> morpheus_runtime::SandboxMode {
         .ok()
         .and_then(|raw| raw.parse::<morpheus_runtime::SandboxMode>().ok())
         .unwrap_or(morpheus_runtime::SandboxMode::Off)
+}
+
+pub(crate) fn effective_hashlines_enabled_with(cli_flag: bool, env_val: Option<&str>) -> bool {
+    if cli_flag {
+        return true;
+    }
+    env_val.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Resolve whether built-in `read`/`search` default to `LINE#HASH|` anchors:
+/// true when `--hashlines` is passed or `MORPHEUS_HASHLINES=1|true`.
+pub fn effective_hashlines_enabled(cli_flag: bool) -> bool {
+    let env_val = std::env::var("MORPHEUS_HASHLINES").ok();
+    effective_hashlines_enabled_with(cli_flag, env_val.as_deref())
+}
+
+pub(crate) fn effective_lsp_enabled_with(cli_flag: bool, env_val: Option<&str>) -> bool {
+    if cli_flag {
+        return true;
+    }
+    env_val.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Resolve whether opt-in lazy post-edit stdio LSP diagnostics are enabled:
+/// true when `--lsp` is passed or `MORPHEUS_LSP=1|true` (default `false`).
+pub fn effective_lsp_enabled(cli_flag: bool) -> bool {
+    let env_val = std::env::var("MORPHEUS_LSP").ok();
+    effective_lsp_enabled_with(cli_flag, env_val.as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -157,6 +199,9 @@ pub enum Command {
 
     /// Run a one-shot prompt (or dry-run preview) through any harness or model.
     Run(RunArgs),
+
+    /// Collect a bounded diff and run a read-only ranked P0-P3 review (or `--dry-run` / `--groups`).
+    Review(ReviewArgs),
 
     /// Inspect and resume durable orchestrator plan runs.
     Plan {
@@ -722,6 +767,29 @@ pub struct RunArgs {
     /// The prompt to shape or dispatch.
     #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
     pub prompt: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ReviewArgs {
+    /// Review target: `uncommitted` (default), `branch [base]`, or `<rev>`.
+    #[arg(value_name = "TARGET")]
+    pub target: Vec<String>,
+
+    /// Preview the collected diff bundle and atomic commit groups without calling a model.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output deterministic dependency-ordered atomic commit groups for the changed files.
+    #[arg(long)]
+    pub groups: bool,
+
+    /// Override harness for live read-only review execution.
+    #[arg(long, value_name = "NAME")]
+    pub harness: Option<String>,
+
+    /// Override model for live read-only review execution.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1382,4 +1450,51 @@ pub struct CompletionsArgs {
     /// Target shell (`bash`, `zsh`, or `fish`).
     #[arg(value_name = "SHELL")]
     pub shell: ShellArg,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_hashlines_enabled_respects_cli_flag_and_env() {
+        assert!(!effective_hashlines_enabled_with(false, None));
+        assert!(!effective_hashlines_enabled_with(false, Some("")));
+        assert!(!effective_hashlines_enabled_with(false, Some("0")));
+        assert!(!effective_hashlines_enabled_with(false, Some("false")));
+        assert!(effective_hashlines_enabled_with(false, Some("1")));
+        assert!(effective_hashlines_enabled_with(false, Some("true")));
+        assert!(effective_hashlines_enabled_with(false, Some(" TRUE ")));
+        assert!(effective_hashlines_enabled_with(true, None));
+        assert!(effective_hashlines_enabled_with(true, Some("0")));
+    }
+
+    #[test]
+    fn cli_parses_global_hashlines_flag() {
+        let cli = Cli::try_parse_from(["morpheus", "--hashlines", "status"]).unwrap();
+        assert!(cli.hashlines);
+        let default_cli = Cli::try_parse_from(["morpheus", "status"]).unwrap();
+        assert!(!default_cli.hashlines);
+    }
+
+    #[test]
+    fn effective_lsp_enabled_respects_cli_flag_and_env() {
+        assert!(!effective_lsp_enabled_with(false, None));
+        assert!(!effective_lsp_enabled_with(false, Some("")));
+        assert!(!effective_lsp_enabled_with(false, Some("0")));
+        assert!(!effective_lsp_enabled_with(false, Some("false")));
+        assert!(effective_lsp_enabled_with(false, Some("1")));
+        assert!(effective_lsp_enabled_with(false, Some("true")));
+        assert!(effective_lsp_enabled_with(false, Some(" TRUE ")));
+        assert!(effective_lsp_enabled_with(true, None));
+        assert!(effective_lsp_enabled_with(true, Some("0")));
+    }
+
+    #[test]
+    fn cli_parses_global_lsp_flag() {
+        let cli = Cli::try_parse_from(["morpheus", "--lsp", "status"]).unwrap();
+        assert!(cli.lsp);
+        let default_cli = Cli::try_parse_from(["morpheus", "status"]).unwrap();
+        assert!(!default_cli.lsp);
+    }
 }

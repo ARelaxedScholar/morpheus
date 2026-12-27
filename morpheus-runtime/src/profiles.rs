@@ -497,7 +497,7 @@ where
         harness: "morpheus".into(),
         adapter_tier: ProfileAdapterTier::WireOverlay,
         provider: "ollama".into(),
-        model: "qwen3.5:cloud".into(),
+        model: "kimi-k2.6:cloud".into(),
         api_key_env: None,
         has_detected_backend: false,
     }

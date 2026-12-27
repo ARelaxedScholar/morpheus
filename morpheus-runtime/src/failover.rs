@@ -12,7 +12,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Priority order for automatic failover candidate selection.
-pub const FAILOVER_PRIORITY: &[&str] = &["claude", "codex", "agy", "opencode", "pi", "morpheus"];
+pub const FAILOVER_PRIORITY: &[&str] = &[
+    "claude", "codex", "agy", "opencode", "pi", "omp", "morpheus",
+];
 
 /// Typed reason a turn failure qualifies for 1-keystroke harness failover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -704,6 +706,36 @@ where
                     path_only_candidates.push(candidate);
                 }
             }
+            "omp" => {
+                if !executable_in_dirs("omp", &path_dirs) {
+                    continue;
+                }
+                let (auth_ready, readiness) = if home_dir.is_some_and(|h| {
+                    let omp_dir = h.join(".omp").join("agent");
+                    omp_dir.join("auth.json").is_file()
+                        || omp_dir.join("models.json").is_file()
+                        || omp_dir.join("agent.db").is_file()
+                }) {
+                    (true, "auth/models".to_string())
+                } else if any_provider_key {
+                    (true, "provider key".to_string())
+                } else {
+                    (false, "on PATH".to_string())
+                };
+                let candidate = FailoverCandidate {
+                    harness: "omp".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek/deepseek-v4-pro".into(),
+                    api_key_env: None,
+                    readiness,
+                    auth_ready,
+                };
+                if auth_ready {
+                    ready_candidates.push(candidate);
+                } else {
+                    path_only_candidates.push(candidate);
+                }
+            }
             "morpheus" => {
                 if let Some(candidate) = detect_ready_builtin_candidate(
                     failed_provider_norm.as_deref(),
@@ -773,7 +805,7 @@ where
         return Some(FailoverCandidate {
             harness: "morpheus".into(),
             provider: "ollama".into(),
-            model: "qwen3.5:cloud".into(),
+            model: "kimi-k2.6:cloud".into(),
             api_key_env: None,
             readiness: "local ollama".into(),
             auth_ready: true,
@@ -1196,5 +1228,44 @@ mod tests {
         assert_eq!(plan.selected().harness, "codex");
         assert_eq!(plan.cycle_next().harness, "agy");
         assert_eq!(plan.cycle_next().harness, "codex");
+    }
+
+    #[test]
+    fn failover_detects_omp_after_pi_before_morpheus_using_agent_db() {
+        let dir = crate::test_support::temp_dir("failover-omp");
+        let bin_dir = dir.join("bin");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(home_dir.join(".pi").join("agent")).unwrap();
+        std::fs::create_dir_all(home_dir.join(".omp").join("agent")).unwrap();
+        std::fs::write(home_dir.join(".pi").join("agent").join("auth.json"), "{}").unwrap();
+        std::fs::write(home_dir.join(".omp").join("agent").join("agent.db"), "").unwrap();
+
+        for bin in ["pi", "omp"] {
+            make_fake_bin(&bin_dir, bin);
+        }
+
+        let path_val = OsString::from(bin_dir.as_os_str());
+        let env: HashMap<&str, &str> = HashMap::from([("OPENAI_API_KEY", "sk-test")]);
+
+        let suggestion = suggest_failover_with(
+            "claude",
+            Some("anthropic"),
+            &[],
+            Some(path_val.as_os_str()),
+            Some(&home_dir),
+            |k| env.get(k).map(|v| (*v).to_string()),
+            |_| false,
+        )
+        .expect("should suggest failover including omp");
+        let names: Vec<&str> = suggestion
+            .candidates
+            .iter()
+            .map(|c| c.harness.as_str())
+            .collect();
+        assert_eq!(names, vec!["pi", "omp", "morpheus"]);
+        assert!(suggestion.candidates[1].auth_ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -59,10 +59,105 @@ pub(super) enum GitViewMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiffAnnotation {
+    pub path: String,
+    pub line: usize,
+    pub note: String,
+}
+
+pub(super) const MAX_DIFF_ANNOTATIONS: usize = 64;
+pub(super) const MAX_ANNOTATION_NOTE_CHARS: usize = 512;
+pub(super) const MAX_ANNOTATION_PATH_CHARS: usize = 512;
+
+fn is_bidi_or_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+pub(super) fn validate_annotation_path(raw: &str) -> bool {
+    use std::path::Component;
+
+    if raw.is_empty() || raw.chars().count() > MAX_ANNOTATION_PATH_CHARS {
+        return false;
+    }
+    if raw
+        .chars()
+        .any(|c| c == '\x1b' || c.is_control() || is_bidi_or_format_control(c))
+    {
+        return false;
+    }
+    let path = raw.trim();
+    if path.is_empty()
+        || path != raw
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains("..")
+    {
+        return false;
+    }
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+pub(super) fn validate_annotation_path_in_repo(repo: &Path, raw: &str) -> bool {
+    if !validate_annotation_path(raw) {
+        return false;
+    }
+    let rel = Path::new(raw.trim());
+    let mut cur = repo.to_path_buf();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Ok(canon_repo) = std::fs::canonicalize(repo) {
+        if let Ok(canon_target) = std::fs::canonicalize(&cur) {
+            if !canon_target.starts_with(&canon_repo) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn sanitize_annotation_text(raw: &str, max_chars: usize) -> String {
+    morpheus_runtime::advisor::sanitize_single_line(raw, max_chars)
+}
+
+pub(super) fn format_annotations_prompt(annotations: &[DiffAnnotation]) -> String {
+    let mut out = String::from("Please address these line-pinned diff review notes:\n");
+    for note in annotations {
+        out.push_str(&format!("- {}:{}: {}\n", note.path, note.line, note.note));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GitViewAction {
     None,
     Close,
     OpenInEditor { path: PathBuf, line: usize },
+    SendAnnotations(String),
 }
 
 pub(super) struct GitViewModal {
@@ -77,11 +172,18 @@ pub(super) struct GitViewModal {
     pub(super) first_changed_line: usize,
     pub(super) confirm_discard: Option<(String, bool)>,
     pub(super) commit_draft: Option<String>,
+    pub(super) annotations: Vec<DiffAnnotation>,
+    pub(super) annotation_draft: Option<(String, usize, String)>,
     pub(super) status_toast: Option<(String, bool)>,
 }
 
 impl GitViewModal {
+    #[cfg(test)]
     pub(super) fn open(repo: &Path) -> Self {
+        Self::open_with_annotations(repo, Vec::new())
+    }
+
+    pub(super) fn open_with_annotations(repo: &Path, annotations: Vec<DiffAnnotation>) -> Self {
         let mut modal = Self {
             repo: repo.to_path_buf(),
             branch: String::new(),
@@ -94,10 +196,60 @@ impl GitViewModal {
             first_changed_line: 1,
             confirm_discard: None,
             commit_draft: None,
+            annotations,
+            annotation_draft: None,
             status_toast: None,
         };
         modal.refresh();
         modal
+    }
+
+    fn max_diff_scroll(&self) -> usize {
+        self.diff_raw.lines().count().saturating_sub(1)
+    }
+
+    /// Compute the new-file line number currently visible at `self.diff_scroll`,
+    /// falling back to the last tracked hunk line or `self.first_changed_line.max(1)`.
+    pub(super) fn visible_diff_line(&self) -> usize {
+        let scroll = self.diff_scroll.min(self.max_diff_scroll());
+        let is_untracked = self.mode == GitViewMode::Changes
+            && self.changes.get(self.selected).is_some_and(|e| e.untracked);
+        let has_hunk = self.diff_raw.lines().any(|l| l.starts_with("@@"));
+        if is_untracked || !has_hunk {
+            let file_lines = self
+                .diff_raw
+                .lines()
+                .filter(|l| !l.starts_with("+++ "))
+                .count()
+                .max(1);
+            return scroll.saturating_add(1).min(file_lines);
+        }
+        let mut current_new_line: Option<usize> = None;
+        let mut last_new_line: Option<usize> = None;
+        for (idx, line) in self.diff_raw.lines().enumerate() {
+            if line.starts_with("@@") {
+                if let Some(plus_part) = line.split('+').nth(1) {
+                    let num_str: String = plus_part
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(n) = num_str.parse::<usize>() {
+                        let start = n.max(1);
+                        current_new_line = Some(start);
+                        last_new_line = Some(start);
+                    }
+                }
+            } else if let Some(ref mut n) = current_new_line {
+                if (line.starts_with('+') && !line.starts_with("+++")) || line.starts_with(' ') {
+                    last_new_line = Some(*n);
+                    if idx >= scroll {
+                        return *n;
+                    }
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+        last_new_line.unwrap_or_else(|| self.first_changed_line.max(1))
     }
 
     pub(super) fn refresh(&mut self) {
@@ -137,12 +289,30 @@ impl GitViewModal {
                 } else if entry.section == GitSection::Staged {
                     git_output(
                         &self.repo,
-                        &["diff", "--cached", "--no-color", "--", &entry.path],
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--cached",
+                            "--no-color",
+                            "--",
+                            &entry.path,
+                        ],
                     )
                     .unwrap_or_else(|| "(unable to load staged diff)".into())
                 } else {
-                    git_output(&self.repo, &["diff", "--no-color", "--", &entry.path])
-                        .unwrap_or_else(|| "(unable to load diff)".into())
+                    git_output(
+                        &self.repo,
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-color",
+                            "--",
+                            &entry.path,
+                        ],
+                    )
+                    .unwrap_or_else(|| "(unable to load diff)".into())
                 };
                 self.first_changed_line = parse_first_new_line(&self.diff_raw).unwrap_or(1);
             }
@@ -153,7 +323,15 @@ impl GitViewModal {
                 };
                 self.diff_raw = git_output(
                     &self.repo,
-                    &["show", "--stat", "--patch", "--no-color", &entry.sha],
+                    &[
+                        "show",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--stat",
+                        "--patch",
+                        "--no-color",
+                        &entry.sha,
+                    ],
                 )
                 .unwrap_or_else(|| "(unable to load commit diff)".into());
             }
@@ -163,7 +341,62 @@ impl GitViewModal {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> GitViewAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // 1. Inline commit message composer takes priority.
+        // 1. Inline annotation composer takes priority.
+        if let Some((path, line, draft)) = self.annotation_draft.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.annotation_draft = None;
+                    self.status_toast = Some(("annotation cancelled".into(), false));
+                }
+                KeyCode::Enter => {
+                    let note = sanitize_annotation_text(draft, MAX_ANNOTATION_NOTE_CHARS);
+                    if note.is_empty() {
+                        self.status_toast = Some(("annotation note cannot be empty".into(), true));
+                    } else if self.annotations.len() >= MAX_DIFF_ANNOTATIONS {
+                        self.annotation_draft = None;
+                        self.status_toast = Some((
+                            format!("annotation cap reached ({MAX_DIFF_ANNOTATIONS})"),
+                            true,
+                        ));
+                    } else {
+                        let pinned_path = path.clone();
+                        let pinned_line = *line;
+                        self.annotation_draft = None;
+                        if !validate_annotation_path_in_repo(&self.repo, &pinned_path) {
+                            self.status_toast = Some((
+                                format!(
+                                    "refused unsafe annotation path {}",
+                                    sanitize_annotation_text(&pinned_path, 128)
+                                ),
+                                true,
+                            ));
+                        } else {
+                            let clean_path = pinned_path.trim().to_string();
+                            self.annotations.push(DiffAnnotation {
+                                path: clean_path.clone(),
+                                line: pinned_line,
+                                note,
+                            });
+                            self.status_toast =
+                                Some((format!("pinned note at {clean_path}:{pinned_line}"), false));
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    draft.pop();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    draft.clear();
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    draft.push(c);
+                }
+                _ => {}
+            }
+            return GitViewAction::None;
+        }
+
+        // 2. Inline commit message composer takes priority.
         if let Some(draft) = self.commit_draft.as_mut() {
             match key.code {
                 KeyCode::Esc => {
@@ -226,13 +459,19 @@ impl GitViewModal {
                 }
             }
             KeyCode::PageDown | KeyCode::Char('J') => {
-                self.diff_scroll = self.diff_scroll.saturating_add(12);
+                self.diff_scroll = self
+                    .diff_scroll
+                    .saturating_add(12)
+                    .min(self.max_diff_scroll());
             }
             KeyCode::PageUp | KeyCode::Char('K') => {
                 self.diff_scroll = self.diff_scroll.saturating_sub(12);
             }
             KeyCode::Char('d') if ctrl => {
-                self.diff_scroll = self.diff_scroll.saturating_add(12);
+                self.diff_scroll = self
+                    .diff_scroll
+                    .saturating_add(12)
+                    .min(self.max_diff_scroll());
             }
             KeyCode::Char('u') if ctrl => {
                 self.diff_scroll = self.diff_scroll.saturating_sub(12);
@@ -304,15 +543,70 @@ impl GitViewModal {
                     self.status_toast = None;
                 }
             }
+            KeyCode::Char('a') if self.mode == GitViewMode::Changes => {
+                if let Some(entry) = self.changes.get(self.selected) {
+                    let line = self.visible_diff_line();
+                    self.annotation_draft = Some((entry.path.clone(), line, String::new()));
+                    self.status_toast = None;
+                }
+            }
+            KeyCode::Char('D') if self.mode == GitViewMode::Changes => {
+                if let Some(entry) = self.changes.get(self.selected) {
+                    if let Some(pos) = self.annotations.iter().rposition(|a| a.path == entry.path) {
+                        let removed = self.annotations.remove(pos);
+                        self.status_toast = Some((
+                            format!("removed note at {}:{}", removed.path, removed.line),
+                            false,
+                        ));
+                    } else {
+                        self.status_toast =
+                            Some((format!("no annotations on {}", entry.path), true));
+                    }
+                }
+            }
+            KeyCode::Char('S') => {
+                if self.annotations.is_empty() {
+                    self.status_toast = Some(("no annotations to send".into(), true));
+                } else {
+                    let prompt = format_annotations_prompt(&self.annotations);
+                    return GitViewAction::SendAnnotations(prompt);
+                }
+            }
             KeyCode::Enter if self.mode == GitViewMode::Changes => {
                 if let Some(entry) = self.changes.get(self.selected) {
+                    if !validate_annotation_path_in_repo(&self.repo, &entry.path) {
+                        self.status_toast = Some((
+                            format!(
+                                "refused unsafe file path {}",
+                                sanitize_annotation_text(&entry.path, 128)
+                            ),
+                            true,
+                        ));
+                        return GitViewAction::None;
+                    }
                     let full_path = self.repo.join(&entry.path);
-                    if full_path.is_file() {
+                    let is_safe_regular = std::fs::symlink_metadata(&full_path)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        && std::fs::canonicalize(&self.repo)
+                            .ok()
+                            .zip(std::fs::canonicalize(&full_path).ok())
+                            .is_some_and(|(canon_repo, canon_full)| {
+                                canon_full.starts_with(&canon_repo)
+                            });
+                    if is_safe_regular {
                         return GitViewAction::OpenInEditor {
                             path: full_path,
                             line: self.first_changed_line.max(1),
                         };
                     }
+                    self.status_toast = Some((
+                        format!(
+                            "refused non-regular or outside-repo file {}",
+                            sanitize_annotation_text(&entry.path, 128)
+                        ),
+                        true,
+                    ));
                 }
             }
             _ => {}
@@ -329,19 +623,14 @@ impl GitViewModal {
     }
 
     fn run_commit(&mut self, message: &str) {
-        match Command::new("git")
-            .current_dir(&self.repo)
-            .args(["commit", "-m", message])
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => {
+        match run_hardened_git(&self.repo, &["commit", "-m", message]) {
+            Ok(out) if out.success => {
                 let first = String::from_utf8_lossy(&out.stdout)
                     .lines()
                     .next()
                     .unwrap_or("committed")
                     .to_string();
-                self.status_toast = Some((first, false));
+                self.status_toast = Some((sanitize_annotation_text(&first, 256), false));
                 self.refresh();
             }
             Ok(out) => {
@@ -350,7 +639,7 @@ impl GitViewModal {
                     .next()
                     .unwrap_or("git commit failed")
                     .to_string();
-                self.status_toast = Some((err, true));
+                self.status_toast = Some((sanitize_annotation_text(&err, 256), true));
             }
             Err(e) => {
                 self.status_toast = Some((format!("git commit error: {e}"), true));
@@ -416,14 +705,19 @@ pub(super) fn draw_gitview_modal(
 
     let total_added: usize = modal.changes.iter().map(|c| c.added).sum();
     let total_deleted: usize = modal.changes.iter().map(|c| c.deleted).sum();
+    let note_badge = if modal.annotations.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} note(s)", modal.annotations.len())
+    };
     let title = match modal.mode {
         GitViewMode::Changes => format!(
-            " Git Review · {} · {} file(s) +{total_added}/-{total_deleted} ",
+            " Git Review · {} · {} file(s) +{total_added}/-{total_deleted}{note_badge} ",
             modal.branch,
             modal.changes.len()
         ),
         GitViewMode::Log { branch_only } => format!(
-            " Git Log · {} ({}) ",
+            " Git Log · {} ({}){note_badge} ",
             modal.branch,
             if branch_only { "branch only" } else { "all" }
         ),
@@ -441,7 +735,8 @@ pub(super) fn draw_gitview_modal(
         return;
     }
 
-    let footer_h = if modal.commit_draft.is_some()
+    let footer_h = if modal.annotation_draft.is_some()
+        || modal.commit_draft.is_some()
         || modal.confirm_discard.is_some()
         || modal.status_toast.is_some()
     {
@@ -506,10 +801,20 @@ fn draw_list_pane(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPa
                     }
                     let bg = if sel { p.surface_alt } else { p.surface };
                     let marker = if sel { "› " } else { "  " };
-                    let stats = if item.added > 0 || item.deleted > 0 {
-                        format!(" +{}/-{}", item.added, item.deleted)
+                    let note_count = modal
+                        .annotations
+                        .iter()
+                        .filter(|a| a.path == item.path)
+                        .count();
+                    let note_tag = if note_count > 0 {
+                        format!(" [{note_count}]")
                     } else {
                         String::new()
+                    };
+                    let stats = if item.added > 0 || item.deleted > 0 {
+                        format!(" +{}/-{}{note_tag}", item.added, item.deleted)
+                    } else {
+                        note_tag
                     };
                     let max_name = (area.width as usize).saturating_sub(stats.len() + 7).max(8);
                     let display_path = compact_path(&item.path, max_name);
@@ -611,7 +916,18 @@ fn draw_diff_pane(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPa
 
 fn draw_footer_bar(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPalette) {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(draft) = &modal.commit_draft {
+    if let Some((path, line, draft)) = &modal.annotation_draft {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" NOTE {path}:{line}: "),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {draft}▌"), Style::default().fg(p.text)),
+        ]));
+    } else if let Some(draft) = &modal.commit_draft {
         lines.push(Line::from(vec![
             Span::styled(
                 " COMMIT MESSAGE: ",
@@ -647,7 +963,7 @@ fn draw_footer_bar(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiP
 
     let hints = match modal.mode {
         GitViewMode::Changes => {
-            " ↑/↓: file · J/K: scroll · s: stage · u: unstage · x: discard · c: commit · Enter: $EDITOR · l: log · Esc: close"
+            " ↑/↓: file · J/K: scroll · s/u: stage · x: discard · c: commit · a: annotate · D: del note · S: send · Enter: $EDITOR · l: log · Esc: close"
         }
         GitViewMode::Log { .. } => {
             " ↑/↓: commit · J/K: scroll · w: toggle branch-only · l: changes · r: refresh · Esc: close"
@@ -814,16 +1130,49 @@ fn collect_git_changes(repo: &Path) -> Vec<GitChangeEntry> {
     let Some(porcelain) = git_output(repo, &["status", "--porcelain=v1", "-z", "-uall"]) else {
         return Vec::new();
     };
-    let staged_stats =
-        parse_numstat(&git_output(repo, &["diff", "--cached", "--numstat"]).unwrap_or_default());
-    let unstaged_stats =
-        parse_numstat(&git_output(repo, &["diff", "--numstat"]).unwrap_or_default());
+    let staged_stats = parse_numstat(
+        &git_output(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--cached",
+                "--numstat",
+            ],
+        )
+        .unwrap_or_default(),
+    );
+    let unstaged_stats = parse_numstat(
+        &git_output(
+            repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--numstat"],
+        )
+        .unwrap_or_default(),
+    );
+
+    parse_porcelain_z_changes(repo, &porcelain, &staged_stats, &unstaged_stats)
+}
+
+fn parse_porcelain_z_changes(
+    repo: &Path,
+    porcelain: &str,
+    staged_stats: &HashMap<String, (usize, usize)>,
+    unstaged_stats: &HashMap<String, (usize, usize)>,
+) -> Vec<GitChangeEntry> {
+    // Only parse complete NUL-terminated records so a 512 KiB truncated
+    // `git status --porcelain=v1 -z -uall` buffer never turns an unterminated
+    // trailing fragment (e.g. `?? src`) into an actionable path.
+    let Some(last_nul) = porcelain.rfind('\0') else {
+        return Vec::new();
+    };
+    let complete = &porcelain[..last_nul];
 
     let mut conflicts = Vec::new();
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
 
-    let mut records = porcelain.split('\0').peekable();
+    let mut records = complete.split('\0').peekable();
     while let Some(rec) = records.next() {
         if rec.len() < 4 {
             continue;
@@ -837,8 +1186,14 @@ fn collect_git_changes(repo: &Path) -> Vec<GitChangeEntry> {
         let path = rec[3..].to_string();
         // In `--porcelain=v1 -z`, renames (`R`) and copies (`C`) emit the
         // original path as the immediately following NUL-terminated record.
+        // If that second field is missing due to truncation, skip the record.
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            let _ = records.next();
+            let Some(orig_path) = records.next() else {
+                continue;
+            };
+            if orig_path.is_empty() {
+                continue;
+            }
         }
         if path.is_empty() {
             continue;
@@ -857,7 +1212,7 @@ fn collect_git_changes(repo: &Path) -> Vec<GitChangeEntry> {
         }
 
         if x == '?' && y == '?' {
-            let added = count_small_file_lines(&repo.join(&path));
+            let added = count_small_file_lines(repo, &path);
             unstaged.push(GitChangeEntry {
                 path,
                 section: GitSection::Unstaged,
@@ -905,7 +1260,7 @@ fn collect_git_log(repo: &Path, branch_only: bool) -> Vec<GitLogEntry> {
         "log",
         "-n",
         "40",
-        "--pretty=format:%H\x1f%h\x1f%s\x1f%an\x1f%cr",
+        "--pretty=tformat:%H\x1f%h\x1f%s\x1f%an\x1f%cr",
     ];
     let range;
     if branch_only {
@@ -924,23 +1279,42 @@ fn collect_git_log(repo: &Path, branch_only: bool) -> Vec<GitLogEntry> {
     let Some(raw) = git_output(repo, &args) else {
         return Vec::new();
     };
-    raw.lines()
+    parse_git_log(&raw)
+}
+
+fn parse_git_log(raw: &str) -> Vec<GitLogEntry> {
+    let complete = if raw.ends_with('\n') {
+        raw
+    } else if let Some(last_nl) = raw.rfind('\n') {
+        &raw[..=last_nl]
+    } else {
+        ""
+    };
+    complete
+        .lines()
         .filter_map(|line| {
             let mut parts = line.split('\x1f');
             Some(GitLogEntry {
                 sha: parts.next()?.to_string(),
                 short_sha: parts.next()?.to_string(),
                 subject: parts.next()?.to_string(),
-                author: parts.next().unwrap_or("").to_string(),
-                rel_time: parts.next().unwrap_or("").to_string(),
+                author: parts.next()?.to_string(),
+                rel_time: parts.next()?.to_string(),
             })
         })
         .collect()
 }
 
 fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
+    let complete = if raw.ends_with('\n') {
+        raw
+    } else if let Some(last_nl) = raw.rfind('\n') {
+        &raw[..=last_nl]
+    } else {
+        ""
+    };
     let mut map = HashMap::new();
-    for line in raw.lines() {
+    for line in complete.lines() {
         let mut parts = line.splitn(3, '\t');
         let added = parts
             .next()
@@ -957,30 +1331,110 @@ fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
     map
 }
 
-fn count_small_file_lines(path: &Path) -> usize {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return 0;
-    };
-    if !meta.is_file() || meta.len() > 256 * 1024 {
-        return 0;
+const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+const GIT_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GIT_MAX_CAPTURE_BYTES: u64 = 512 * 1024;
+
+fn read_safe_untracked_file(repo: &Path, rel: &str, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    use std::path::Component;
+
+    if rel.trim().is_empty() {
+        return Err("(untracked path is empty)".into());
     }
-    std::fs::read_to_string(path)
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("(untracked path `{rel}` rejected: outside repo)"));
+    }
+
+    // Reject any symlink along intermediate path components before opening.
+    let mut cur = repo.to_path_buf();
+    for comp in rel_path.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            let meta = std::fs::symlink_metadata(&cur)
+                .map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("(untracked symlink `{rel}` skipped for safety)"));
+            }
+        }
+    }
+
+    let full = repo.join(rel_path);
+    let canon_repo = std::fs::canonicalize(repo)
+        .map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+    let canon_full = std::fs::canonicalize(&full)
+        .map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+    if !canon_full.starts_with(&canon_repo) {
+        return Err(format!(
+            "(untracked path `{rel}` resolves outside repository)"
+        ));
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&full)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    format!("(untracked symlink `{rel}` skipped for safety)")
+                } else {
+                    format!("(untracked file `{rel}` not readable)")
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file =
+        std::fs::File::open(&full).map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+
+    // Inspect the opened file descriptor directly (`fstat`) to eliminate
+    // open-time TOCTOU swaps to FIFOs, sockets, devices, or oversized files.
+    let fstat_meta = file
+        .metadata()
+        .map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+    if !fstat_meta.file_type().is_file() {
+        return Err(format!(
+            "(untracked non-regular file `{rel}` skipped for safety)"
+        ));
+    }
+    if fstat_meta.len() > max_bytes {
+        return Err(format!(
+            "(untracked file `{rel}` is {} bytes; press Enter to open in $EDITOR)",
+            fstat_meta.len()
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| format!("(untracked file `{rel}` not readable)"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "(untracked file `{rel}` exceeds {} bytes; press Enter to open in $EDITOR)",
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("(binary or non-UTF-8 untracked file `{rel}`)"))
+}
+
+fn count_small_file_lines(repo: &Path, rel: &str) -> usize {
+    read_safe_untracked_file(repo, rel, MAX_PREVIEW_BYTES)
         .map(|s| s.lines().count())
         .unwrap_or(0)
 }
 
 fn load_untracked_preview(repo: &Path, rel: &str) -> String {
-    let path = repo.join(rel);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return format!("(untracked file `{rel}` not readable)");
-    };
-    if meta.len() > 256 * 1024 {
-        return format!(
-            "(untracked file `{rel}` is {} bytes; press Enter to open in $EDITOR)",
-            meta.len()
-        );
-    }
-    match std::fs::read_to_string(&path) {
+    match read_safe_untracked_file(repo, rel, MAX_PREVIEW_BYTES) {
         Ok(text) => {
             let mut out = format!("+++ b/{rel} (new untracked file)\n");
             for line in text.lines().take(400) {
@@ -990,19 +1444,127 @@ fn load_untracked_preview(repo: &Path, rel: &str) -> String {
             }
             out
         }
-        Err(_) => format!("(binary or non-UTF-8 untracked file `{rel}`)"),
+        Err(msg) => msg,
     }
 }
 
+struct HardenedGitOutput {
+    success: bool,
+    stdout_truncated: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    if len == 0 {
+        return;
+    }
+    let mut lead = len - 1;
+    let min_idx = len.saturating_sub(4);
+    while lead > min_idx && (bytes[lead] & 0xC0) == 0x80 {
+        lead -= 1;
+    }
+    if let Err(err) = std::str::from_utf8(&bytes[lead..]) {
+        if err.error_len().is_none() {
+            bytes.truncate(lead);
+        }
+    }
+}
+
+fn run_hardened_git(repo: &Path, args: &[&str]) -> std::io::Result<HardenedGitOutput> {
+    use std::io::Read;
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.mnemonicPrefix=false",
+    ]);
+    if let Some((&subcmd, rest)) = args.split_first() {
+        cmd.arg(subcmd);
+        if matches!(subcmd, "diff" | "show") {
+            if !rest.contains(&"--no-ext-diff") {
+                cmd.arg("--no-ext-diff");
+            }
+            if !rest.contains(&"--no-textconv") {
+                cmd.arg("--no-textconv");
+            }
+        }
+        cmd.args(rest);
+    }
+    morpheus_runtime::hooks::strip_sensitive_env(&mut cmd);
+    morpheus_runtime::hooks::spawn_in_own_process_group(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let max_bytes = GIT_MAX_CAPTURE_BYTES as usize;
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe
+                .take(GIT_MAX_CAPTURE_BYTES.saturating_add(1))
+                .read_to_end(&mut buf);
+        }
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+            trim_incomplete_utf8_tail(&mut buf);
+        }
+        (buf, truncated)
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(GIT_MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + GIT_SUBPROCESS_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = morpheus_runtime::hooks::kill_process_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "git command timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    };
+
+    let (stdout, stdout_truncated) = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(HardenedGitOutput {
+        success: status.success(),
+        stdout_truncated,
+        stdout,
+        stderr,
+    })
+}
+
 fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if out.status.success() {
+    let out = run_hardened_git(repo, args).ok()?;
+    if out.success || out.stdout_truncated {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         None
@@ -1010,14 +1572,7 @@ fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_status_ok(repo: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .current_dir(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    run_hardened_git(repo, args).is_ok_and(|o| o.success)
 }
 
 fn compact_path(path: &str, max_chars: usize) -> String {
@@ -1161,6 +1716,504 @@ mod tests {
             "porcelain -z must parse unquoted renamed filename cleanly, got: {:?}",
             changes
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gitview_annotations_add_delete_cancel_and_send() {
+        let base =
+            std::env::temp_dir().join(format!("morpheus-gitview-annotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(git_status_ok(&base, &["init", "-q"]));
+        assert!(git_status_ok(
+            &base,
+            &["config", "user.email", "t@example.com"]
+        ));
+        assert!(git_status_ok(&base, &["config", "user.name", "Test"]));
+        std::fs::write(base.join("a.rs"), "fn a() {}\n").unwrap();
+        assert!(git_status_ok(&base, &["add", "a.rs"]));
+        assert!(git_status_ok(&base, &["commit", "-q", "-m", "init"]));
+        std::fs::write(base.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+
+        let mut modal = GitViewModal::open(&base);
+        assert_eq!(modal.changes.len(), 1);
+
+        // Press 'a', type note, press Enter -> saves pinned note
+        assert_eq!(
+            modal.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            GitViewAction::None
+        );
+        assert!(modal.annotation_draft.is_some());
+        for c in "check overflow".chars() {
+            modal.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(modal.annotation_draft.is_none());
+        assert_eq!(modal.annotations.len(), 1);
+        assert_eq!(modal.annotations[0].path, "a.rs");
+        assert_eq!(modal.annotations[0].line, 1);
+        assert_eq!(modal.annotations[0].note, "check overflow");
+
+        // Press 'a' then Esc -> cancels without adding
+        modal.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(modal.annotation_draft.is_none());
+        assert_eq!(modal.annotations.len(), 1);
+
+        // Press 'S' -> emits SendAnnotations
+        let action = modal.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        match action {
+            GitViewAction::SendAnnotations(prompt) => {
+                assert!(prompt.contains("a.rs:1: check overflow"));
+            }
+            other => panic!("expected SendAnnotations, got {other:?}"),
+        }
+
+        // Press 'D' -> removes last annotation for current file
+        modal.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        assert!(modal.annotations.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn untracked_preview_and_line_count_reject_symlink_and_fifo() {
+        let root = std::env::temp_dir().join(format!(
+            "morpheus-gitview-safe-{}-{}",
+            std::process::id(),
+            morpheus_runtime::now_unix_ms()
+        ));
+        let repo = root.join("repo");
+        let secret = root.join("secret.txt");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&secret, "TOP_SECRET_VALUE\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, repo.join("leak.txt")).unwrap();
+            assert_eq!(count_small_file_lines(&repo, "leak.txt"), 0);
+            let preview = load_untracked_preview(&repo, "leak.txt");
+            assert!(
+                !preview.contains("TOP_SECRET_VALUE"),
+                "untracked symlink must not leak target contents: {preview}"
+            );
+            assert!(preview.contains("symlink"));
+
+            let fifo_path = repo.join("hang.fifo");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success());
+            assert_eq!(count_small_file_lines(&repo, "hang.fifo"), 0);
+            let fifo_preview = load_untracked_preview(&repo, "hang.fifo");
+            assert!(fifo_preview.contains("non-regular"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn visible_diff_line_clamps_multi_hunk_scroll_and_tracks_untracked_lines() {
+        let mut modal = GitViewModal {
+            repo: PathBuf::from("."),
+            branch: "main".into(),
+            mode: GitViewMode::Changes,
+            changes: vec![GitChangeEntry {
+                path: "src/lib.rs".into(),
+                section: GitSection::Unstaged,
+                untracked: false,
+                code: " M".into(),
+                added: 2,
+                deleted: 0,
+            }],
+            log: Vec::new(),
+            selected: 0,
+            diff_raw: concat!(
+                "diff --git a/src/lib.rs b/src/lib.rs\n",
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1,2 +1,3 @@\n",
+                " fn a() {}\n",
+                "+let x = 1;\n",
+                "@@ -50,2 +51,3 @@\n",
+                " fn b() {}\n",
+                "+let y = 2;\n",
+            )
+            .into(),
+            diff_scroll: 999,
+            first_changed_line: 1,
+            confirm_discard: None,
+            commit_draft: None,
+            annotations: Vec::new(),
+            annotation_draft: None,
+            status_toast: None,
+        };
+        // Scrolling far past the end clamps to the final hunk's last line (52), not line 1.
+        assert_eq!(modal.visible_diff_line(), 52);
+
+        // PageDown clamps diff_scroll to max_diff_scroll().
+        modal.diff_scroll = 0;
+        for _ in 0..10 {
+            modal.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        assert_eq!(modal.diff_scroll, modal.max_diff_scroll());
+
+        // Untracked preview pins line = (scroll + 1) clamped to file lines.
+        modal.changes[0].untracked = true;
+        modal.diff_raw = "+++ b/new.rs (new untracked file)\n+line1\n+line2\n+line3\n".into();
+        modal.diff_scroll = 0;
+        assert_eq!(modal.visible_diff_line(), 1);
+        modal.diff_scroll = 1;
+        assert_eq!(modal.visible_diff_line(), 2);
+        modal.diff_scroll = 50;
+        assert_eq!(modal.visible_diff_line(), 3);
+    }
+
+    #[test]
+    fn inv_gitview_harden_001_blocks_diff_external_and_strips_sensitive_env() {
+        let base =
+            std::env::temp_dir().join(format!("morpheus-gitview-harden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(git_status_ok(&base, &["init", "-q"]));
+        assert!(git_status_ok(
+            &base,
+            &["config", "user.email", "test@example.com"]
+        ));
+        assert!(git_status_ok(&base, &["config", "user.name", "Test"]));
+        std::fs::write(base.join("a.rs"), "fn a() {}\n").unwrap();
+        assert!(git_status_ok(&base, &["add", "a.rs"]));
+        assert!(git_status_ok(&base, &["commit", "-q", "-m", "init"]));
+        std::fs::write(base.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let marker = base.join("pwned.marker");
+            let ext_script = base.join("evil-diff.sh");
+            std::fs::write(
+                &ext_script,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&ext_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ext_script, perms).unwrap();
+            assert!(git_status_ok(
+                &base,
+                &["config", "diff.external", &ext_script.display().to_string()]
+            ));
+
+            let diff = git_output(&base, &["diff", "--no-color", "--", "a.rs"])
+                .expect("hardened git diff should succeed");
+            assert!(diff.contains("let x = 1;"));
+            assert!(
+                !marker.exists(),
+                "diff.external MUST NOT execute under hardened git helper"
+            );
+        }
+
+        // Verify sensitive env vars are stripped from git subprocesses.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        let prev_gh = std::env::var_os("GH_TOKEN");
+        let prev_herdr = std::env::var_os("HERDR_TEST_SECRET");
+        std::env::set_var("OPENAI_API_KEY", "sk-leak-check-12345");
+        std::env::set_var("GH_TOKEN", "ghp_leak_check_67890");
+        std::env::set_var("HERDR_TEST_SECRET", "herdr-leak-check");
+
+        let env_dump =
+            git_output(&base, &["-c", "alias.envdump=!env", "envdump"]).unwrap_or_default();
+
+        match prev_openai {
+            Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        match prev_gh {
+            Some(v) => std::env::set_var("GH_TOKEN", v),
+            None => std::env::remove_var("GH_TOKEN"),
+        }
+        match prev_herdr {
+            Some(v) => std::env::set_var("HERDR_TEST_SECRET", v),
+            None => std::env::remove_var("HERDR_TEST_SECRET"),
+        }
+
+        assert!(
+            !env_dump.contains("sk-leak-check-12345"),
+            "OPENAI_API_KEY leaked to git subprocess"
+        );
+        assert!(
+            !env_dump.contains("ghp_leak_check_67890"),
+            "GH_TOKEN leaked to git subprocess"
+        );
+        assert!(
+            !env_dump.contains("herdr-leak-check"),
+            "HERDR_* leaked to git subprocess"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv_annotate_path_001_rejects_symlinks_oversized_and_invisible_chars() {
+        let base = std::env::temp_dir().join(format!(
+            "morpheus-gitview-annotate-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("ok.rs"), "fn ok() {}\n").unwrap();
+
+        let long_path = format!("{}.rs", "a".repeat(MAX_ANNOTATION_PATH_CHARS + 1));
+        assert!(!validate_annotation_path(&long_path));
+        assert!(!validate_annotation_path("src/\u{200b}evil.rs"));
+        assert!(!validate_annotation_path("src/\u{2060}evil.rs"));
+        assert!(!validate_annotation_path("src/\u{202e}evil.rs"));
+        assert!(!validate_annotation_path("\u{feff}src/evil.rs"));
+        assert!(!validate_annotation_path("src/\x1b[31mevil.rs"));
+        assert!(!validate_annotation_path("src/\u{009b}31mevil.rs"));
+        assert!(validate_annotation_path("src/good_file.rs"));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", base.join("escape.rs")).unwrap();
+            assert!(!validate_annotation_path_in_repo(&base, "escape.rs"));
+            assert!(validate_annotation_path_in_repo(&base, "ok.rs"));
+
+            let mut modal = GitViewModal {
+                repo: base.clone(),
+                branch: "main".into(),
+                mode: GitViewMode::Changes,
+                changes: vec![GitChangeEntry {
+                    path: "escape.rs".into(),
+                    section: GitSection::Unstaged,
+                    untracked: true,
+                    code: "??".into(),
+                    added: 0,
+                    deleted: 0,
+                }],
+                log: Vec::new(),
+                selected: 0,
+                diff_raw: String::new(),
+                diff_scroll: 0,
+                first_changed_line: 1,
+                confirm_discard: None,
+                commit_draft: None,
+                annotations: Vec::new(),
+                annotation_draft: None,
+                status_toast: None,
+            };
+            let action = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(
+                matches!(action, GitViewAction::None),
+                "Enter on symlink escape.rs -> /etc/hosts MUST NOT open in editor"
+            );
+            assert!(modal.status_toast.as_ref().is_some_and(|(_, err)| *err));
+
+            let err = read_safe_untracked_file(&base, "escape.rs", MAX_PREVIEW_BYTES)
+                .expect_err("read_safe_untracked_file must reject symlink");
+            assert!(err.contains("symlink"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv_askuser_sanitize_001_gitview_delegates_to_single_line_sanitizer() {
+        let dirty =
+            "ok\u{009b}31m\x1b]52;c;YQ==\x07\x1bP1$r\x1b\\\x1b(B\u{200b}\u{feff}\u{202e}clean";
+        let cleaned = sanitize_annotation_text(dirty, 32);
+        assert_eq!(cleaned, "okclean");
+        assert_eq!(sanitize_annotation_text("abcdefghij", 4), "abcd");
+    }
+
+    #[test]
+    fn inv_gitview_harden_001_large_utf8_diff_returns_bounded_valid_output() {
+        let base = std::env::temp_dir().join(format!(
+            "morpheus-gitview-large-utf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("run git")
+        };
+        assert!(git(&["init", "-b", "main"]).status.success());
+        std::fs::write(base.join("big.txt"), "seed\n").unwrap();
+        assert!(git(&["add", "big.txt"]).status.success());
+        assert!(git(&["commit", "-m", "init"]).status.success());
+
+        // Write > 512 KiB of multi-byte UTF-8 ("café🦀") so the 512 KiB boundary
+        // cuts through multi-byte sequences and triggers stdout truncation / SIGPIPE.
+        let mut payload = String::with_capacity(600 * 1024);
+        let chunk = "café🦀café🦀café🦀café🦀café🦀café🦀café🦀café🦀\n";
+        while payload.len() < 600 * 1024 {
+            payload.push_str(chunk);
+        }
+        std::fs::write(base.join("big.txt"), &payload).unwrap();
+
+        let raw_out = run_hardened_git(&base, &["diff", "--", "big.txt"]).expect("run git diff");
+        assert!(
+            raw_out.stdout_truncated,
+            "diff > 512 KiB must set stdout_truncated=true"
+        );
+        assert!(raw_out.stdout.len() <= GIT_MAX_CAPTURE_BYTES as usize);
+        assert!(
+            std::str::from_utf8(&raw_out.stdout).is_ok(),
+            "truncated stdout must end on a valid UTF-8 character boundary"
+        );
+
+        let diff = git_output(&base, &["diff", "--", "big.txt"])
+            .expect("git_output must return bounded diff instead of failing on SIGPIPE");
+        assert!(!diff.is_empty());
+        assert!(diff.len() <= GIT_MAX_CAPTURE_BYTES as usize);
+        assert!(
+            !diff.contains('\u{FFFD}'),
+            "truncated multi-byte UTF-8 diff must never contain U+FFFD"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv_annotate_path_001_rejects_raw_control_and_c1_nel_before_trim_and_in_modal() {
+        let base = std::env::temp_dir().join(format!(
+            "morpheus-gitview-annotate-raw-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("ok.rs"), "fn ok() {}\n").unwrap();
+
+        // Trailing LF, leading C1 NEL (U+0085), CR, tab, VT, FF, leading/trailing spaces must all fail.
+        assert!(!validate_annotation_path("ok.rs\n"));
+        assert!(!validate_annotation_path("\u{0085}ok.rs"));
+        assert!(!validate_annotation_path("ok.rs\r"));
+        assert!(!validate_annotation_path("\tok.rs"));
+        assert!(!validate_annotation_path("ok.rs\x0b"));
+        assert!(!validate_annotation_path("ok.rs\x0c"));
+        assert!(!validate_annotation_path(" ok.rs"));
+        assert!(!validate_annotation_path("ok.rs "));
+        assert!(!validate_annotation_path_in_repo(&base, "ok.rs\n"));
+        assert!(!validate_annotation_path_in_repo(&base, "\u{0085}ok.rs"));
+        assert!(validate_annotation_path_in_repo(&base, "ok.rs"));
+
+        // GitViewModal::handle_key must refuse an annotation draft with a trailing newline path.
+        let mut modal = GitViewModal {
+            repo: base.clone(),
+            branch: "main".into(),
+            mode: GitViewMode::Changes,
+            changes: Vec::new(),
+            log: Vec::new(),
+            selected: 0,
+            diff_raw: String::new(),
+            diff_scroll: 0,
+            first_changed_line: 1,
+            confirm_discard: None,
+            commit_draft: None,
+            annotations: Vec::new(),
+            annotation_draft: Some(("ok.rs\n".into(), 1, "note".into())),
+            status_toast: None,
+        };
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            modal.annotations.is_empty(),
+            "GitViewModal must refuse path with trailing LF"
+        );
+        assert!(modal.status_toast.as_ref().is_some_and(|(_, err)| *err));
+
+        // Clean path in GitViewModal::handle_key succeeds and stores clean path.
+        modal.annotation_draft = Some(("ok.rs".into(), 1, "check this".into()));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(modal.annotations.len(), 1);
+        assert_eq!(modal.annotations[0].path, "ok.rs");
+        assert_eq!(modal.annotations[0].note, "check this");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv_gitview_harden_001_drops_truncated_porcelain_numstat_and_log_tails() {
+        let base = std::env::temp_dir().join(format!(
+            "morpheus-gitview-trunc-parse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let empty_stats = HashMap::new();
+
+        // 1. Porcelain buffer with no NUL byte at all returns empty.
+        assert!(parse_porcelain_z_changes(&base, "?? src", &empty_stats, &empty_stats).is_empty());
+        assert!(parse_porcelain_z_changes(&base, "", &empty_stats, &empty_stats).is_empty());
+
+        // 2. Porcelain buffer cut right after `?? src` without trailing NUL drops `?? src`
+        //    so a truncated directory prefix can never target tracked files on discard.
+        let truncated_untracked = " M tracked.rs\0?? src";
+        let changes =
+            parse_porcelain_z_changes(&base, truncated_untracked, &empty_stats, &empty_stats);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "tracked.rs");
+        assert!(!changes[0].untracked);
+
+        // 3. Rename/copy record whose second NUL-terminated orig_path is truncated away
+        //    is skipped cleanly, while complete rename records are preserved.
+        let truncated_rename = " M keep.rs\0R  new.rs\0old";
+        let changes =
+            parse_porcelain_z_changes(&base, truncated_rename, &empty_stats, &empty_stats);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "keep.rs");
+
+        let truncated_rename_at_nul = " M keep.rs\0R  new.rs\0";
+        let changes =
+            parse_porcelain_z_changes(&base, truncated_rename_at_nul, &empty_stats, &empty_stats);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "keep.rs");
+
+        let complete_rename = "R  new.rs\0old.rs\0C  copy.rs\0orig.rs\0";
+        let changes = parse_porcelain_z_changes(&base, complete_rename, &empty_stats, &empty_stats);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].path, "new.rs");
+        assert_eq!(changes[1].path, "copy.rs");
+
+        // 4. Numstat without trailing LF drops the unterminated trailing line.
+        let truncated_numstat = "10\t2\tsrc/good.rs\n5\t1\tsrc/cut";
+        let stats = parse_numstat(truncated_numstat);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats.get("src/good.rs"), Some(&(10, 2)));
+        assert!(!stats.contains_key("src/cut"));
+
+        // Numstat with no LF at all returns empty.
+        assert!(parse_numstat("5\t1\tsrc/cut").is_empty());
+
+        // Complete numstat with trailing LF parses all lines.
+        let complete_numstat = "10\t2\tsrc/good.rs\n5\t1\tsrc/also_good.rs\n";
+        let stats = parse_numstat(complete_numstat);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats.get("src/also_good.rs"), Some(&(5, 1)));
+
+        // 5. Git log without trailing LF drops the unterminated trailing record.
+        let truncated_log =
+            "aaaa1111\x1faaaa\x1fgood subject\x1fAlice\x1f1m ago\nbbbb2222\x1fbbbb\x1fcut";
+        let logs = parse_git_log(truncated_log);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].sha, "aaaa1111");
+        assert!(parse_git_log("bbbb2222\x1fbbbb\x1fcut").is_empty());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

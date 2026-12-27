@@ -63,6 +63,10 @@ pub enum RuleTrigger {
     /// Inline when any `globs`/`paths` pattern matches an active path;
     /// otherwise emit as a 1-line `[rule pointer]`.
     Glob,
+    /// Time-Traveling Stream Rule (TTSR): zero prompt tokens on normal turns;
+    /// compiled regexes watch streamed assistant output and tool calls,
+    /// rewinding and injecting the rule only when a pattern matches.
+    StreamRegex,
 }
 
 /// One discovered project or global user instruction/rule file.
@@ -79,9 +83,11 @@ pub struct ProjectInstruction {
     pub description: Option<String>,
     /// Optional path glob filters declared via `globs` or `paths` frontmatter.
     pub globs: Vec<String>,
-    /// Rule activation mode (`always_on`, `model_decision`, or `glob`).
+    /// Optional regex patterns for `RuleTrigger::StreamRegex` (TTSR) rules.
+    pub stream_patterns: Vec<String>,
+    /// Rule activation mode (`always_on`, `model_decision`, `glob`, or `stream_regex`).
     pub trigger: RuleTrigger,
-    /// `true` for global user rules (`~/.config/morpheus`, `~/.claude`, `~/.gemini`).
+    /// `true` for global user rules (`~/.config/morpheus`, `~/.claude`, `~/.gemini`, `~/.omp`).
     pub is_global: bool,
 }
 
@@ -90,7 +96,7 @@ impl ProjectInstruction {
     pub fn should_inline(&self, active_paths: &[&str]) -> bool {
         match self.trigger {
             RuleTrigger::AlwaysOn => true,
-            RuleTrigger::ModelDecision => false,
+            RuleTrigger::ModelDecision | RuleTrigger::StreamRegex => false,
             RuleTrigger::Glob => {
                 !self.globs.is_empty()
                     && active_paths
@@ -157,6 +163,7 @@ fn fallback_summary(body: &str, source: &str) -> String {
 struct RuleFrontmatter {
     description: Option<String>,
     globs: Vec<String>,
+    stream_patterns: Vec<String>,
     trigger: Option<RuleTrigger>,
 }
 
@@ -211,12 +218,32 @@ fn parse_rule_frontmatter(raw: &str) -> RuleFrontmatter {
                 }
                 out.globs.extend(parse_inline_list(value));
             }
+            "pattern" | "patterns" => {
+                if value.is_empty() {
+                    let (items, next_idx) = parse_yaml_list_block(&lines, index + 1);
+                    out.stream_patterns.extend(items);
+                    index = next_idx;
+                    continue;
+                }
+                let is_inline_yaml_list = value.starts_with('[')
+                    && value.ends_with(']')
+                    && (key == "patterns" || value.contains('"') || value.contains('\''));
+                if is_inline_yaml_list {
+                    out.stream_patterns.extend(parse_inline_list(value));
+                } else {
+                    let pat = unquote(value);
+                    if !pat.is_empty() {
+                        out.stream_patterns.push(pat);
+                    }
+                }
+            }
             "trigger" => {
                 let norm = unquote(value).to_ascii_lowercase().replace('-', "_");
                 out.trigger = match norm.as_str() {
                     "always_on" | "always" => Some(RuleTrigger::AlwaysOn),
                     "model_decision" | "on_demand" | "manual" => Some(RuleTrigger::ModelDecision),
                     "glob" | "globs" | "path" | "paths" => Some(RuleTrigger::Glob),
+                    "stream_regex" | "ttsr" | "stream" => Some(RuleTrigger::StreamRegex),
                     _ => None,
                 };
             }
@@ -250,7 +277,9 @@ fn load_rule_file(
 
     let (fm_raw, content_after) = split_frontmatter(trimmed_raw);
     let fm = fm_raw.map(parse_rule_frontmatter).unwrap_or_default();
-    let default_trigger = if !fm.globs.is_empty() {
+    let default_trigger = if !fm.stream_patterns.is_empty() {
+        RuleTrigger::StreamRegex
+    } else if !fm.globs.is_empty() {
         RuleTrigger::Glob
     } else {
         RuleTrigger::AlwaysOn
@@ -277,6 +306,7 @@ fn load_rule_file(
         body,
         description: fm.description,
         globs: fm.globs,
+        stream_patterns: fm.stream_patterns,
         trigger,
         is_global,
     })
@@ -445,6 +475,7 @@ fn collect_global_instructions_into(
         (".config/morpheus/AGENTS.md", "global-morpheus"),
         (".claude/CLAUDE.md", "global-claude"),
         (".gemini/GEMINI.md", "global-gemini"),
+        (".omp/agent/AGENTS.md", "global-omp"),
     ];
     for &(rel, source) in global_files {
         let candidate = home.join(rel);
@@ -463,6 +494,7 @@ fn collect_global_instructions_into(
     let global_dirs: &[(&str, &str)] = &[
         (".config/morpheus/rules", "global-morpheus-rules"),
         (".gemini/config/rules", "global-gemini-rules"),
+        (".omp/agent/rules", "global-omp-rules"),
     ];
     for &(rel, source) in global_dirs {
         let rel_prefix = format!("~/{rel}");
@@ -525,6 +557,9 @@ fn render_rules_slice(files: Vec<ProjectInstruction>, active_paths: &[&str]) -> 
     let mut pointers: Vec<String> = Vec::new();
 
     for file in files {
+        if file.trigger == RuleTrigger::StreamRegex {
+            continue;
+        }
         if !file.should_inline(active_paths) {
             pointers.push(file.pointer_line());
             continue;
@@ -603,6 +638,43 @@ pub fn render_instructions_for(workspace: Option<&Path>, active_paths: &[&str]) 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let trusted = workspace.is_some_and(crate::trust::is_workspace_trusted);
     render_all_instructions_block(workspace, home.as_deref(), trusted, active_paths)
+}
+
+/// One compiled Time-Traveling Stream Rule (TTSR).
+#[derive(Debug, Clone)]
+pub struct CompiledTtsrRule {
+    pub relative_path: String,
+    pub sha256: String,
+    pub pattern: String,
+    pub body: String,
+    pub regex: crate::hooks::Regex,
+}
+
+/// Compile all valid `RuleTrigger::StreamRegex` rules from `rules`, skipping
+/// invalid regex patterns cleanly without panicking.
+pub fn compile_ttsr_rules(rules: &[ProjectInstruction]) -> Vec<CompiledTtsrRule> {
+    let mut out = Vec::new();
+    for rule in rules {
+        if rule.trigger != RuleTrigger::StreamRegex {
+            continue;
+        }
+        for pattern in &rule.stream_patterns {
+            let pat = pattern.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            if let Ok(regex) = crate::hooks::Regex::new(pat) {
+                out.push(CompiledTtsrRule {
+                    relative_path: rule.relative_path.clone(),
+                    sha256: rule.sha256.clone(),
+                    pattern: pat.to_string(),
+                    body: rule.body.clone(),
+                    regex,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Lightweight glob matcher supporting `*` (single segment), `**` (zero or
@@ -839,5 +911,79 @@ mod tests {
         assert!(!glob_matches("src/*.rs", "src/sub/main.rs"));
         assert!(glob_matches("a?c.md", "abc.md"));
         assert!(!glob_matches("a?c.md", "a/c.md"));
+    }
+
+    #[test]
+    fn ttsr_frontmatter_zero_token_omission_and_compilation() {
+        let root = temp_dir("instructions-ttsr");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".morpheus/rules")).unwrap();
+        std::fs::create_dir_all(home.join(".omp/agent/rules")).unwrap();
+
+        // Explicit trigger: ttsr + single pattern
+        std::fs::write(
+            repo.join(".morpheus/rules/no-unwrap.md"),
+            "---\ntrigger: ttsr\npattern: \"\\.unwrap\\(\\)\"\n---\nUse `?` or `.expect(...)` instead of `.unwrap()`.\n",
+        )
+        .unwrap();
+        // Implicit trigger (omitted) + YAML list patterns + one invalid regex
+        std::fs::write(
+            repo.join(".morpheus/rules/no-rm-rf.md"),
+            "---\npatterns:\n  - \"rm -rf /\"\n  - \"[invalid-regex\"\n---\nNever run destructive rm -rf /.\n",
+        )
+        .unwrap();
+        // Global omp AGENTS.md and global omp TTSR rule
+        std::fs::write(
+            home.join(".omp/agent/AGENTS.md"),
+            "Global omp AGENTS instruction.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".omp/agent/rules/omp-stream.md"),
+            "---\ntrigger: stream_regex\npattern: \"FORBIDDEN_OMP_TOKEN\"\n---\nDo not emit forbidden omp token.\n",
+        )
+        .unwrap();
+
+        let all = discover_all_instructions(Some(&repo), Some(&home), true);
+        let unwrap_rule = all
+            .iter()
+            .find(|r| r.relative_path.ends_with("no-unwrap.md"))
+            .unwrap();
+        assert_eq!(unwrap_rule.trigger, RuleTrigger::StreamRegex);
+        assert_eq!(unwrap_rule.stream_patterns, vec![r"\.unwrap\(\)"]);
+        assert!(!unwrap_rule.should_inline(&["src/lib.rs"]));
+
+        let rm_rule = all
+            .iter()
+            .find(|r| r.relative_path.ends_with("no-rm-rf.md"))
+            .unwrap();
+        assert_eq!(rm_rule.trigger, RuleTrigger::StreamRegex);
+        assert_eq!(rm_rule.stream_patterns.len(), 2);
+
+        // Zero prompt tokens on normal turns: TTSR rules are neither inlined nor emitted as [rule pointer].
+        let rendered = render_all_instructions_block(Some(&repo), Some(&home), true, &[]).unwrap();
+        assert!(rendered.contains("Global omp AGENTS instruction."));
+        assert!(!rendered.contains("no-unwrap.md"));
+        assert!(!rendered.contains("no-rm-rf.md"));
+        assert!(!rendered.contains("omp-stream.md"));
+        assert!(!rendered.contains("Use `?` or `.expect(...)`"));
+        assert!(!rendered.contains("[rule pointer]"));
+
+        // Invalid regex is skipped cleanly without panicking; valid ones compile.
+        let compiled = compile_ttsr_rules(&all);
+        let patterns: Vec<&str> = compiled.iter().map(|c| c.pattern.as_str()).collect();
+        assert!(patterns.contains(&r"\.unwrap\(\)"));
+        assert!(patterns.contains(&"rm -rf /"));
+        assert!(patterns.contains(&"FORBIDDEN_OMP_TOKEN"));
+        assert!(!patterns.contains(&"[invalid-regex"));
+
+        // Untrusted repo excludes workspace TTSR rules, keeps global omp TTSR rule.
+        let untrusted_all = discover_all_instructions(Some(&repo), Some(&home), false);
+        let untrusted_compiled = compile_ttsr_rules(&untrusted_all);
+        assert_eq!(untrusted_compiled.len(), 1);
+        assert_eq!(untrusted_compiled[0].pattern, "FORBIDDEN_OMP_TOKEN");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
