@@ -309,6 +309,8 @@ pub fn detect_failover_trigger(
         "resource_exhausted",
         "quota_exceeded",
         "quota exceeded",
+        "individual quota reached",
+        "quota reached",
         "exceeded your current quota",
         "exceeded quota",
         "out of quota",

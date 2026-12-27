@@ -713,28 +713,48 @@ fn is_atx_heading(after_indent: &str) -> bool {
     }
 }
 
-/// CommonMark thematic break (after 0..=3 columns of indentation):
-/// 3 or more matching `-`, `*`, or `_` characters with only optional spaces/tabs.
-fn is_thematic_break(after_indent: &str) -> bool {
+/// Precompute in a single right-to-left O(|line|) pass the exact byte-offset
+/// range `start..=end` such that `&line[pos..]` is a CommonMark thematic break
+/// if and only if `(start..=end).contains(&pos)`. Prevents O(depth * |line|)
+/// rescanning on lines with thousands of nested list/blockquote prefixes.
+fn thematic_break_suffix_range(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
     let mut marker: Option<u8> = None;
     let mut count = 0usize;
-    for &b in after_indent.as_bytes() {
+    let mut third_from_right = 0usize;
+    let mut valid_start = 0usize;
+
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
         match b {
             b' ' | b'\t' => {}
-            b'-' | b'*' | b'_' => {
-                if let Some(m) = marker {
-                    if m != b {
-                        return false;
-                    }
-                } else {
+            b'-' | b'*' | b'_' => match marker {
+                None => {
                     marker = Some(b);
+                    count = 1;
                 }
-                count += 1;
+                Some(m) if m == b => {
+                    count += 1;
+                    if count == 3 {
+                        third_from_right = i;
+                    }
+                }
+                Some(_) => {
+                    valid_start = i + 1;
+                    break;
+                }
+            },
+            _ => {
+                marker?;
+                valid_start = i + 1;
+                break;
             }
-            _ => return false,
         }
     }
-    count >= 3
+
+    (count >= 3).then_some((valid_start, third_from_right))
 }
 
 /// CommonMark Setext heading underline (4.3, after 0..=3 columns of indentation):
@@ -1107,10 +1127,13 @@ pub fn detect_magic_thinking_effort(prompt: &str) -> Option<&'static str> {
             }
         }
 
+        let mut thematic_range: Option<Option<(usize, usize)>> = None;
+
         loop {
             let (indent_from_rest, indent_bytes, after_indent_col) = measure_indent_from(rest, col);
             let total_leading_spaces = pending_spaces + indent_from_rest;
             let after_indent = &rest[indent_bytes..];
+            let after_indent_pos = raw_line.len() - after_indent.len();
             let interrupting_paragraph = cur_all_matched && leaf == Leaf::Paragraph;
 
             // Indented code block (4+ columns, cannot interrupt a paragraph).
@@ -1213,18 +1236,22 @@ pub fn detect_magic_thinking_effort(prompt: &str) -> Option<&'static str> {
             }
 
             // Thematic break (checked before list marker so `---` / `* * *` are not lists).
-            if total_leading_spaces <= 3 && is_thematic_break(after_indent) {
-                finalize_new_block(
-                    &mut opened_new_block,
-                    &mut leaf,
-                    &mut paragraph_buf,
-                    &mut last,
-                    &mut containers,
-                    cur_matched,
-                    &mut cur_all_matched,
-                );
-                leaf = Leaf::None;
-                break;
+            if total_leading_spaces <= 3 {
+                let range =
+                    *thematic_range.get_or_insert_with(|| thematic_break_suffix_range(raw_line));
+                if range.is_some_and(|(lo, hi)| (lo..=hi).contains(&after_indent_pos)) {
+                    finalize_new_block(
+                        &mut opened_new_block,
+                        &mut leaf,
+                        &mut paragraph_buf,
+                        &mut last,
+                        &mut containers,
+                        cur_matched,
+                        &mut cur_all_matched,
+                    );
+                    leaf = Leaf::None;
+                    break;
+                }
             }
 
             // ATX heading.

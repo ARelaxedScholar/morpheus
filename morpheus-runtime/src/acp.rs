@@ -275,7 +275,9 @@ impl AcpRunResult {
                 }
             }
         }
-        if self.status_code != Some(0) || !self.stderr.trim().is_empty() {
+        if (self.status_code != Some(0) || self.text.trim().is_empty())
+            && !self.stderr.trim().is_empty()
+        {
             if let Some(reason) = crate::failover::detect_failover_trigger(&self.stderr, None) {
                 return Some(reason);
             }
@@ -2186,15 +2188,19 @@ fn extract_final_text(result: &Value) -> Option<String> {
     None
 }
 
-/// Detect fatal executor failure banners streamed as plain `agent_message_chunk`
-/// text by ACP servers (such as `agy acp` emitting
-/// `"⚠ agent executor error: building toolbox: ..."` and closing with `end_turn`).
+/// Detect fatal executor or quota failure banners streamed as plain
+/// `agent_message_chunk` text by ACP servers (such as `agy acp` emitting
+/// `"⚠ agent executor error: building toolbox: ..."` or
+/// `"⚠ Individual quota reached. Please upgrade your subscription..."` and
+/// closing with `end_turn`).
 fn detect_acp_executor_error(text: &str) -> Option<String> {
     let mut rest = text.trim_start();
     if rest.is_empty() {
         return None;
     }
+    let mut had_warning = false;
     while let Some(after) = rest.strip_prefix('\u{26a0}') {
+        had_warning = true;
         rest = after.trim_start_matches('\u{fe0f}').trim_start();
     }
     let lower = rest.to_ascii_lowercase();
@@ -2202,10 +2208,21 @@ fn detect_acp_executor_error(text: &str) -> Option<String> {
         || lower.starts_with("acp executor error:")
         || lower.starts_with("fatal executor error:")
     {
-        Some(text.trim().to_string())
-    } else {
-        None
+        return Some(text.trim().to_string());
     }
+    if had_warning
+        && !rest.trim_end().contains('\n')
+        && ((lower.starts_with("individual quota reached")
+            && (lower.contains("resets in")
+                || lower.contains("upgrade your subscription")
+                || lower.contains("increase your limits")))
+            || lower.starts_with(
+                "there was a network issue connecting to the server, please try again",
+            ))
+    {
+        return Some(text.trim().to_string());
+    }
+    None
 }
 
 /// Extract an error reported via a `session/update` notification
@@ -5343,10 +5360,30 @@ done
     fn acp_executor_and_protocol_error_helpers_reject_silent_ok_misclassification() {
         let banner = "⚠ agent executor error: building toolbox: tool \"mcp_google-workspace_chat_sendDm\" advertises an invalid parameter schema:";
         assert!(detect_acp_executor_error(banner).is_some());
+        let agy_quota_banner =
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3m29s.";
+        assert_eq!(
+            detect_acp_executor_error(agy_quota_banner).as_deref(),
+            Some(agy_quota_banner)
+        );
+        assert_eq!(
+            crate::failover::detect_failover_trigger(agy_quota_banner, None),
+            Some(crate::failover::FailoverReason::QuotaExceeded)
+        );
+        let agy_net_banner =
+            "⚠ There was a network issue connecting to the server, please try again.";
+        assert_eq!(
+            detect_acp_executor_error(agy_net_banner).as_deref(),
+            Some(agy_net_banner)
+        );
         assert!(
             detect_acp_executor_error("Normal answer mentioning agent executor error: fixed.")
                 .is_none()
         );
+        assert!(detect_acp_executor_error(
+            "All three tools compare mid-thread HTTP 429 failover and 5-hour quota limits."
+        )
+        .is_none());
 
         assert!(extract_prompt_result_error(&json!({"stopReason": "error"})).is_some());
         assert!(

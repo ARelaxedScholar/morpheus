@@ -2247,17 +2247,58 @@ pub struct NativeCliResult {
 }
 
 impl NativeCliResult {
-    /// Inspect stderr and explicit error events in stdout (never clean exit-0
-    /// prose) for a rate-limit, quota, overload, auth-block, or stall-timeout
-    /// failover trigger.
-    pub fn detect_failover(&self) -> Option<crate::failover::FailoverReason> {
-        let failed_exit = self.status_code != Some(0);
-        if !self.stderr.trim().is_empty() {
-            if let Some(reason) = crate::failover::detect_failover_trigger(&self.stderr, None) {
-                return Some(reason);
+    fn jsonl_value_is_error_event(value: &Value) -> bool {
+        value
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("error" | "turn.failed" | "api_error")
+            )
+            || (value.get("type").and_then(Value::as_str) == Some("result")
+                && value
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "success"))
+            || value
+                .get("subtype")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("error"))
+            || value.get("error").is_some_and(|e| !e.is_null())
+    }
+
+    /// True when the CLI subprocess exited non-zero, emitted a structured JSONL
+    /// error event (even if the wrapper exited 0), or produced empty stdout
+    /// while reporting an error on `stderr`.
+    pub fn has_turn_error(&self) -> bool {
+        if self.status_code != Some(0) {
+            return true;
+        }
+        if self.stdout.trim().is_empty() && !self.stderr.trim().is_empty() {
+            return true;
+        }
+        for line in self.stdout.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if Self::jsonl_value_is_error_event(&value) {
+                    return true;
+                }
             }
         }
-        // Check structured JSONL error events even if a CLI exited 0 after an error payload.
+        false
+    }
+
+    /// Inspect structured error events and (when the turn failed or produced no
+    /// assistant stdout) stderr/stdout for a rate-limit, quota, overload,
+    /// auth-block, or stall-timeout failover trigger. Never matches clean
+    /// exit-0 assistant prose.
+    pub fn detect_failover(&self) -> Option<crate::failover::FailoverReason> {
+        let failed_exit = self.status_code != Some(0);
+        // 1. Structured JSONL error events take precedence even if a CLI exited 0.
         for line in self.stdout.lines() {
             let trimmed = line.trim();
             if !trimmed.starts_with('{') {
@@ -2266,23 +2307,17 @@ impl NativeCliResult {
             let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
-            let is_error_event = value
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || matches!(
-                    value.get("type").and_then(Value::as_str),
-                    Some("error" | "turn.failed" | "api_error")
-                )
-                || value
-                    .get("subtype")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("error"))
-                || value.get("error").is_some_and(|e| !e.is_null());
-            if is_error_event {
+            if Self::jsonl_value_is_error_event(&value) {
                 if let Some(reason) = crate::failover::detect_failover_trigger(trimmed, None) {
                     return Some(reason);
                 }
+            }
+        }
+        // 2. Stderr is checked when the subprocess failed or emitted no stdout
+        // (prevents harmless stderr warnings on a successful turn from false-triggering).
+        if (failed_exit || self.stdout.trim().is_empty()) && !self.stderr.trim().is_empty() {
+            if let Some(reason) = crate::failover::detect_failover_trigger(&self.stderr, None) {
+                return Some(reason);
             }
         }
         if failed_exit && !self.stdout.trim().is_empty() {
@@ -6638,15 +6673,31 @@ allow = ["--auto"]
             elided_tokens: 0,
         };
 
-        // Clean exit 0 discussing HTTP 429 in prose must NOT trigger failover.
+        // Clean exit 0 discussing HTTP 429 in prose must NOT trigger failover
+        // (even if stderr carried a non-fatal background telemetry warning).
         let prose_ok = NativeCliResult {
             request_id: "r1".into(),
             status_code: Some(0),
             stdout: "HTTP 429 means rate_limit_error / Too Many Requests.".into(),
+            stderr: "[WARN] background telemetry request timed out".into(),
+            metrics,
+        };
+        assert!(!prose_ok.has_turn_error());
+        assert_eq!(prose_ok.detect_failover(), None);
+
+        // Exit-0 Claude JSONL `is_error: true` envelope still marks turn failed and triggers failover.
+        let exit_zero_claude_quota = NativeCliResult {
+            request_id: "r1b".into(),
+            status_code: Some(0),
+            stdout: r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your 5-hour limit · resets 4pm"}"#.into(),
             stderr: String::new(),
             metrics,
         };
-        assert_eq!(prose_ok.detect_failover(), None);
+        assert!(exit_zero_claude_quota.has_turn_error());
+        assert_eq!(
+            exit_zero_claude_quota.detect_failover(),
+            Some(FailoverReason::QuotaExceeded)
+        );
 
         // Claude JSONL error result triggers even if exit code was not captured.
         let claude_err = NativeCliResult {

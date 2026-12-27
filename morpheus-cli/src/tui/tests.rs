@@ -13433,3 +13433,87 @@ fn inv_tui_utf8_cursor_001_multibyte_annotations_and_draft_restore() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clean_assistant_prose_discussing_429_and_quotas_never_triggers_failover_banner() {
+    let dir = std::env::temp_dir().join(format!("morpheus-clean-prose-429-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.harness = "agy".into();
+    state.model = "gemini-3.1-pro".into();
+    state.auto_failover = false;
+    state.last_prompt = Some("How do we compare to t3code, orca and paseo?".into());
+    state.entries.push(EntryKind::User {
+        text: "How do we compare to t3code, orca and paseo?".into(),
+        expanded: None,
+    });
+
+    // 1) Successful `ok · warm` assistant reply packed with rate-limit/quota phrases:
+    // must NEVER arm `failover_banner`, mutate `failover_tried`, or emit false hints.
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: Some("sess-agy-1".into()),
+            harness: "agy".into(),
+            turn_role: "free".into(),
+            text: "Mid-thread HTTP 429 failover handles rate_limit_error, RESOURCE_EXHAUSTED, \
+                   5-hour and weekly limit walls, too many requests, and gateway timeout cleanly."
+                .into(),
+            tools: Vec::new(),
+            footer: "ok · warm · 12.4s · fuel 499 · seq 2".into(),
+            next_fuel: Some(499),
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+
+    assert!(
+        state.failover_banner.is_none(),
+        "clean `ok · warm` reply mentioning HTTP 429 / quotas must never arm failover_banner"
+    );
+    assert!(
+        state.failover_tried.is_empty(),
+        "clean reply must not mark active harness as failed"
+    );
+    assert_eq!(state.harness, "agy");
+    assert!(
+        !state
+            .entries
+            .iter()
+            .any(|e| matches!(e, EntryKind::System { title, .. } if title == "hint")),
+        "clean reply must not emit false auth/quota/model hints"
+    );
+
+    // 2) Even with `auto_failover = true`, clean prose mentioning 429 must NOT hotswap.
+    state.auto_failover = true;
+    let (tx_ok2, rx_ok2) = mpsc::channel();
+    state.worker_rx = Some(rx_ok2);
+    tx_ok2
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: Some("sess-agy-1".into()),
+            harness: "agy".into(),
+            turn_role: "free".into(),
+            text: "Status 429 Too Many Requests and quota exceeded handled.".into(),
+            tools: Vec::new(),
+            footer: "ok · warm · 1.1s · fuel 498 · seq 4".into(),
+            next_fuel: Some(498),
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert_eq!(
+        state.harness, "agy",
+        "auto_failover must not fire on a successful turn discussing 429"
+    );
+    assert!(state.failover_banner.is_none());
+
+    // 3) Structured exit-0 CLI error footer (`error · ...`) STILL triggers failover detection.
+    assert_eq!(
+        format_footer(Some(0), true, Duration::from_millis(300), None, 497, 6),
+        "error · 0.3s · fuel 497 · seq 6"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

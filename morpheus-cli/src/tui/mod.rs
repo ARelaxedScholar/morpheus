@@ -8697,7 +8697,10 @@ impl TuiState {
     }
 
     fn maybe_emit_failure_hint(&mut self, harness: &str, text: &str, footer_failed: bool) -> bool {
-        if self.active_turn_is_review {
+        // Never scan clean assistant prose (`!footer_failed`, e.g. `ok · warm · ...`)
+        // for rate-limit/quota substrings: discussing HTTP 429, 5-hour limits, or
+        // `RESOURCE_EXHAUSTED` in a successful reply must never arm failover.
+        if self.active_turn_is_review || !footer_failed {
             return false;
         }
         let http_status = extract_http_status(text);
@@ -10701,8 +10704,10 @@ impl TuiState {
                         self.usage_ledger.record_turn(&harness, &self.model, usage);
                         self.harness_tax.record_turn_usage(&harness, usage);
                     }
-                    let footer_failed =
-                        footer.starts_with("exit ") || footer.starts_with("terminated");
+                    let footer_failed = footer.starts_with("exit ")
+                        || footer.starts_with("terminated")
+                        || footer.starts_with("error · ")
+                        || footer == "error";
                     let check_text = text.clone();
                     let check_harness = harness.clone();
                     let final_tools = if tools.is_empty() {
@@ -19131,6 +19136,8 @@ fn execute_worker(
         Ok(res) => {
             let stats = theme::parse_run_stats_for_harness(spec.name, &res.stdout);
             let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
+            let cli_turn_failed = res.has_turn_error()
+                || (normalized.trim().is_empty() && !res.stderr.trim().is_empty());
             let text = if normalized.trim().is_empty() && !res.stderr.trim().is_empty() {
                 let raw = res.stderr.trim();
                 if review_read_only {
@@ -19156,6 +19163,7 @@ fn execute_worker(
             let seq = last_seq(&engine);
             let footer = format_footer(
                 res.status_code,
+                cli_turn_failed,
                 started.elapsed(),
                 stats.as_ref(),
                 res.metrics.next_fuel,
@@ -26135,6 +26143,7 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
         || lower.contains("login required")
         || lower.contains("expired token")
         || lower.contains("authentication failed")
+        || lower.contains("failed to authenticate")
         || (footer_failed
             && (lower.contains("401")
                 || lower.contains("unauthorized")
@@ -26219,12 +26228,14 @@ fn format_context_usage_with(
 
 fn format_footer(
     exit_code: Option<i32>,
+    structured_error: bool,
     elapsed: Duration,
     stats: Option<&RunStats>,
     next_fuel: u64,
     seq: u64,
 ) -> String {
     let status = match exit_code {
+        Some(0) if structured_error => "error".to_string(),
         Some(0) => "ok".to_string(),
         Some(code) => format!("exit {code}"),
         None => "exit ?".to_string(),
