@@ -649,3 +649,56 @@ pub(super) fn draw_command_palette(
         scroll_offset,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn draw_command_palette_clamps_cleanly_on_tiny_and_zero_viewports() {
+        let palette = TuiPalette::morpheus();
+        let modal = CommandPaletteModal::open(
+            vec![PaletteItem {
+                category: PaletteCategory::Commands,
+                priority: 100,
+                title: "/swap".into(),
+                subtitle: "Switch active harness".into(),
+                shortcut: Some("Ctrl+P".into()),
+                keywords: "swap model harness".into(),
+                target: PaletteTarget::SubmitSlash("/swap".into()),
+            }],
+            "",
+        );
+
+        for (w, h) in [(1u16, 1u16), (2, 2), (5, 3), (12, 7), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let hits = draw_command_palette(frame, area, &modal, &palette);
+                    assert!(hits.modal_rect.width <= area.width);
+                    assert!(hits.modal_rect.height <= area.height);
+                })
+                .expect("draw succeeds without buffer out-of-bounds");
+        }
+
+        // Also verify zero-dimension sub-areas inside a valid frame do not panic.
+        let backend = TestBackend::new(10, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                for zero_area in [
+                    Rect::new(0, 0, 0, 0),
+                    Rect::new(0, 0, 0, 5),
+                    Rect::new(0, 0, 5, 0),
+                ] {
+                    let hits = draw_command_palette(frame, zero_area, &modal, &palette);
+                    assert_eq!(hits.modal_rect.area(), 0);
+                }
+            })
+            .expect("zero-area draw succeeds");
+    }
+}

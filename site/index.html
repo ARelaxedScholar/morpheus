@@ -14,7 +14,7 @@
     </title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (22.5 MiB stripped, 15.0 MiB idle RSS, 14 ms first frame, zero Electron, local-first) absorbing Claude Code, Codex, omp (oh-my-pi), Pi, OpenCode, Antigravity, and Reasonix, with built-in agent loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (22.5 MiB stripped, 14.8 MiB idle RSS, 7 ms first frame, zero Electron, local-first) absorbing Claude Code, Codex, omp (oh-my-pi), Pi, OpenCode, Antigravity, and Reasonix, with built-in agent loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -242,7 +242,7 @@
                 0.2 beta &middot; Rust TUI &middot; 22.5 MiB
               </span>
               <span class="meta-spec"
-                >0 Electron &middot; 15.0 MiB idle RSS &middot; 14 ms TUI
+                >0 Electron &middot; 14.8 MiB idle RSS &middot; 7 ms TUI
                 frame</span
               >
             </div>
@@ -383,7 +383,7 @@
             <p class="sec-lead">
               Built for engineers who live in <code>tmux</code>, Neovim, SSH,
               and NixOS. One 22.5 MiB stripped binary opens its first interactive frame in
-              14 ms at 15.0 MiB idle RSS with zero Electron and zero daemon
+              7 ms at 14.8 MiB idle RSS with zero Electron and zero daemon
               bloat, absorbing Claude Code, Codex, <code>omp</code> (oh-my-pi), Pi, OpenCode, Antigravity,
               and Reasonix alongside a standalone Rust loop.
             </p>
@@ -480,11 +480,11 @@
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Gzipped tarball</dt>
-              <dd class="footprint-val">9.4 MiB</dd>
+              <dd class="footprint-val">9.5 MiB</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">CLI boot median</dt>
-              <dd class="footprint-val accent">2.3 ms</dd>
+              <dd class="footprint-val accent">1.6 ms</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Electron / Node</dt>
@@ -647,6 +647,14 @@
                   <td>Login / logout / status</td>
                 </tr>
                 <tr>
+                  <td><strong>omp</strong> <span class="sub">oh-my-pi</span></td>
+                  <td><span class="wire-tag tag-cli">cli</span></td>
+                  <td><code>--mode json</code></td>
+                  <td><code>--session-id</code></td>
+                  <td><code>--thinking</code></td>
+                  <td>Per-provider login / logout</td>
+                </tr>
+                <tr>
                   <td><strong>pi</strong> <span class="sub">Pi Agent</span></td>
                   <td><span class="wire-tag tag-cli">cli</span></td>
                   <td><code>--mode json</code></td>
@@ -699,10 +707,10 @@
               Small verified policy core. Honest boundaries.
             </h2>
             <p class="sec-lead">
-              Most of Morpheus (~148k LOC across <code>morpheus-runtime</code>
+              Most of Morpheus (~222k LOC across <code>morpheus-runtime</code>
               and <code>morpheus-cli</code>) is unverified, well-tested Rust
               (TUI, adapters, MCP, Git safety). The pure policy kernel in
-              <code>morpheus-core</code> (1,615 LOC) is isolated and checked in
+              <code>morpheus-core</code> (3,493 LOC) is isolated and checked in
               CI with Verus and Edelweiss (zero <code>assume</code>, zero
               <code>admit</code>, zero <code>unsafe</code>).
             </p>
@@ -713,7 +721,7 @@
               <div class="tier">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-cli</span>
-                  <span class="tier-role">unverified shell &middot; ~68k LOC</span>
+                  <span class="tier-role">unverified shell &middot; ~99k LOC</span>
                 </div>
                 <p>
                   Ratatui control pane, interactive modals, mouse &amp; keyboard
@@ -726,7 +734,7 @@
               <div class="tier">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-runtime</span>
-                  <span class="tier-role">unverified shell &middot; ~80k LOC</span>
+                  <span class="tier-role">unverified shell &middot; ~123k LOC</span>
                 </div>
                 <p>
                   ACP and CLI adapters, SHA-256 hash-chained Sight ledger,
@@ -741,7 +749,7 @@
               <div class="tier tier-verified">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-core</span>
-                  <span class="tier-role">Verus + Edelweiss &middot; 1,615 LOC</span>
+                  <span class="tier-role">Verus + Edelweiss &middot; 3,493 LOC</span>
                 </div>
                 <p>
                   Pure total policy engine pinned by
@@ -751,12 +759,12 @@
               </div>
 
               <p class="tcb-boundary">
-                <strong>TCB boundary:</strong> ~148k LOC across
-                <code>morpheus-runtime</code> (~80k LOC) and
-                <code>morpheus-cli</code> (~68k LOC), including
+                <strong>TCB boundary:</strong> ~222k LOC across
+                <code>morpheus-runtime</code> (~123k LOC) and
+                <code>morpheus-cli</code> (~99k LOC), including
                 HTTP/subprocess/filesystem/SQLite I/O, token heuristics, the
                 Verus/Z3/Edelweiss toolchain, and the OS, sit outside the
-                1,615 LOC formal proof.
+                3,493 LOC formal proof.
               </p>
             </div>
 
@@ -809,6 +817,16 @@
                   <p>
                     Roles requiring machine-readable verdicts refuse freeform
                     prose at the edge.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <span class="th-file">sim.rs</span>
+                <div>
+                  <strong>Held-out self-improvement firewall</strong>
+                  <p>
+                    Self-improvement memory enforces disjoint evolve/held-out
+                    splits and fuel-bounded round transitions.
                   </p>
                 </div>
               </li>

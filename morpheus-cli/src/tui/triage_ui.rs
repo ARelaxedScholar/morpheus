@@ -791,3 +791,54 @@ pub(super) fn compose_idle_footer_line(
 
     Line::from(spans)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn draw_inbox_modal_clamps_cleanly_on_tiny_and_zero_viewports() {
+        let palette = TuiPalette::morpheus();
+        let modal = InboxModal::open(
+            vec![InboxItem {
+                status: TabTriageStatus::NeedsYou,
+                kind_badge: "TAB",
+                title: "main".into(),
+                detail: "Awaiting confirmation".into(),
+                unread: true,
+                target: InboxTarget::FocusActiveTab,
+            }],
+            InboxFilter::All,
+        );
+
+        for (w, h) in [(1u16, 1u16), (2, 2), (5, 3), (12, 7), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let hits = draw_inbox_modal(frame, area, &modal, &palette);
+                    assert!(hits.modal_rect.width <= area.width);
+                    assert!(hits.modal_rect.height <= area.height);
+                })
+                .expect("draw succeeds without buffer out-of-bounds");
+        }
+
+        let backend = TestBackend::new(10, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                for zero_area in [
+                    Rect::new(0, 0, 0, 0),
+                    Rect::new(0, 0, 0, 5),
+                    Rect::new(0, 0, 5, 0),
+                ] {
+                    let hits = draw_inbox_modal(frame, zero_area, &modal, &palette);
+                    assert_eq!(hits.modal_rect.area(), 0);
+                }
+            })
+            .expect("zero-area draw succeeds");
+    }
+}

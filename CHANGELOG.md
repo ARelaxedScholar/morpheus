@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0-beta.6 (2026-12-27)
+
+### Fixed
+
+- **Command palette and triage inbox clamp modal height on tiny viewports (`#1`).**
+  Clamped `modal_h` to `area.height` and returned early on zero-area rects in `draw_command_palette` (`/palette`, `Ctrl+K`) and `draw_inbox_modal` (`/inbox`, `Alt+N`), preventing a Ratatui `Buffer` out-of-bounds panic when resizing a terminal or multiplexer split below 8 rows (`1x1` to `7x7`), with regression tests across tiny and zero-dimension viewports.
+
 ## 0.2.0-beta.5 (2026-12-26)
 
 ### Added

@@ -15,7 +15,7 @@
 **One fast Rust terminal control plane for every AI coding harness.**
 Run and hotswap **Claude Code, Codex, `omp` (`oh-my-pi`), Pi, OpenCode, AGY, Reasonix, and local LLMs** in one pane without Electron, background daemons, custom terminal lock-in, or re-explaining your codebase when you hit `HTTP 429`.
 
-`22.5 MiB` stripped Rust binary (`9.4 MiB` `.tar.gz`) | `2.3 ms` CLI boot | `14 ms` first TUI frame | `15.0 MiB` idle RSS | `0` idle child processes | `MIT`
+`22.5 MiB` stripped Rust binary (`9.5 MiB` `.tar.gz`) | `1.6 ms` CLI boot | `7 ms` first TUI frame | `14.8 MiB` idle RSS | `0` idle child processes | `MIT`
 
 Runs anywhere you have a shell: Ghostty, Kitty, Alacritty, `tmux`, Neovim `:terminal`, SSH, and NixOS. Watch the walkthrough at [getmorpheus.dev](https://getmorpheus.dev).
 
@@ -56,15 +56,15 @@ Arch Linux AUR `PKGBUILD` lives in [packaging/aur/PKGBUILD](packaging/aur/PKGBUI
   </a>
 </p>
 
-> Status (`0.2.0-beta.5`): Workspace tests, Verus + Edelweiss policy proofs, 22 release mutation checks, and `/bug` redacted diagnostics are green. Track open items in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [CHANGELOG.md](CHANGELOG.md).
+> Status (`0.2.0-beta.6`): Workspace tests, Verus + Edelweiss policy proofs, 22 release mutation checks, and `/bug` redacted diagnostics are green. Track open items in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
 ## Why Developers Switch
 
-### 1. Press `Enter` on `HTTP 429` (2 ms Sealed Hotswap + 0-LLM `/compact`)
+### 1. Press `Enter` on `HTTP 429` (1 ms Sealed Hotswap + 0-LLM `/compact`)
 When Claude Code or Codex hits a `429` rate limit, `529` overload, or `403` auth failure mid-refactor, remote compaction fails because the rate-limited model cannot summarize itself. In Morpheus:
-- Press `Enter` on the inline failover banner (or `Ctrl+P` / `/swap` anytime) to seal a deterministic SHA-256 handoff packet in **2 ms** (or `/naked on` for verbatim native handoffs) and continue seamlessly in your next ready harness (`Tab` cycles candidates, `Esc` dismisses).
+- Press `Enter` on the inline failover banner (or `Ctrl+P` / `/swap` anytime) to seal a deterministic SHA-256 handoff packet in **1 ms** (or `/naked on` for verbatim native handoffs) and continue seamlessly in your next ready harness (`Tab` cycles candidates, `Esc` dismisses).
 - Round-robin multi-key 429 cooldown pool rotates API keys automatically across retries.
 - Deterministic blackhole `/compact` collapses stale file reads and verbose tool dumps into lossless `sha256:` recallable handles with **0 LLM calls**, so compaction works even while rate-limited.
 - Pasted images forward natively across `claude`, `codex`, `opencode`, `pi`, `omp`, and ACP harnesses.
@@ -73,7 +73,7 @@ When Claude Code or Codex hits a `429` rate limit, `529` overload, or `403` auth
 Launch `morpheus` (or run `morpheus absorb`) in any repo to inventory what is already configured on your laptop without modifying vendor files:
 - **Harnesses & auth state:** `claude`, `codex`, `omp` (`oh-my-pi`), `pi`, `opencode`, `agy`, `reasonix`, plus local `Ollama`, `LM Studio`, `Unsloth`, `vLLM`, `llama.cpp`, and `SGLang`.
 - **Unified rules (`/rules`):** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, and `~/.config/morpheus/rules/`.
-- **Skills, lazy MCP & cross-harness `/resume`:** Shared Agent Skills (`/skills` fuzzy modal + auto-registered `/<skill>` commands), MCP servers across 12+ tools with lazy on-demand `mcp_search_tools` once `>12` tools are configured (so idle schemas stop burning context before prompt #1), and full-transcript `/resume` across 10,000+ past sessions in **47 ms**.
+- **Skills, lazy MCP & cross-harness `/resume`:** Shared Agent Skills (`/skills` fuzzy modal + auto-registered `/<skill>` commands), MCP servers across 12+ tools with lazy on-demand `mcp_search_tools` once `>12` tools are configured (so idle schemas stop burning context before prompt #1), and full-transcript `/resume` across 10,000+ past sessions in **35 ms**.
 
 ### 3. Boundaries Enforced in Rust, Not Polite Markdown Suggestions
 - **Per-turn Git checkpoints (`/undo`, `/diff`, `/gitview`, `/worktree`):** Every non-read-only turn snapshots your working tree using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`). Review inline diff annotations in `/gitview`, roll back cleanly with `/undo`, or run opt-in `morpheus plan --parallel-writers` isolated Git worktree waves with atomic conflict rollback.
@@ -84,16 +84,16 @@ Launch `morpheus` (or run `morpheus absorb`) in any repo to inventory what is al
 
 ## Benchmark Your Own Machine (and Share the Scorecard)
 
-Measured on Linux x86-64 release builds (`0.2.0-beta.5`, isolated `HOME` fixtures; full methodology in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
+Measured on Linux x86-64 release builds (`0.2.0-beta.6`, isolated `HOME` fixtures, 3-run median; full methodology in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
 
-| Metric | Measured (`0.2.0-beta.5`) | Budget |
+| Metric | Measured (`0.2.0-beta.6`) | Budget |
 |---|---:|---:|
-| Stripped release binary (`.tar.gz`) | **22.5 MiB** (9.4 MiB tarball) | |
-| CLI cold boot (`morpheus --version` median, 50 runs) | **2.3 ms** (min 1.7 ms, p95 2.8 ms) | |
-| First interactive TUI frame | **14 ms** | < 1,500 ms |
-| Idle RSS (`0` idle child processes) | **15.0 MiB** | < 150 MiB |
-| Mid-thread `/swap` to sealed handoff | **2 ms** | |
-| Search 10,001 sessions (behind 10k sidechains) | **47 ms** | < 500 ms |
+| Stripped release binary (`.tar.gz`) | **22.5 MiB** (9.5 MiB tarball) | |
+| CLI cold boot (`morpheus --version` median, 50 runs) | **1.6 ms** (min 1.3 ms, p95 2.4 ms) | |
+| First interactive TUI frame | **7 ms** | < 1,500 ms |
+| Idle RSS (`0` idle child processes) | **14.8 MiB** | < 150 MiB |
+| Mid-thread `/swap` to sealed handoff | **1 ms** | |
+| Search 10,001 sessions (behind 10k sidechains) | **35 ms** | < 500 ms |
 
 Run the exact same benchmark locally against the CLIs installed on your machine:
 
