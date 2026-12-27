@@ -8,8 +8,8 @@
 #   3. Regenerate `.SRCINFO` before pushing to AUR: `makepkg --printsrcinfo > .SRCINFO`
 
 pkgname=morpheus-bin
-_tag=v0.2.0-beta.6
-pkgver=0.2.0_beta.6
+_tag=v0.2.0-beta.7
+pkgver=0.2.0_beta.7
 pkgrel=1
 pkgdesc="Fast single-binary terminal control plane for AI coding agents"
 arch=('x86_64' 'aarch64')
@@ -24,8 +24,8 @@ source_x86_64=("morpheus-${pkgver}-x86_64.tar.gz::https://github.com/ARelaxedSch
 source_aarch64=("morpheus-${pkgver}-aarch64.tar.gz::https://github.com/ARelaxedScholar/morpheus/releases/download/${_tag}/morpheus-aarch64-unknown-linux-gnu.tar.gz")
 
 # Replace placeholders with the exact digests published in each release's *.tar.gz.sha256 files.
-sha256sums_x86_64=('9af17efd322e542d5b3cb48f768be23c3ac21ae831fd958b43100386ed24f883')
-sha256sums_aarch64=('74ed17a28d6049df190035cdb8e4ebe3df5e057566286e86feb49e09acfac5ca')
+sha256sums_x86_64=('59cf0c064de96bd1aa787f7b3268f8c7a0d515eb91044a479d7168ab2c912340')
+sha256sums_aarch64=('6ee0f78dc771999d350cd6dc419a27c6fe7fb9b21bf7cce55d559a410c032b61')
 
 package() {
   install -Dm755 "${srcdir}/morpheus" "${pkgdir}/usr/bin/morpheus"
