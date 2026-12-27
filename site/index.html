@@ -14,7 +14,7 @@
     </title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (17.0 MiB stripped, 8.3 MiB idle RSS, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (22.5 MiB stripped, 15.0 MiB idle RSS, 14 ms first frame, zero Electron, local-first) absorbing Claude Code, Codex, omp (oh-my-pi), Pi, OpenCode, Antigravity, and Reasonix, with built-in agent loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -28,7 +28,7 @@
     />
     <meta
       property="og:description"
-      content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Zero Electron, local-first, built-in /diff, /undo, /worktree, /mcp, and /skills."
+      content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, omp (oh-my-pi), Pi, OpenCode, Antigravity, and Reasonix. Zero Electron, local-first, built-in /diff, /undo, /worktree, /mcp, and /skills."
     />
     <meta property="og:url" content="https://getmorpheus.dev/" />
     <meta
@@ -69,7 +69,7 @@
         "@type": "SoftwareApplication",
         "name": "Morpheus",
         "url": "https://getmorpheus.dev/",
-        "description": "A fast, terminal-first Rust control plane and standalone coding harness absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix with cross-harness MCP, skills, and Git checkpoints.",
+        "description": "A fast, terminal-first Rust control plane and standalone coding harness absorbing Claude Code, Codex, omp (oh-my-pi), Pi, OpenCode, Antigravity, and Reasonix with cross-harness MCP, skills, and Git checkpoints.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
         "license": "https://opensource.org/licenses/MIT",
@@ -239,10 +239,10 @@
             <div class="hero-meta-row">
               <span class="meta-pill">
                 <i aria-hidden="true"></i>
-                0.2 beta &middot; Rust TUI &middot; 17.0 MiB
+                0.2 beta &middot; Rust TUI &middot; 22.5 MiB
               </span>
               <span class="meta-spec"
-                >0 Electron &middot; 8.3 MiB idle RSS &middot; 27 ms TUI
+                >0 Electron &middot; 15.0 MiB idle RSS &middot; 14 ms TUI
                 frame</span
               >
             </div>
@@ -265,9 +265,18 @@
                   <button
                     type="button"
                     role="tab"
-                    id="tab-curl"
+                    id="tab-brew"
                     aria-selected="true"
                     tabindex="0"
+                  >
+                    brew
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-curl"
+                    aria-selected="false"
+                    tabindex="-1"
                   >
                     curl
                   </button>
@@ -294,7 +303,21 @@
               </div>
 
               <div class="console-panels">
-                <div role="tabpanel" aria-labelledby="tab-curl">
+                <div role="tabpanel" aria-labelledby="tab-brew">
+                  <div class="console-row">
+                    <pre
+                      class="console-cmd"
+                    ><span class="prompt">$</span>brew install ARelaxedScholar/tap/morpheus</pre>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      data-copy="brew install ARelaxedScholar/tap/morpheus"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+                <div role="tabpanel" aria-labelledby="tab-curl" hidden>
                   <div class="console-row">
                     <pre
                       class="console-cmd"
@@ -359,10 +382,10 @@
             </h2>
             <p class="sec-lead">
               Built for engineers who live in <code>tmux</code>, Neovim, SSH,
-              and NixOS. One 17.0 MiB stripped binary opens its first interactive frame in
-              27 ms at ~8.3 MiB idle RSS with zero Electron and zero daemon
-              bloat, absorbing Claude Code, Codex, Antigravity, Pi, OpenCode,
-              and Reasonix alongside a standalone 4-tool loop.
+              and NixOS. One 22.5 MiB stripped binary opens its first interactive frame in
+              14 ms at 15.0 MiB idle RSS with zero Electron and zero daemon
+              bloat, absorbing Claude Code, Codex, <code>omp</code> (oh-my-pi), Pi, OpenCode, Antigravity,
+              and Reasonix alongside a standalone Rust loop.
             </p>
           </div>
 
@@ -453,15 +476,15 @@
           >
             <div class="footprint-cell">
               <dt class="footprint-label">Stripped binary</dt>
-              <dd class="footprint-val accent">17.0 MiB</dd>
+              <dd class="footprint-val accent">22.5 MiB</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Gzipped tarball</dt>
-              <dd class="footprint-val">7.3 MiB</dd>
+              <dd class="footprint-val">9.4 MiB</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">CLI boot median</dt>
-              <dd class="footprint-val accent">2.7 ms</dd>
+              <dd class="footprint-val accent">2.3 ms</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Electron / Node</dt>
@@ -820,7 +843,7 @@
               <dt><kbd>/resume</kbd></dt>
               <dd>
                 Replay and resume conversations from Morpheus, agy, Claude, Pi,
-                Codex, and Reasonix. The query matches what was said inside a
+                omp, Codex, and Reasonix. The query matches what was said inside a
                 conversation across the full transcript, beyond the opening line.
               </dd>
             </div>

@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://getmorpheus.dev"><img src="https://img.shields.io/badge/Website-getmorpheus.dev-e7f63b?style=flat&labelColor=111111" alt="Website" /></a>
+  <a href="https://github.com/ARelaxedScholar/morpheus/releases/latest"><img src="https://img.shields.io/github/v/release/ARelaxedScholar/morpheus?include_prereleases&style=flat&color=e7f63b&labelColor=111111" alt="Latest Release" /></a>
   <a href="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml"><img src="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="flake.nix"><img src="https://img.shields.io/badge/NixOS-Flake-7aa2f7?style=flat&logo=nixos" alt="NixOS Flake" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a78bfa?style=flat" alt="MIT License" /></a>
@@ -11,9 +12,43 @@
 
 # Morpheus
 
-Terminal-native universal agent control plane (~17 MiB Rust binary, 27 ms first frame, 8.3 MiB idle RSS, no Electron, no daemon) for running and hotswapping Claude Code, Codex, AGY, OpenCode, Pi, Reasonix, and local LLMs.
+**One fast Rust terminal control plane for every AI coding harness.**
+Run and hotswap **Claude Code, Codex, `omp` (`oh-my-pi`), Pi, OpenCode, AGY, Reasonix, and local LLMs** in one pane without Electron, background daemons, custom terminal lock-in, or re-explaining your codebase when you hit `HTTP 429`.
 
-Runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH, and NixOS. Live demo and walkthrough at [getmorpheus.dev](https://getmorpheus.dev).
+`22.5 MiB` stripped Rust binary (`9.4 MiB` `.tar.gz`) | `2.3 ms` CLI boot | `14 ms` first TUI frame | `15.0 MiB` idle RSS | `0` idle child processes | `MIT`
+
+Runs anywhere you have a shell: Ghostty, Kitty, Alacritty, `tmux`, Neovim `:terminal`, SSH, and NixOS. Watch the walkthrough at [getmorpheus.dev](https://getmorpheus.dev).
+
+## Try It in 30 Seconds (Zero Config Edits)
+
+```sh
+# macOS & Linux (Homebrew)
+brew install ARelaxedScholar/tap/morpheus
+
+# macOS & Linux (SHA-256 verified prebuilt binary)
+curl -fsSL https://getmorpheus.sh | sh
+
+# NixOS / Nix Flakes (try without installing)
+nix run github:ARelaxedScholar/morpheus
+```
+
+Then run `morpheus` inside any Git repository. On frame 0 it inspects your existing CLI logins, rules, skills, MCP servers, and past sessions **strictly read-only** without touching a single vendor config file. Zero cloud account, zero telemetry, zero ads in `stdout`.
+
+<details>
+<summary>Other install methods (Cargo, Cargo Binstall, Nix profile, Arch AUR)</summary>
+
+```sh
+# Cargo prebuilt binary (binstall) or build from source
+cargo binstall morpheus-cli
+cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
+
+# Nix profile install
+nix profile install github:ARelaxedScholar/morpheus
+```
+
+Arch Linux AUR `PKGBUILD` lives in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).
+
+</details>
 
 <p align="center">
   <a href="https://getmorpheus.dev/#pane">
@@ -21,115 +56,95 @@ Runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH,
   </a>
 </p>
 
-> Status (`0.2.0 beta`): Deterministic test suite, Verus policy kernel, and `/bug` redacted diagnostics are green. Track open items in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [CHANGELOG.md](CHANGELOG.md).
+> Status (`0.2.0-beta.5`): Workspace tests, Verus + Edelweiss policy proofs, 22 release mutation checks, and `/bug` redacted diagnostics are green. Track open items in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## What Morpheus Does
+## Why Developers Switch
 
-### 1. Read-Only Local Absorption (`morpheus absorb`)
-Launch `morpheus` (or run `morpheus absorb`) in any repo to inventory what is already configured on your machine without touching a single vendor config file:
-- Installed harnesses and auth state (`claude`, `codex`, `agy`, `opencode`, `pi`, `reasonix`, plus local Ollama/LM Studio/Unsloth/vLLM/llama.cpp/SGLang).
-- Unified workspace and global rules (`/rules`: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, global `~/.config/morpheus/rules/`).
-- Cross-harness Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and searchable past sessions (`/resume`).
+### 1. Press `Enter` on `HTTP 429` (2 ms Sealed Hotswap + 0-LLM `/compact`)
+When Claude Code or Codex hits a `429` rate limit, `529` overload, or `403` auth failure mid-refactor, remote compaction fails because the rate-limited model cannot summarize itself. In Morpheus:
+- Press `Enter` on the inline failover banner (or `Ctrl+P` / `/swap` anytime) to seal a deterministic SHA-256 handoff packet in **2 ms** (or `/naked on` for verbatim native handoffs) and continue seamlessly in your next ready harness (`Tab` cycles candidates, `Esc` dismisses).
+- Round-robin multi-key 429 cooldown pool rotates API keys automatically across retries.
+- Deterministic blackhole `/compact` collapses stale file reads and verbose tool dumps into lossless `sha256:` recallable handles with **0 LLM calls**, so compaction works even while rate-limited.
+- Pasted images forward natively across `claude`, `codex`, `opencode`, `pi`, `omp`, and ACP harnesses.
 
-### 2. Mid-Conversation Hotswap (`Ctrl+P`), 429 Auto-Failover & Multimodal CLIs
-When a harness hits a rate limit, quota wall, or model blind spot, press `Ctrl+P` (or `/swap`) to switch mid-conversation between Claude Code, Codex, AGY, OpenCode, Pi, Reasonix, or the built-in 4-tool loop via a 13 ms sealed SHA-256 handoff packet (or `/naked on` for verbatim native handoffs). When a harness returns `429`, a quota limit, `529` overload, or `403` auth failure, an inline banner lets you press `Enter` to seal the handoff, hotswap to the next ready harness, and retry (`Tab` cycles candidates, `Esc` dismisses). Pasted images forward natively across `claude`, `codex`, `opencode`, `pi`, and ACP harnesses.
+### 2. Zero-Setup Local Absorption (`morpheus absorb`)
+Launch `morpheus` (or run `morpheus absorb`) in any repo to inventory what is already configured on your laptop without modifying vendor files:
+- **Harnesses & auth state:** `claude`, `codex`, `omp` (`oh-my-pi`), `pi`, `opencode`, `agy`, `reasonix`, plus local `Ollama`, `LM Studio`, `Unsloth`, `vLLM`, `llama.cpp`, and `SGLang`.
+- **Unified rules (`/rules`):** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, and `~/.config/morpheus/rules/`.
+- **Skills, lazy MCP & cross-harness `/resume`:** Shared Agent Skills (`/skills` fuzzy modal + auto-registered `/<skill>` commands), MCP servers across 12+ tools with lazy on-demand `mcp_search_tools` once `>12` tools are configured (so idle schemas stop burning context before prompt #1), and full-transcript `/resume` across 10,000+ past sessions in **47 ms**.
 
-### 3. Terminal-Native Git Safety, Hooks, Sandbox & Context Management
-- Automatic per-turn Git snapshots using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), with reversible `/undo`, colorized `/diff`, `/worktree` tabs, and opt-in `morpheus plan --parallel-writers` isolated Git worktree waves with atomic conflict rollback.
-- OS-level `--sandbox` (`off|auto|strict`) for `bash` execution via Linux `bwrap` (workspace RW, system toolchains RO, `--tmpfs /tmp`, masking `~/.ssh`/`~/.aws`/`~/.gnupg`/`secrets.toml`) and macOS `sandbox-exec` SBPL profiles, with fail-closed `strict` mode and a live status-bar indicator (`sandbox:bwrap` / `sandbox:sbpl`).
-- 6-event lifecycle hooks (`hooks.json`) discovered from `~/.config/morpheus/hooks.json`, `~/.gemini/config/hooks.json`, Claude `settings.json`, and trusted workspace `.agents/hooks.json` / `.morpheus/hooks.json` (`morpheus hooks` / `/hooks`), plus `/goal <objective>` fuel-bounded verification loops.
-- Deterministic `morpheus verify` Marks: knowledge cards promote to `[verified]` only after a real deterministic check passes (command exit code, content hash, or Verus proof), anchored in a SHA-256 hash-chained ledger.
-- Deterministic blackhole compaction (`/compact` and auto-compaction): collapses superseded file reads and verbose tool dumps into lossless `sha256:` recallable handles with 0 LLM calls while preserving file paths, diffs, errors, and Marks.
-- Lazy MCP tool search and `/skills`: when `>12` MCP tools exist, Morpheus swaps raw tool schemas for `mcp_search_tools` + `mcp_call` on demand, alongside an interactive `/skills` fuzzy modal and auto-registered `/<skill>` slash commands.
+### 3. Boundaries Enforced in Rust, Not Polite Markdown Suggestions
+- **Per-turn Git checkpoints (`/undo`, `/diff`, `/gitview`, `/worktree`):** Every non-read-only turn snapshots your working tree using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`). Review inline diff annotations in `/gitview`, roll back cleanly with `/undo`, or run opt-in `morpheus plan --parallel-writers` isolated Git worktree waves with atomic conflict rollback.
+- **OS-level bash sandbox (`--sandbox off|auto|strict`):** Linux `bwrap` (workspace RW, system toolchains RO, `--tmpfs /tmp`, masking `~/.ssh`, `~/.aws`, `~/.gnupg`, and `secrets.toml`) and macOS `sandbox-exec` SBPL profiles with fail-closed `strict` mode.
+- **Built-in agent power tools (zero external CLI required):** Hash-anchored edits (`hashline`), TTSR mid-stream `stream_regex` guardrails, structured `/review` verdict ranking, background read-only advisor, opt-in trust-gated lazy LSP diagnostics, zero-schema-tax `conflict://` / `issue://` / `pr://` virtual URIs, ephemeral read-only `/ask` side-threads, 6-event `hooks.json` lifecycle hooks, `/goal <objective>` fuel-bounded verification loops, `morpheus verify` Marks in a SHA-256 hash-chained ledger, and `morpheus sim` / `morpheus evolve` self-improvement memory.
 
 ---
 
-## Install
+## Benchmark Your Own Machine (and Share the Scorecard)
+
+Measured on Linux x86-64 release builds (`0.2.0-beta.5`, isolated `HOME` fixtures; full methodology in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
+
+| Metric | Measured (`0.2.0-beta.5`) | Budget |
+|---|---:|---:|
+| Stripped release binary (`.tar.gz`) | **22.5 MiB** (9.4 MiB tarball) | |
+| CLI cold boot (`morpheus --version` median, 50 runs) | **2.3 ms** (min 1.7 ms, p95 2.8 ms) | |
+| First interactive TUI frame | **14 ms** | < 1,500 ms |
+| Idle RSS (`0` idle child processes) | **15.0 MiB** | < 150 MiB |
+| Mid-thread `/swap` to sealed handoff | **2 ms** | |
+| Search 10,001 sessions (behind 10k sidechains) | **47 ms** | < 500 ms |
+
+Run the exact same benchmark locally against the CLIs installed on your machine:
 
 ```sh
-# SHA-256 verified release binary (macOS & Linux, falls back to cargo/nix)
-curl -fsSL https://getmorpheus.sh | sh
-
-# Homebrew (local formula in packaging/homebrew/morpheus.rb)
-brew install --formula packaging/homebrew/morpheus.rb
-
-# Nix Flakes (try without installing, or install to profile)
-nix run github:ARelaxedScholar/morpheus
-nix profile install github:ARelaxedScholar/morpheus
-
-# Cargo prebuilt binary (binstall) or build from source
-cargo binstall morpheus-cli
-cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
+morpheus bench --markdown     # shareable local overhead & cold-start scorecard
+./scripts/bench-compare.sh    # standalone comparative cold-start & RSS benchmark
 ```
 
-Arch Linux AUR `PKGBUILD` lives in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).
+---
 
-### First 60 Seconds (Day-0 Quickstart)
-
-100% local single-binary Rust control plane: zero cloud account, zero telemetry, zero background daemon, and zero modified vendor configs.
+## First 60 Seconds (Day-0 Quickstart)
 
 ```sh
 morpheus                             # launch the TUI (auto-opens 30s guided setup if no CLI/key is ready)
-morpheus onboard                     # open the 4-step guided setup & hands-on workflow tour anytime
+morpheus absorb                      # read-only inventory of harnesses, rules, MCPs, skills & sessions
+morpheus onboard                     # open the 4-step guided setup & workflow tour anytime
 morpheus onboard --check             # non-interactive Day-0 readiness & workspace trust report (--json ready)
 morpheus onboard --export-dotfiles   # multi-machine ~/.config/morpheus/ dotfiles inventory (0600 secrets excluded)
 morpheus completions zsh             # generate shell tab-completions (bash | zsh | fish)
 ```
 
 Inside `morpheus`:
-- **`/onboard` (or `/tour`)**: connect existing CLI logins (`claude`, `codex`, `agy`, `opencode`, `pi`, `reasonix`) via embedded PTY OAuth, save persistent `0600 ~/.config/morpheus/secrets.toml` API keys, or probe local `Ollama`/`LM Studio`/`vLLM`/`llama.cpp`; pick tool posture (`ask` vs `reject` vs `allow`), 429 auto-failover, and live color theme; and test `Ctrl+P` hotswap, `/resume`, `/undo`, and `Ctrl+G` team orchestration live.
-- **`/trust`**: inspect repo-scoped rules (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`), `.mcp.json`, hooks, and profiles in the current repository and enable/revoke them with instant in-pane hot-reload.
-
----
-
-## Reproducible Benchmarks
-
-Measured on Linux x86-64 release builds (`0.2.0-beta.4`, isolated `HOME` fixtures; full methodology in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
-
-| Metric | Measured | Budget |
-|---|---:|---:|
-| Stripped release binary (`.tar.gz`) | **17.0 MiB** (7.3 MiB tarball) | |
-| CLI cold boot (`morpheus --version` median) | **2.7 ms** | |
-| First interactive TUI frame | **27 ms** | < 1,500 ms |
-| Idle RSS (0 idle child processes) | **8.3 MiB** | < 150 MiB |
-| Mid-thread `/swap` to sealed handoff | **13 ms** | |
-| Search 10,001 sessions (behind 10k sidechains) | **20 ms** | < 500 ms |
-
-Measure directly on your own machine against your installed CLIs:
-
-```sh
-morpheus bench --markdown     # local overhead & cold-start scoreboard
-./scripts/bench-compare.sh    # standalone comparative cold-start & RSS benchmark
-```
-
----
-
-## Security & TCB Boundary
-
-Morpheus separates a small, pure policy kernel from its imperative runtime and TUI:
-
-- Formally verified (`morpheus-core`, ~1.6k LOC): checked in CI with Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`) for permission monotonicity, deterministic 9-code refusals, loop fuel termination, verified-only Mark promotion, and structured output barricades.
-- Unverified imperative shell (`morpheus-runtime` ~80k LOC and `morpheus-cli` ~68k LOC): covers HTTP, subprocess, filesystem, SQLite, Git I/O, terminal rendering, and adapters outside the formal proof, defended by tests, `clippy -D warnings`, symlink containment, and explicit workspace trust (`morpheus trust`).
-
-Full threat model and responsible disclosure: [SECURITY.md](SECURITY.md).
+- **`/onboard` (or `/tour`)**: connect existing CLI logins via embedded PTY OAuth, save `0600 ~/.config/morpheus/secrets.toml` API keys, or probe local inference servers; configure tool posture (`ask` vs `reject` vs `allow`), 429 auto-failover, and color themes.
+- **`/trust`**: inspect repo-scoped rules (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`), `.mcp.json`, hooks, LSP servers, and profiles in the current repository and enable/revoke them with instant hot-reload.
 
 ---
 
 ## Neovim & Tmux Integration
 
-- Tmux popup (1 line in `~/.tmux.conf`):
+- **Tmux popup** (1 line in `~/.tmux.conf`):
   ```tmux
   bind-key m display-popup -E -w 90% -h 90% "morpheus"
   ```
-- Neovim plugin (no Lua deps, `lazy.nvim` ready): [editors/morpheus.nvim](editors/morpheus.nvim/README.md) adds `:Morpheus`, `:MorpheusSend` (file/visual range), `:MorpheusDiff`, and `:MorpheusUndo`.
+- **Neovim plugin** (zero Lua deps, `lazy.nvim` ready): [editors/morpheus.nvim](editors/morpheus.nvim/README.md) adds `:Morpheus`, `:MorpheusSend` (file/visual range), `:MorpheusDiff`, and `:MorpheusUndo`.
+
+---
+
+## Security & TCB Boundary
+
+Morpheus separates a small, pure policy kernel from its imperative runtime and TUI so formal claims stay honest:
+
+- **Formally verified (`morpheus-core`, 3,493 LOC):** checked in CI with Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`) for permission monotonicity, deterministic 9-code refusals, loop fuel termination, verified-only Mark promotion, structured output barricades, and SIM/CRSI held-out non-interference.
+- **Unverified imperative shell (`morpheus-runtime` 123k LOC + `morpheus-cli` 99k LOC):** handles HTTP, subprocesses, filesystem, SQLite, Git I/O, terminal rendering, and adapters outside the formal proof, defended by explicit workspace trust (`morpheus trust`), symlink containment, `clippy -D warnings`, and release mutation checks.
+
+Full threat model and responsible disclosure: [SECURITY.md](SECURITY.md).
 
 ---
 
 ## Documentation & Community
 
-- [docs/REFERENCE.md](docs/REFERENCE.md): Full reference manual (supported harnesses, 429 auto-failover, native CLI images, `hooks.json`, `/goal`, `--sandbox`, `--parallel-writers`, `/skills`, `/rules`, `/mcp`, shortcuts, `/bug`, headless CLI, memory and verification).
+- [docs/REFERENCE.md](docs/REFERENCE.md): Full reference manual (supported harnesses, 429 auto-failover, native CLI images, `hooks.json`, `/goal`, `--sandbox`, `--parallel-writers`, `/skills`, `/rules`, `/mcp`, `/review`, `/gitview`, shortcuts, `/bug`, headless CLI, memory and verification).
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): Full benchmark methodology and regression budgets.
 - [SECURITY.md](SECURITY.md) | [CONTRIBUTING.md](CONTRIBUTING.md) | [CHANGELOG.md](CHANGELOG.md) | [LICENSE](LICENSE) (MIT)
 - Hit a bug? Run `/bug <description>` inside Morpheus to generate a locally redacted diagnostic report.

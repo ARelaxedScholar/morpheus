@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.5 (2026-12-26)
 
 ### Added
+
+- **OMP Waves 1-3 (`omp` / `oh-my-pi` absorption, hashlines, TTSR, `/review`, GitView, advisor, lazy LSP).**
+  Added hash-anchored file edits (`hashline.rs`), gitignore-aware directory reads, zero-dep linear NFA regex/context search, TTSR `stream_regex` guardrails with SHA-256 sticky compaction, read-only `omp` (`oh-my-pi`) harness wrapping and `~/.omp/agent` session/model/skill absorption, zero-schema-tax `conflict://`/`issue://`/`pr://` virtual URIs, round-robin multi-key 429 cooldown pool, structured `/review` verdict ranking + isolated review flow, hardened `/gitview` inline diff modal, trust-gated `ask_user` modal, background read-only AdvisorWatcher, and opt-in trust-gated `LazyLspManager`.
+
+- **Phase 1-3 Day-0 & Terminal Safety.**
+  Added read-only `morpheus absorb` and Welcome Absorption Receipt, `morpheus bench`, Day-0 `/onboard` guided setup + continuous 60 FPS off-frame-culled 4D pentachoron emblem, inline `429`/`529`/`403` auto-failover banner, deterministic zero-LLM blackhole `/compact` (`sha256:` recallable handles), lazy on-demand MCP tool search (`>12` tools), native multimodal CLI image forwarding, 6-event `hooks.json` lifecycle hooks, `/goal` verification loops, `/ask` ephemeral read-only side-thread, OS bash sandboxing (`bwrap` on Linux, `sandbox-exec` SBPL on macOS), and opt-in `morpheus plan --parallel-writers` isolated Git worktree waves.
 
 - **Self-Improvement Memory (SIM) and Continual Recursive Self-Improvement (`arXiv:2611.18856v2`).**
   Added pure Verus-verified SIM and CRSI invariants in `morpheus-core/src/sim.rs`
