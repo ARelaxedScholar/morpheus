@@ -415,13 +415,23 @@ pub(super) fn draw_command_palette(
     let modal_w = ((area.width as f32 * 0.72) as u16)
         .clamp(52, 98)
         .min(area.width);
-    let modal_h = 22u16.min(area.height.saturating_sub(2).max(8));
+    let modal_h = 22u16
+        .min(area.height.saturating_sub(2).max(8))
+        .min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
         width: modal_w,
         height: modal_h,
     };
+    if rect.width == 0 || rect.height == 0 {
+        return PaletteRenderHits {
+            modal_rect: rect,
+            filter_pills: Vec::new(),
+            list_area: Rect::default(),
+            scroll_offset: 0,
+        };
+    }
     frame.render_widget(Clear, rect);
     frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
 
