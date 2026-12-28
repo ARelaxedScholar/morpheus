@@ -48,6 +48,7 @@ pub mod review;
 pub mod sandbox;
 pub mod secrets;
 pub mod self_exec;
+pub mod session_recall;
 pub mod sessions;
 pub mod sim;
 pub mod skill_dag;
@@ -130,10 +131,10 @@ pub use custom_commands::{
 };
 pub use diagnostics::{
     build_report, build_report_with_snapshot, error_class, payload_digest, record, record_error,
-    record_runtime_error, sanitize_text, BufferSnapshot, DiagnosticBuffer, DiagnosticContext,
-    DiagnosticEnvironment, DiagnosticEventKind, DiagnosticReport, IssueDraft, IssueKind,
-    RecordedEvent, DIAGNOSTIC_SCHEMA_VERSION, MAX_DIAGNOSTIC_EVENTS, MAX_EVENT_DETAIL_CHARS,
-    MAX_ISSUE_BODY_BYTES,
+    record_runtime_error, redact_secrets_preserving_paths, sanitize_text, BufferSnapshot,
+    DiagnosticBuffer, DiagnosticContext, DiagnosticEnvironment, DiagnosticEventKind,
+    DiagnosticReport, IssueDraft, IssueKind, RecordedEvent, DIAGNOSTIC_SCHEMA_VERSION,
+    MAX_DIAGNOSTIC_EVENTS, MAX_EVENT_DETAIL_CHARS, MAX_ISSUE_BODY_BYTES,
 };
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
@@ -242,20 +243,29 @@ pub use secrets::{has_key, SecretStore};
 pub use self_exec::{
     resolve_self_executable, sanitize_deleted_exe_path, strip_deleted_exe_suffix, SelfExecutable,
 };
+pub use session_recall::{
+    format_sessions_summary, get_session_turns, list_sessions_summary, recall_sessions,
+    recall_sessions_in_memory, scan_session, search_session_snippets, sessions_fts_index_path,
+    sketch_session, RecallHit, RecallOptions, RecallResponse, RecallScope, SessionExchange,
+    SessionScanMatch, SessionScanResult, SessionSketch, SessionSummary, SessionTurnsView,
+    SketchMilestone,
+};
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
-    copy_morpheus_transcript_for_fork, discover_resumable_sessions_streaming,
-    discover_resumable_sessions_streaming_with_cache,
+    copy_morpheus_transcript_for_fork, default_tab_for_workspace,
+    discover_resumable_sessions_streaming, discover_resumable_sessions_streaming_with_cache,
     discover_resumable_sessions_streaming_with_home,
     discover_resumable_sessions_streaming_with_home_and_cache, extract_conversation_preview,
     extract_conversation_replay, extract_verbatim_intent, morpheus_ledger_path,
-    morpheus_tab_exists, morpheus_transcript_path, record_session_lineage, rename_morpheus_tab,
+    morpheus_tab_exists, morpheus_transcript_path, parse_since_unix_ms,
+    record_morpheus_session_workspace, record_session_lineage, rename_morpheus_tab,
     resolve_resumable_session, resume_foreign_session, search_resumable_sessions,
     search_resumable_sessions_with_home, search_session_content, seed_morpheus_transcript,
-    session_metadata_matches, session_search_text, ContentSearch, ConversationPreview,
+    seed_morpheus_transcript_with_workspace, session_matches_workspace, session_metadata_matches,
+    session_search_text, strip_morpheus_wrappers, ContentSearch, ConversationPreview,
     ConversationReplay, ParsedSessionQuery, PreviewMessage, PreviewRole, ReplayToolCall,
     ResumableSession, SessionLineage, SessionLineageRecord, SessionResolution, SessionSearchQuery,
-    SessionSearchReport, SessionSearchStop, SessionSource, TabRenameReport,
+    SessionSearchReport, SessionSearchStop, SessionSource, TabRenameReport, WorkspaceMatcher,
     HANDOFF_MAX_USER_MESSAGES,
 };
 pub use sim::{

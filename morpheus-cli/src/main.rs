@@ -214,77 +214,7 @@ pub fn sanitize_segment(input: &str, fallback: &str) -> String {
 /// scoping the default by the canonical workspace path keeps two repositories
 /// from sharing (and silently resuming) the same transcript.
 pub fn default_tab_for(dir: &std::path::Path) -> String {
-    let canonical = canonical_workspace(dir);
-    let name = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("session");
-    let slug = sanitize_segment(name, "session");
-    let digest = morpheus_runtime::sha256_hex(canonical.to_string_lossy().as_bytes());
-    format!("{slug}-{}", &digest[..8])
-}
-
-/// Canonicalize the part of a path that exists, then re-attach the rest. `init`
-/// names a session before it creates the workspace, and the directory has to
-/// name the same session afterwards (`--dir rel/new init` then `--dir rel/new`
-/// used to hash two different paths).
-fn canonical_workspace(dir: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(dir) {
-        return canonical;
-    }
-    let absolute = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(dir))
-            .unwrap_or_else(|_| dir.to_path_buf())
-    };
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = absolute.clone();
-    loop {
-        if let Ok(base) = std::fs::canonicalize(&current) {
-            let mut out = base.clone();
-            for part in tail.iter().rev() {
-                // The missing tail is normalised lexically against the resolved
-                // ancestor: `.` vanishes and `..` cancels the component before
-                // it, climbing above `base` when the OS would climb too.
-                if part.as_os_str() == std::ffi::OsStr::new(".") {
-                    continue;
-                }
-                if part.as_os_str() == std::ffi::OsStr::new("..") {
-                    // `..` in the missing tail climbs past the resolved
-                    // ancestor exactly as `create_dir_all`/`canonicalize` will:
-                    // only the filesystem root stops it (`PathBuf::pop` is a
-                    // no-op there), never `base`.
-                    out.pop();
-                    continue;
-                }
-                out.push(part);
-            }
-            return out;
-        }
-        // Peel the last component. `file_name()` returns `None` for a path that
-        // ends in `..`, so walk components instead and keep `..` in the tail.
-        let step = current
-            .components()
-            .next_back()
-            .map(|component| match component {
-                std::path::Component::Normal(name) => (true, Some(name.to_os_string())),
-                std::path::Component::ParentDir => (true, Some(std::ffi::OsString::from(".."))),
-                std::path::Component::CurDir => (true, None),
-                _ => (false, None),
-            });
-        match step {
-            Some((true, Some(part))) => {
-                tail.push(part);
-                current.pop();
-            }
-            Some((true, None)) => {
-                current.pop();
-            }
-            _ => return absolute,
-        }
-    }
+    morpheus_runtime::default_tab_for_workspace(dir)
 }
 
 #[cfg(test)]

@@ -320,7 +320,6 @@ pub fn refusal_reason_str(reason: RefusalReason) -> &'static str {
         RefusalReason::UnboundReceipt => "unbound_receipt",
         RefusalReason::StalePolicy => "stale_policy",
         RefusalReason::UnknownHarness => "unknown_harness",
-        RefusalReason::BudgetExhausted => "budget_exhausted",
         RefusalReason::UnsupportedAdapterAxis => "unsupported_adapter_axis",
         RefusalReason::MalformedBarricadeArtifact => "malformed_barricade_artifact",
     }
@@ -1036,7 +1035,7 @@ mod tests {
                 .append(LedgerRow::delivery_refused(
                     format!("req_{i}"),
                     "reasonix",
-                    RefusalReason::BudgetExhausted,
+                    RefusalReason::StalePolicy,
                     "x".repeat(800),
                 ))
                 .unwrap();
@@ -1231,6 +1230,31 @@ mod tests {
         assert_eq!(no_nl.rows().unwrap().len(), 2);
         assert!(no_nl.verify_chain().unwrap().verified);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn historical_budget_exhausted_ledger_row_deserializes_and_verifies() {
+        let dir = crate::test_support::temp_dir("ledger-legacy-budget-exhausted");
+        let ledger = SightLedger::open(&dir, "host-legacy", "tab-1").unwrap();
+        let mut legacy_row = LedgerRow::delivery_refused(
+            "req_legacy_1",
+            "morpheus",
+            RefusalReason::StalePolicy,
+            "legacy fuel exhausted row",
+        );
+        legacy_row.reason = Some("budget_exhausted".into());
+        legacy_row.refusals = vec!["budget_exhausted".into()];
+        let appended = ledger.append(legacy_row).unwrap();
+        assert_eq!(appended.reason.as_deref(), Some("budget_exhausted"));
+
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reason.as_deref(), Some("budget_exhausted"));
+        assert_eq!(rows[0].refusals, vec!["budget_exhausted".to_string()]);
+        let report = ledger.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

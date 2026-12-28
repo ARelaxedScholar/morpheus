@@ -282,8 +282,6 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
     );
     assert_eq!(value["tools_count"], 9);
     assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 9);
-    assert_eq!(value["fuel"]["before"], 200);
-    assert_eq!(value["fuel"]["after"], 199);
     assert!(value["prefix_tokens"].as_u64().unwrap() > 0);
     assert_eq!(value["request_sha256"].as_str().unwrap().len(), 64);
     assert!(value["grant"]["toolsets"]
@@ -1587,6 +1585,289 @@ fn sessions_search_and_inspect_json_expose_primary_conversations_and_messages() 
 }
 
 #[test]
+fn sessions_recall_sketch_scan_get_and_repo_privacy_boundary() {
+    let root = temp_dir("sessions-recall");
+    let repo_a = root.join("repo-alpha");
+    let repo_b = root.join("repo-beta");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    // Shared XDG profile store for both repos so cross-repo privacy is genuinely tested.
+    let run_in = |repo: &Path, json_mode: bool, args: &[&str]| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_morpheus"));
+        cmd.arg("--dir")
+            .arg(repo)
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .env("HOME", root.join(".home"))
+            .env("XDG_CONFIG_HOME", root.join(".xdg-config"))
+            .env("XDG_DATA_HOME", root.join(".xdg-data"))
+            .env("XDG_CACHE_HOME", root.join(".xdg-cache"))
+            .env_remove("MORPHEUS_PROFILE")
+            .env_remove("CODEX_HOME");
+        if json_mode {
+            cmd.arg("--json");
+        }
+        cmd.args(args).output().expect("spawn morpheus")
+    };
+
+    assert!(run_in(&repo_a, false, &["init"]).status.success());
+    let state_dir = root
+        .join(".xdg-data")
+        .join("morpheus")
+        .join("profiles")
+        .join("default");
+    let raw_host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_else(|| "local".to_string());
+    let host: String = raw_host
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let host = host.trim_matches('-');
+    let host = if host.is_empty() { "local" } else { host };
+
+    // Populate repo_a session with 2 exchanges.
+    morpheus_runtime::seed_morpheus_transcript(
+        &state_dir,
+        host,
+        "alpha-tab",
+        &[
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::User,
+                label: None,
+                acp_session_id: None,
+                text: "Investigate quasar_flux_alpha latency spike in parser".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::Assistant,
+                label: Some("morpheus".into()),
+                acp_session_id: None,
+                text: "Found O(n^2) loop in quasar_flux_alpha and fixed it.".into(),
+                tools: vec![morpheus_runtime::ReplayToolCall {
+                    tool: "read".into(),
+                    summary: "src/parser.rs".into(),
+                    is_error: false,
+                    duration_ms: Some(12),
+                }],
+                model: None,
+                footer: None,
+                thought: Some("Checking parser complexity".into()),
+            },
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::User,
+                label: None,
+                acp_session_id: None,
+                text: "Now wire oauth_pkce_fix for token refresh".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::Assistant,
+                label: Some("morpheus".into()),
+                acp_session_id: None,
+                text: "Implemented oauth_pkce_fix with S256 verifier.".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+        ],
+    )
+    .unwrap();
+    morpheus_runtime::record_morpheus_session_workspace(&state_dir, host, "alpha-tab", &repo_a)
+        .unwrap();
+
+    // Populate repo_b session with the same shared query term to verify strict privacy boundary.
+    morpheus_runtime::seed_morpheus_transcript(
+        &state_dir,
+        host,
+        "beta-tab",
+        &[
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::User,
+                label: None,
+                acp_session_id: None,
+                text: "Debug quasar_flux_alpha inside unrelated beta repo".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+            morpheus_runtime::PreviewMessage {
+                role: morpheus_runtime::PreviewRole::Assistant,
+                label: Some("morpheus".into()),
+                acp_session_id: None,
+                text: "Resolved quasar_flux_alpha in beta service.".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+        ],
+    )
+    .unwrap();
+    morpheus_runtime::record_morpheus_session_workspace(&state_dir, host, "beta-tab", &repo_b)
+        .unwrap();
+
+    // 1. Existing `sessions search --json` now exposes `workspace` and `verified_marks`.
+    let search = run_in(&repo_a, true, &["sessions", "search", "alpha-tab"]);
+    assert!(search.status.success(), "{}", stdout(&search));
+    let sv = json_of(&search);
+    let alpha_row = sv["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "alpha-tab")
+        .expect("alpha-tab in search");
+    assert!(alpha_row["workspace"].is_string(), "{alpha_row}");
+    assert!(alpha_row["verified_marks"].is_u64(), "{alpha_row}");
+
+    // 2. `sessions recall` with no query lists repo-scoped summaries only.
+    let summary = run_in(&repo_a, true, &["sessions", "recall"]);
+    assert!(summary.status.success(), "{}", stdout(&summary));
+    let sum_v = json_of(&summary);
+    assert_eq!(sum_v["mode"], "summary");
+    assert_eq!(sum_v["scope_all_repos"], false);
+    let sum_ids: Vec<&str> = sum_v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(sum_ids.contains(&"alpha-tab"), "{sum_v}");
+    assert!(!sum_ids.contains(&"beta-tab"), "{sum_v}");
+
+    // 3. `sessions recall <QUERY> --json` enforces CurrentRepo privacy boundary.
+    let recall_repo = run_in(&repo_a, true, &["sessions", "recall", "quasar_flux_alpha"]);
+    assert!(recall_repo.status.success(), "{}", stdout(&recall_repo));
+    let rr = json_of(&recall_repo);
+    assert_eq!(rr["scope_all_repos"], false);
+    let hits = rr["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{rr}");
+    assert_eq!(hits[0]["session_id"], "alpha-tab");
+
+    // 4. `sessions recall <QUERY> --oneline` formats compactly with session:// URI.
+    let recall_oneline = run_in(
+        &repo_a,
+        false,
+        &["sessions", "recall", "quasar_flux_alpha", "--oneline"],
+    );
+    assert!(recall_oneline.status.success());
+    let oneline_txt = stdout(&recall_oneline);
+    assert!(
+        oneline_txt.contains("session://alpha-tab/turns/"),
+        "{oneline_txt}"
+    );
+    assert!(!oneline_txt.contains("beta-tab"), "{oneline_txt}");
+
+    // 5. `sessions recall <QUERY> --all-repos --json` includes both repos.
+    let recall_all = run_in(
+        &repo_a,
+        true,
+        &[
+            "sessions",
+            "recall",
+            "quasar_flux_alpha",
+            "--all-repos",
+            "--since",
+            "7d",
+        ],
+    );
+    assert!(recall_all.status.success(), "{}", stdout(&recall_all));
+    let ra = json_of(&recall_all);
+    assert_eq!(ra["scope_all_repos"], true);
+    assert_eq!(ra["hits"].as_array().unwrap().len(), 2, "{ra}");
+
+    // 6. `sessions sketch` respects repo boundary unless --all-repos is passed.
+    let sketch_ok = run_in(&repo_a, true, &["sessions", "sketch", "alpha-tab"]);
+    assert!(sketch_ok.status.success(), "{}", stdout(&sketch_ok));
+    let sk = json_of(&sketch_ok);
+    assert_eq!(sk["session_id"], "alpha-tab");
+    assert_eq!(sk["total_exchanges"], 2);
+
+    let sketch_blocked = run_in(&repo_a, true, &["sessions", "sketch", "beta-tab"]);
+    assert!(!sketch_blocked.status.success());
+    let sketch_cross = run_in(
+        &repo_a,
+        true,
+        &["sessions", "sketch", "beta-tab", "--all-repos"],
+    );
+    assert!(sketch_cross.status.success(), "{}", stdout(&sketch_cross));
+
+    // 7. `sessions scan` (literal & regex) emits turn drill-down URIs.
+    let scan_human = run_in(
+        &repo_a,
+        false,
+        &["sessions", "scan", "alpha-tab", "oauth_pkce_fix"],
+    );
+    assert!(scan_human.status.success(), "{}", stdout(&scan_human));
+    let scan_txt = stdout(&scan_human);
+    assert!(
+        scan_txt.contains("session://alpha-tab/turns/2"),
+        "{scan_txt}"
+    );
+
+    let scan_regex = run_in(
+        &repo_a,
+        true,
+        &["sessions", "scan", "alpha-tab", "oauth_.*_fix", "--regex"],
+    );
+    assert!(scan_regex.status.success(), "{}", stdout(&scan_regex));
+    let sr = json_of(&scan_regex);
+    assert_eq!(sr["is_regex"], true);
+    assert!(!sr["matches"].as_array().unwrap().is_empty(), "{sr}");
+
+    // 8. `sessions get` returns bounded verbatim turns with optional --tools/--thought.
+    let get_turns = run_in(
+        &repo_a,
+        true,
+        &[
+            "sessions",
+            "get",
+            "alpha-tab",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--tools",
+            "--thought",
+        ],
+    );
+    assert!(get_turns.status.success(), "{}", stdout(&get_turns));
+    let gt = json_of(&get_turns);
+    assert_eq!(gt["from_turn"], 1);
+    assert_eq!(gt["to_turn"], 2);
+    let exchanges = gt["exchanges"].as_array().unwrap();
+    assert_eq!(exchanges.len(), 2, "{gt}");
+    assert!(exchanges[0]["tools_summary"]
+        .as_str()
+        .unwrap()
+        .contains("parser.rs"));
+    assert!(exchanges[0]["thought_text"]
+        .as_str()
+        .unwrap()
+        .contains("parser complexity"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn reasonix_dry_run_uses_print_json_not_the_redacted_event_stream() {
     let dir = temp_dir("reasonix-cli");
     assert!(run(&dir, &["init"]).status.success());
@@ -2482,7 +2763,7 @@ fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
     assert!(!text.contains("usage"));
     // Header printed once at startup, never repeated per turn.
     assert_eq!(
-        text.matches("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending")
+        text.matches("morpheus · implementer · reasonix · deepseek-v4.1-pro · Pending")
             .count(),
         1
     );
@@ -2494,10 +2775,7 @@ fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
         .lines()
         .find(|line| line.contains("(96% cached)"))
         .expect("stats footer");
-    assert_eq!(
-        footer,
-        "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 199 · seq 2"
-    );
+    assert_eq!(footer, "ok · 2.2s · 7,319 in (96% cached) · 3 out · seq 2");
     assert!(!text.contains("Some("));
 }
 
@@ -2526,7 +2804,6 @@ allow_freehand = false
 allow_handle_receipts = false
 allow_edg = false
 allow_budget_meter = false
-max_fuel = 10
 barricade = false
 
 [policy]
@@ -3089,9 +3366,7 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
     );
     let text = stdout(&output);
     // One calm status line that carries the whole pane state.
-    assert!(
-        text.contains("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending")
-    );
+    assert!(text.contains("morpheus · implementer · reasonix · deepseek-v4.1-pro · Pending"));
     // The old ribbon and per-turn output banner are gone.
     assert!(!text.contains("[MORPHEUS] implementer"));
     assert!(!text.contains("── output · "));
@@ -4090,7 +4365,6 @@ allow_freehand = false
 allow_handle_receipts = false
 allow_edg = false
 allow_budget_meter = false
-max_fuel = 10
 barricade = false
 "#,
     )

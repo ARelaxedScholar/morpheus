@@ -1030,6 +1030,84 @@ pub enum SessionsCmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Recall past sessions in this repository (or all repos with --all-repos) using FTS5 BM25.
+    Recall {
+        /// Optional search query; omit to list compact session summaries for this repo.
+        #[arg(value_name = "QUERY")]
+        query: Option<String>,
+        /// Compact one-line-per-hit output for low-token scanning.
+        #[arg(long)]
+        oneline: bool,
+        /// Broaden beyond the current workspace/repository privacy boundary.
+        #[arg(long = "all-repos")]
+        all_repos: bool,
+        /// Filter by harness/source prefix (e.g. morpheus, agy, claude, codex, omp, pi, reasonix, qwen).
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        /// Only include sessions updated since a relative duration (7d, 24h, 2w, 30m) or YYYY-MM-DD date.
+        #[arg(long, value_name = "DUR_OR_DATE")]
+        since: Option<String>,
+        /// Include child/sub-agent sessions in results.
+        #[arg(long = "include-children", alias = "agents")]
+        include_children: bool,
+        /// Maximum hits or summaries to return.
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
+    /// Produce a deterministic timeline sketch of one session under a character budget.
+    Sketch {
+        /// Session id, full label (e.g. morpheus/main), or unique prefix.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Allow inspecting sessions outside the current repository.
+        #[arg(long = "all-repos")]
+        all_repos: bool,
+        /// Maximum approximate character budget for the sketch.
+        #[arg(long = "max-chars", default_value_t = 4000)]
+        max_chars: usize,
+    },
+    /// Scan inside a single session for literal or regex matches with turn drill-down hints.
+    Scan {
+        /// Session id, full label (e.g. morpheus/main), or unique prefix.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Literal substring or regular expression (with --regex) to search for.
+        #[arg(value_name = "QUERY")]
+        query: String,
+        /// Treat QUERY as a regular expression.
+        #[arg(long)]
+        regex: bool,
+        /// Allow scanning sessions outside the current repository.
+        #[arg(long = "all-repos")]
+        all_repos: bool,
+        /// Maximum matches to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Read a bounded 1-based inclusive range of verbatim turns from a single session.
+    Get {
+        /// Session id, full label (e.g. morpheus/main), or unique prefix.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// 1-based starting turn index.
+        #[arg(long, default_value_t = 1)]
+        from: usize,
+        /// 1-based inclusive ending turn index (defaults to --from).
+        #[arg(long)]
+        to: Option<usize>,
+        /// Include tool call summaries for each turn.
+        #[arg(long)]
+        tools: bool,
+        /// Include model thought/reasoning text for each turn.
+        #[arg(long)]
+        thought: bool,
+        /// Allow reading sessions outside the current repository.
+        #[arg(long = "all-repos")]
+        all_repos: bool,
+        /// Maximum character budget for the returned turns.
+        #[arg(long = "max-chars", default_value_t = 12000)]
+        max_chars: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]

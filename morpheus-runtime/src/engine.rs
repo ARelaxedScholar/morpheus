@@ -468,7 +468,6 @@ impl MorpheusEngine {
             profile.policy_axes()?,
         );
         ctx.policy_epoch = self.policy_epoch;
-        ctx.remaining_fuel = profile.max_fuel;
         // The planner is a reader. Only the orchestrator role, and only when
         // its profile can neither write the repo nor run shell, gets the
         // harness's native read-only mode; every other role keeps the normal
@@ -501,7 +500,6 @@ impl MorpheusEngine {
             allow_edg: true,
             allow_budget_meter: true,
             policy_epoch: self.policy_epoch,
-            max_fuel: u64::MAX,
         }
     }
 
@@ -575,7 +573,6 @@ impl MorpheusEngine {
             grant,
             spec.capabilities,
             current_epoch,
-            ctx.remaining_fuel,
         ) {
             SightDecision::Allowed(metrics) => {
                 let mut row = LedgerRow::request_shaped(
@@ -603,17 +600,10 @@ impl MorpheusEngine {
                 } else {
                     "turn"
                 };
-                let detail = if reason == RefusalReason::BudgetExhausted {
-                    format!(
-                        "{reason:?} while shaping {turn_kind} {} on {} (remaining_fuel={}, grant.max_fuel={})",
-                        ctx.request_id, spec.name, ctx.remaining_fuel, grant.max_fuel
-                    )
-                } else {
-                    format!(
-                        "{reason:?} while shaping {turn_kind} {} on {}",
-                        ctx.request_id, spec.name
-                    )
-                };
+                let detail = format!(
+                    "{reason:?} while shaping {turn_kind} {} on {}",
+                    ctx.request_id, spec.name
+                );
                 self.append_and_notify(LedgerRow::delivery_refused(
                     ctx.request_id.clone(),
                     spec.name,
@@ -1215,8 +1205,8 @@ mod tests {
             .record_refusal(
                 "req-1",
                 "morpheus",
-                RefusalReason::BudgetExhausted,
-                "no fuel left",
+                RefusalReason::StalePolicy,
+                "stale epoch",
             )
             .unwrap();
         assert!(state.join("logs").join("host-a-tab-1.jsonl").is_file());
@@ -1281,7 +1271,6 @@ allow_freehand = false
 allow_handle_receipts = true
 allow_edg = false
 allow_budget_meter = true
-max_fuel = 100
 max_output_tokens = 24576
 barricade = false
 

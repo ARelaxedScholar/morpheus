@@ -87,7 +87,6 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/base-url", "<url>  provider base URL override"),
     ("/verify", "<crate> <lock>  run in-process Edelweiss check"),
     ("/status", "workspace, harnesses, ledger & marks summary"),
-    ("/fuel", "[reset]  show active role fuel budget or reset tab fuel"),
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),

@@ -36,7 +36,6 @@ fn full_grant(epoch: u64) -> Grant {
         allow_edg: true,
         allow_budget_meter: true,
         policy_epoch: epoch,
-        max_fuel: 100,
     }
 }
 
@@ -68,7 +67,6 @@ fn grant_narrowing_and_lower_tier_freehand_refusal() {
         .grant_for_role(full_grant(3), "implementer", ModelTier::Frontier, u64::MAX)
         .unwrap();
     assert!(frontier_grant.allow_freehand);
-    assert!(frontier_grant.max_fuel <= 200);
 
     let lower_grant = engine
         .grant_for_role(full_grant(3), "implementer", ModelTier::Lower, u64::MAX)
@@ -82,7 +80,6 @@ fn grant_narrowing_and_lower_tier_freehand_refusal() {
     ctx.policy.freehand = FreehandMode::On;
     ctx.policy.receipts = ReceiptsMode::Full;
     ctx.receipt_handle_bound = true;
-    ctx.remaining_fuel = 5;
 
     let err = engine
         .shape(&ctx, lower_grant, "reasonix", json!({"tools": []}))
@@ -120,7 +117,6 @@ fn native_cli_refuses_freehand_axis() {
     let mut ctx = engine.context_for_role("req_claude", "reviewer").unwrap();
     ctx.policy.freehand = FreehandMode::On;
     ctx.policy.receipts = ReceiptsMode::Full;
-    ctx.remaining_fuel = 5;
 
     let err = engine
         .run_native_cli(&ctx, full_grant(9), "claude", "review this", &[], &dir)
@@ -164,7 +160,6 @@ fn unbound_receipt_refusal_vs_bound_elision() {
         policy,
     );
     ctx.policy_epoch = 0;
-    ctx.remaining_fuel = 5;
     ctx.elide_receipt_requested = true;
     ctx.receipt_handle_bound = false;
 
@@ -327,7 +322,6 @@ fn ledger_tamper_detection_through_engine() {
         policy,
     );
     ctx.policy_epoch = 0;
-    ctx.remaining_fuel = 2;
     engine
         .shape(&ctx, full_grant(0), "pi", json!({"tools": []}))
         .unwrap();
@@ -359,7 +353,6 @@ fn stale_grant_epoch_is_refused_even_with_a_fresh_request() {
     assert_eq!(ctx.policy_epoch, 5);
     ctx.tier = ModelTier::Frontier;
     ctx.model = "deepseek-v4.1-pro".into();
-    ctx.remaining_fuel = 5;
 
     // The grant was minted against epoch 4; it is stale relative to epoch 5.
     let grant = full_grant(4);
@@ -374,36 +367,6 @@ fn stale_grant_epoch_is_refused_even_with_a_fresh_request() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, RowKind::DeliveryRefused);
     assert_eq!(rows[0].reason.as_deref(), Some("stale_policy"));
-    assert!(engine.ledger().verify_chain().unwrap().verified);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// v0.2 §2.4: reported fuel above the grant's own ceiling is refused as
-/// `BudgetExhausted`, never clamped or accepted, and logged as a refusal.
-#[test]
-fn fuel_above_grant_ceiling_is_refused_as_budget_exhausted() {
-    let dir = temp_dir("over-fuel");
-    let engine = MorpheusEngine::open(&dir, "host-a", "tab-1").unwrap();
-
-    let mut ctx = engine
-        .context_for_role("req_over_fuel", "implementer")
-        .unwrap();
-    ctx.tier = ModelTier::Frontier;
-    ctx.model = "deepseek-v4.1-pro".into();
-    let grant = full_grant(0);
-    assert_eq!(grant.max_fuel, 100);
-    ctx.remaining_fuel = grant.max_fuel + 1;
-
-    let err = engine
-        .shape(&ctx, grant, "reasonix", json!({"tools": []}))
-        .unwrap_err();
-    assert_eq!(err.refusal_reason(), Some(RefusalReason::BudgetExhausted));
-
-    let rows = engine.ledger().rows().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].kind, RowKind::DeliveryRefused);
-    assert_eq!(rows[0].reason.as_deref(), Some("budget_exhausted"));
     assert!(engine.ledger().verify_chain().unwrap().verified);
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -78,7 +78,7 @@ Launch `morpheus` (or run `morpheus absorb`) in any repo to inventory what is al
 ### 3. Boundaries Enforced in Rust, Not Polite Markdown Suggestions
 - **Per-turn Git checkpoints (`/undo`, `/diff`, `/gitview`, `/worktree`):** Every non-read-only turn snapshots your working tree using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`). Review inline diff annotations in `/gitview`, roll back cleanly with `/undo`, or run opt-in `morpheus plan --parallel-writers` isolated Git worktree waves with atomic conflict rollback.
 - **OS-level bash sandbox (`--sandbox off|auto|strict`):** Linux `bwrap` (workspace RW, system toolchains RO, `--tmpfs /tmp`, masking `~/.ssh`, `~/.aws`, `~/.gnupg`, and `secrets.toml`) and macOS `sandbox-exec` SBPL profiles with fail-closed `strict` mode.
-- **Built-in agent power tools (zero external CLI required):** Hash-anchored edits (`hashline`), TTSR mid-stream `stream_regex` guardrails, structured `/review` verdict ranking, background read-only advisor, opt-in trust-gated lazy LSP diagnostics, zero-schema-tax `conflict://` / `issue://` / `pr://` virtual URIs, ephemeral read-only `/ask` side-threads, 6-event `hooks.json` lifecycle hooks, `/goal <objective>` fuel-bounded verification loops, `morpheus verify` Marks in a SHA-256 hash-chained ledger, and `morpheus sim` / `morpheus evolve` self-improvement memory.
+- **Built-in agent power tools (zero external CLI required):** Hash-anchored edits (`hashline`), TTSR mid-stream `stream_regex` guardrails, structured `/review` verdict ranking, background read-only advisor, opt-in trust-gated lazy LSP diagnostics, zero-schema-tax `conflict://` / `issue://` / `pr://` virtual URIs, ephemeral read-only `/ask` side-threads, 6-event `hooks.json` lifecycle hooks, `/goal <objective>` verification loops, `morpheus verify` Marks in a SHA-256 hash-chained ledger, and `morpheus sim` / `morpheus evolve` self-improvement memory.
 
 ---
 
@@ -135,7 +135,7 @@ Inside `morpheus`:
 
 Morpheus separates a small, pure policy kernel from its imperative runtime and TUI so formal claims stay honest:
 
-- **Formally verified (`morpheus-core`, 3,493 LOC):** checked in CI with Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`) for permission monotonicity, deterministic 9-code refusals, loop fuel termination, verified-only Mark promotion, structured output barricades, and SIM/CRSI held-out non-interference.
+- **Formally verified (`morpheus-core`):** checked in CI with Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`) for permission monotonicity, deterministic 8-code refusals, non-expanding prefix shaping, verified-only Mark promotion, structured output barricades, and SIM/CRSI held-out non-interference.
 - **Unverified imperative shell (`morpheus-runtime` 123k LOC + `morpheus-cli` 99k LOC):** handles HTTP, subprocesses, filesystem, SQLite, Git I/O, terminal rendering, and adapters outside the formal proof, defended by explicit workspace trust (`morpheus trust`), symlink containment, `clippy -D warnings`, and release mutation checks.
 
 Full threat model and responsible disclosure: [SECURITY.md](SECURITY.md).

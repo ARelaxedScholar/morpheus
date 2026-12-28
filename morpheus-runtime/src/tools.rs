@@ -494,11 +494,11 @@ fn parse_ask_user_request(input: &Value) -> Result<AskUserRequest> {
 fn read_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "read",
-        "Read a UTF-8 text file, list a directory inside the workspace, or read virtual URIs (`conflict://`, `conflict://<N>`, `issue://<num|owner/repo#num>`, `pr://<num|owner/repo#num>`). Optional 1-based start_line/end_line select a range; optional hashlines=true prefixes lines with LINE#HASH| anchors.",
+        "Read a UTF-8 text file, list a directory inside the workspace, or read virtual URIs (`conflict://`, `conflict://<N>`, `issue://<num|owner/repo#num>`, `pr://<num|owner/repo#num>`, `session://`, `session://<ref>`, `session://<ref>/turns/<A>-<B>`). Optional 1-based start_line/end_line select a range; optional hashlines=true prefixes lines with LINE#HASH| anchors.",
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file/directory path, or virtual URI (`conflict://`, `conflict://<N>`, `issue://...`, `pr://...`)."},
+                "path": {"type": "string", "description": "Workspace-relative file/directory path, or virtual URI (`conflict://`, `issue://...`, `pr://...`, `session://...`)."},
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
                 "hashlines": {"type": "boolean", "description": "When true, prefix each line with deterministic LINE#HASH| anchors for hash-anchored edits."}
@@ -512,12 +512,12 @@ fn read_tool() -> ToolDefinition {
 fn search_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "search",
-        "Search UTF-8 workspace files in-process (zero shell fork, respects .gitignore, skips binaries and build dirs). Provide `pattern` for file:line:text matches (substring or regex=true, optional context=0..=5 and hashlines=true), or omit `pattern` to list matching file paths.",
+        "Search UTF-8 workspace files in-process (zero shell fork, respects .gitignore, skips binaries and build dirs), or recall/scan past sessions via `path=\"session://\"` or `path=\"session://<ref>\"`. Provide `pattern` for matches (substring or regex=true, optional context=0..=5 and hashlines=true), or omit `pattern` to list paths/sessions.",
         json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Substring or regex (when regex=true) to search for inside files. Omit to list matching file paths."},
-                "path": {"type": "string", "description": "Optional workspace-relative directory or file to search (defaults to workspace root)."},
+                "pattern": {"type": "string", "description": "Substring or regex (when regex=true) to search for inside files or `session://` recall. Omit to list matching file paths."},
+                "path": {"type": "string", "description": "Optional workspace-relative directory/file, or `session://` / `session://<ref>` virtual URI (defaults to workspace root)."},
                 "glob": {"type": "string", "description": "Optional filename or relative path glob filter (e.g. '*.rs', 'src/**/*.ts')."},
                 "case_insensitive": {"type": "boolean", "description": "Case-insensitive matching (default false)."},
                 "regex": {"type": "boolean", "description": "Interpret pattern as a linear-time NFA regular expression (default false)."},
@@ -1753,6 +1753,8 @@ pub struct ToolExecutor<'a> {
     read_only: bool,
     /// Optional lazy post-edit stdio LSP diagnostics manager (opt-in; `None` by default).
     lsp: Option<Arc<crate::lsp::LazyLspManager>>,
+    /// Optional HOME override for `session://` virtual URI discovery (test isolation).
+    session_home: Option<PathBuf>,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -1795,6 +1797,7 @@ impl<'a> ToolExecutor<'a> {
             ask_user_handler: None,
             read_only: false,
             lsp: None,
+            session_home: None,
         }
     }
 
@@ -1821,6 +1824,13 @@ impl<'a> ToolExecutor<'a> {
 
     pub(crate) fn with_dispatch_host(mut self, host: &'a str) -> Self {
         self.dispatch_host = Some(host);
+        self
+    }
+
+    /// Override the HOME directory used by `session://` virtual URIs (for
+    /// hermetic tests and isolated profiles).
+    pub fn with_session_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.session_home = Some(home.into());
         self
     }
 
@@ -2351,6 +2361,9 @@ impl<'a> ToolExecutor<'a> {
 
     fn read(&self, input: &Value) -> Result<(String, bool)> {
         let raw_path = required_str(input, "path")?;
+        if let Some(rest) = raw_path.strip_prefix("session://") {
+            return self.read_session_uri(rest);
+        }
         if let Some(rest) = raw_path.strip_prefix("conflict://") {
             return self.read_conflict_uri(rest);
         }
@@ -2509,6 +2522,9 @@ impl<'a> ToolExecutor<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(".");
+        if let Some(rest) = raw_path.strip_prefix("session://") {
+            return self.search_session_uri(rest, input);
+        }
         let target = self.resolve(raw_path)?;
         if !target.exists() {
             return Err(RuntimeError::Tool(format!(
@@ -3199,6 +3215,198 @@ impl<'a> ToolExecutor<'a> {
             ),
             false,
         ))
+    }
+
+    fn read_session_uri(&self, rest: &str) -> Result<(String, bool)> {
+        let (path_raw, params) = parse_session_uri_query(rest);
+        let path_part = path_raw.trim().trim_matches('/');
+        let scope_all =
+            query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+        let state_dir = self.memory.root();
+        let host = self.dispatch_host.unwrap_or("local");
+        let home = self.session_home.as_deref();
+
+        if path_part.is_empty() {
+            let harness = query_param(&params, "harness");
+            let since = match query_param(&params, "since").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(
+                    crate::sessions::parse_since_unix_ms(raw, crate::now_unix_ms()).ok_or_else(
+                        || {
+                            RuntimeError::Tool(format!(
+                                "invalid `since` parameter `{raw}` (expected duration like 7d, 24h, 2w, 30m, 60s or YYYY-MM-DD)"
+                            ))
+                        },
+                    )?,
+                ),
+                None => None,
+            };
+            let limit = query_param(&params, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(15);
+            let include_children = query_param(&params, "children").is_some_and(is_uri_truthy);
+            let scope = if scope_all {
+                crate::session_recall::RecallScope::AllRepos
+            } else {
+                crate::session_recall::RecallScope::CurrentRepo(self.root.clone())
+            };
+            let summaries = crate::session_recall::list_sessions_summary(
+                state_dir,
+                host,
+                home,
+                &scope,
+                harness,
+                since,
+                include_children,
+                limit,
+            )?;
+            let text = crate::session_recall::format_sessions_summary(&summaries, scope_all);
+            return Ok((truncate_output(text), false));
+        }
+
+        if let Some((session_ref, range_raw)) = path_part.rsplit_once("/turns/") {
+            let (from_turn, to_turn) = parse_session_turn_range(range_raw)?;
+            let include_tools = query_param(&params, "tools").is_some_and(is_uri_truthy);
+            let include_thought = query_param(&params, "thought").is_some_and(is_uri_truthy);
+            let max_chars = query_param(&params, "max_chars")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let view = crate::session_recall::get_session_turns(
+                state_dir,
+                host,
+                home,
+                &self.root,
+                scope_all,
+                session_ref,
+                from_turn,
+                to_turn,
+                include_tools,
+                include_thought,
+                max_chars,
+            )?;
+            return Ok((truncate_output(view.format_text()), false));
+        }
+
+        let session_ref = path_part.strip_suffix("/sketch").unwrap_or(path_part);
+        let max_chars = query_param(&params, "max_chars")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let sketch = crate::session_recall::sketch_session(
+            state_dir,
+            host,
+            home,
+            &self.root,
+            scope_all,
+            session_ref,
+            max_chars,
+        )?;
+        Ok((truncate_output(sketch.format_text()), false))
+    }
+
+    fn search_session_uri(&self, rest: &str, input: &Value) -> Result<(String, bool)> {
+        let (path_raw, params) = parse_session_uri_query(rest);
+        let path_part = path_raw.trim().trim_matches('/');
+        let scope_all =
+            query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+        let state_dir = self.memory.root();
+        let host = self.dispatch_host.unwrap_or("local");
+        let home = self.session_home.as_deref();
+
+        let pattern = match input.get("pattern") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Err(RuntimeError::Tool("`pattern` must be a string".into()));
+            }
+        };
+        let input_max = optional_u64(input, "max_results")?.map(|v| v as usize);
+
+        if path_part.is_empty() {
+            let harness = query_param(&params, "harness").map(str::to_string);
+            let since = match query_param(&params, "since").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(
+                    crate::sessions::parse_since_unix_ms(raw, crate::now_unix_ms()).ok_or_else(
+                        || {
+                            RuntimeError::Tool(format!(
+                                "invalid `since` parameter `{raw}` (expected duration like 7d, 24h, 2w, 30m, 60s or YYYY-MM-DD)"
+                            ))
+                        },
+                    )?,
+                ),
+                None => None,
+            };
+            let include_children = query_param(&params, "children").is_some_and(is_uri_truthy);
+            let scope = if scope_all {
+                crate::session_recall::RecallScope::AllRepos
+            } else {
+                crate::session_recall::RecallScope::CurrentRepo(self.root.clone())
+            };
+            let Some(query) = pattern else {
+                let limit = query_param(&params, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .or(input_max)
+                    .unwrap_or(15);
+                let summaries = crate::session_recall::list_sessions_summary(
+                    state_dir,
+                    host,
+                    home,
+                    &scope,
+                    harness.as_deref(),
+                    since,
+                    include_children,
+                    limit,
+                )?;
+                let text = crate::session_recall::format_sessions_summary(&summaries, scope_all);
+                return Ok((truncate_output(text), false));
+            };
+            let limit = query_param(&params, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .or(input_max)
+                .unwrap_or(8);
+            let oneline = query_param(&params, "oneline").is_some_and(is_uri_truthy);
+            let use_in_memory = self.read_only && {
+                let state_canon =
+                    std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+                let root_canon =
+                    std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+                state_canon == root_canon || state_canon.starts_with(&root_canon)
+            };
+            let opts = crate::session_recall::RecallOptions {
+                query: query.to_string(),
+                scope,
+                harness,
+                since_unix_ms: since,
+                include_children,
+                limit,
+            };
+            let resp = if use_in_memory {
+                crate::session_recall::recall_sessions_in_memory(state_dir, host, home, &opts)?
+            } else {
+                crate::session_recall::recall_sessions(state_dir, host, home, &opts)?
+            };
+            let text = if oneline {
+                resp.format_oneline()
+            } else {
+                resp.format_full()
+            };
+            return Ok((truncate_output(text), false));
+        }
+
+        let Some(query) = pattern else {
+            return Err(RuntimeError::Tool(
+                "scanning `session://<ref>` requires a non-empty `pattern`".into(),
+            ));
+        };
+        let is_regex = query_param(&params, "regex").is_some_and(is_uri_truthy)
+            || optional_bool(input, "regex")?.unwrap_or(false);
+        let limit = query_param(&params, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(input_max)
+            .unwrap_or(40);
+        let result = crate::session_recall::scan_session(
+            state_dir, host, home, &self.root, scope_all, path_part, query, is_regex, limit,
+        )?;
+        Ok((truncate_output(result.format_text()), false))
     }
 
     fn read_github_uri(&self, is_pr: bool, rest: &str) -> Result<(String, bool)> {
@@ -5141,6 +5349,71 @@ fn sanitize_remote_text(raw: &str, max_bytes: usize) -> String {
     out
 }
 
+fn parse_session_uri_query(rest: &str) -> (&str, Vec<(String, String)>) {
+    let Some((path, query)) = rest.split_once('?') else {
+        return (rest, Vec::new());
+    };
+    let mut params = Vec::new();
+    for pair in query.split('&') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (pair, "1"),
+        };
+        if !k.is_empty() {
+            params.push((k.to_ascii_lowercase(), v.to_string()));
+        }
+    }
+    (path, params)
+}
+
+fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+fn is_uri_truthy(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_session_turn_range(raw: &str) -> Result<(usize, usize)> {
+    let trimmed = raw.trim();
+    if let Some((a, b)) = trimmed.split_once('-') {
+        let from: usize = a.trim().parse().map_err(|_| {
+            RuntimeError::Tool(format!("invalid turn range `{trimmed}` in session:// URI"))
+        })?;
+        let to: usize = b.trim().parse().map_err(|_| {
+            RuntimeError::Tool(format!("invalid turn range `{trimmed}` in session:// URI"))
+        })?;
+        if from == 0 || to == 0 {
+            return Err(RuntimeError::Tool(
+                "session:// turn numbers are 1-based and must be >= 1".into(),
+            ));
+        }
+        Ok((from.min(to), from.max(to)))
+    } else {
+        let n: usize = trimmed.parse().map_err(|_| {
+            RuntimeError::Tool(format!("invalid turn index `{trimmed}` in session:// URI"))
+        })?;
+        if n == 0 {
+            return Err(RuntimeError::Tool(
+                "session:// turn numbers are 1-based and must be >= 1".into(),
+            ));
+        }
+        Ok((n, n))
+    }
+}
+
 #[cfg(test)]
 fn webfetch_for_test(input: &Value, allow_private: bool) -> Result<(String, bool)> {
     let policy = if allow_private {
@@ -6816,7 +7089,7 @@ mod tests {
         }
     }
 
-    fn grant(toolsets: u64, fuel: u64) -> Grant {
+    fn grant(toolsets: u64) -> Grant {
         Grant {
             toolsets,
             prompt_sections: u64::MAX,
@@ -6826,14 +7099,13 @@ mod tests {
             allow_edg: true,
             allow_budget_meter: true,
             policy_epoch: 0,
-            max_fuel: fuel,
         }
     }
 
     #[test]
     fn freehand_off_exposes_the_four_core_tools() {
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         assert_eq!(
@@ -6853,7 +7125,7 @@ mod tests {
     #[test]
     fn freehand_on_collapses_to_bash_plus_handle_recovery() {
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::On, 0b11, ReceiptsMode::Handle),
         );
         assert_eq!(
@@ -6866,7 +7138,7 @@ mod tests {
 
     #[test]
     fn missing_toolsets_still_expose_native_verification() {
-        let tools = active_tools(grant(0, 10), axes(FreehandMode::Off, 0, ReceiptsMode::Full));
+        let tools = active_tools(grant(0), axes(FreehandMode::Off, 0, ReceiptsMode::Full));
         assert_eq!(tool_names(&tools), vec!["edelweiss_verify"]);
     }
 
@@ -6876,19 +7148,19 @@ mod tests {
         let remote = workspace_mask(&["remote".into()]).unwrap();
 
         // No web toolset.
-        let mut no_web = grant(0, 10);
+        let mut no_web = grant(0);
         no_web.workspaces = remote;
         let tools = active_tools(no_web, axes(FreehandMode::Off, 0, ReceiptsMode::Full));
         assert!(!tool_names(&tools).contains(&"webfetch".to_string()));
 
         // Web toolset but no remote workspace.
-        let mut no_remote = grant(web, 10);
+        let mut no_remote = grant(web);
         no_remote.workspaces = 0;
         let tools = active_tools(no_remote, axes(FreehandMode::Off, web, ReceiptsMode::Full));
         assert!(!tool_names(&tools).contains(&"webfetch".to_string()));
 
         // Both gates open.
-        let mut both = grant(web, 10);
+        let mut both = grant(web);
         both.workspaces = remote;
         let tools = active_tools(both, axes(FreehandMode::Off, web, ReceiptsMode::Full));
         assert!(tool_names(&tools).contains(&"webfetch".to_string()));
@@ -7156,10 +7428,7 @@ mod tests {
         let memory = MemoryStore::open(&workspace).unwrap();
         crate::trust::trust_workspace_for_test(&workspace);
         let tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         assert!(tool_names(&tools).contains(&"list_skills".to_string()));
@@ -7225,10 +7494,7 @@ mod tests {
 
         // Read-only grant (`skills` only, no `terminal`) must refuse running Exec nodes.
         let ro_tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         let ro_exec =
@@ -7243,10 +7509,7 @@ mod tests {
 
         // Grant with `skills` + `terminal` executes deterministically in-process with 0 LLM calls.
         let rw_tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         let rw_exec = ToolExecutor::new(&workspace, &memory, rw_tools).with_skills(registry);
@@ -7308,10 +7571,7 @@ mod tests {
         crate::trust::trust_workspace_for_test(&workspace);
         let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
         let rw_tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
 
@@ -7457,10 +7717,7 @@ mod tests {
         crate::trust::trust_workspace_for_test(&workspace);
         let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
         let tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into(), "dispatch".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into(), "dispatch".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
 
@@ -7577,10 +7834,7 @@ mod tests {
         let memory = MemoryStore::open(&workspace).unwrap();
         crate::trust::trust_workspace_for_test(&workspace);
         let tools = active_tools(
-            grant(
-                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
-                10,
-            ),
+            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
 
@@ -7618,14 +7872,14 @@ mod tests {
     fn dispatch_tool_ships_only_with_the_dispatch_toolset() {
         let dispatch = toolset_mask(&["dispatch".into()]).unwrap();
         let with = active_tools(
-            grant(dispatch, 10),
+            grant(dispatch),
             axes(FreehandMode::Off, dispatch, ReceiptsMode::Full),
         );
         assert!(with.iter().any(|tool| tool.name == "dispatch"));
 
         let file = toolset_mask(&["file".into()]).unwrap();
         let without = active_tools(
-            grant(file, 10),
+            grant(file),
             axes(FreehandMode::Off, file, ReceiptsMode::Full),
         );
         assert!(!without.iter().any(|tool| tool.name == "dispatch"));
@@ -7748,7 +8002,6 @@ mod tests {
                 "skills".into(),
             ])
             .unwrap(),
-            10,
         );
         grant.workspaces = workspace_mask(&[
             "repo_read".into(),
@@ -7920,7 +8173,7 @@ mod tests {
         let dir = crate::test_support::temp_dir("dispatch-roles");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            grant(toolset_mask(&["dispatch".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         let executor =
@@ -8211,7 +8464,7 @@ echo '{"status":"ok","output":"steered"}'
 
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            grant(toolset_mask(&["dispatch".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         let executor =
@@ -8245,7 +8498,7 @@ echo '{"status":"ok","output":"steered"}'
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
             axes(FreehandMode::On, 0, ReceiptsMode::Full),
         ] {
-            let tools = active_tools(grant(0, 10), policy);
+            let tools = active_tools(grant(0), policy);
             assert!(
                 tools.iter().any(|tool| tool.name == "edelweiss_verify"),
                 "edelweiss_verify missing for freehand {:?}",
@@ -8257,7 +8510,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-edelweiss");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(workspace, &memory, tools);
@@ -8308,7 +8561,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-roundtrip");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8355,7 +8608,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-bad-args");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8388,7 +8641,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-edit-ambiguous");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8409,7 +8662,7 @@ echo '{"status":"ok","output":"steered"}'
         let memory = MemoryStore::open(&dir).unwrap();
         let handle = memory.put_receipt(b"durable receipt body").unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Handle),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8450,7 +8703,7 @@ echo '{"status":"ok","output":"steered"}'
         let image_handle = memory.put_receipt(png_bytes).unwrap();
 
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Handle),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8582,7 +8835,7 @@ echo '{"status":"ok","output":"steered"}'
         let handle = memory.put_receipt(body.as_bytes()).unwrap();
 
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Handle),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8674,7 +8927,7 @@ echo '{"status":"ok","output":"steered"}'
 
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8703,7 +8956,7 @@ echo '{"status":"ok","output":"steered"}'
 
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8744,7 +8997,7 @@ echo '{"status":"ok","output":"steered"}'
         drop(file);
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8764,7 +9017,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-filter");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b10, 10),
+            grant(0b10),
             axes(FreehandMode::Off, 0b10, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools).with_filter(Redact);
@@ -8805,7 +9058,7 @@ echo '{"status":"ok","output":"steered"}'
 
         // Read-only file grant (no repo_write) still gets `search`.
         let tools = active_tools(
-            grant(0b10, 10),
+            grant(0b10),
             axes(FreehandMode::Off, 0b10, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -8862,7 +9115,7 @@ echo '{"status":"ok","output":"steered"}'
         let memory = MemoryStore::open(&dir).unwrap();
         let dispatch_bit = toolset_mask(&["dispatch".into()]).unwrap();
         let tools = active_tools(
-            grant(dispatch_bit, 10),
+            grant(dispatch_bit),
             axes(FreehandMode::Off, dispatch_bit, ReceiptsMode::Full),
         );
         let cfg = DispatchConfig {
@@ -8933,7 +9186,7 @@ echo '{"status":"ok","output":"steered"}'
         let dir = crate::test_support::temp_dir("tools-multi-edit");
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(0b11, 10),
+            grant(0b11),
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
@@ -9050,7 +9303,7 @@ echo '{"status":"ok","output":"steered"}'
         let worker = std::thread::spawn(move || {
             let memory = MemoryStore::open(&dir_thread).unwrap();
             let tools = active_tools(
-                grant(toolset_mask(&["terminal".into()]).unwrap(), 10),
+                grant(toolset_mask(&["terminal".into()]).unwrap()),
                 axes(FreehandMode::Off, 0, ReceiptsMode::Full),
             );
             let executor =
@@ -9109,7 +9362,7 @@ echo '{"status":"ok","output":"steered"}'
 
         let memory = MemoryStore::open(&dir).unwrap();
         let tools = active_tools(
-            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            grant(toolset_mask(&["dispatch".into()]).unwrap()),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         let cancel = Arc::new(AtomicBool::new(false));
@@ -9621,7 +9874,7 @@ echo '{"status":"ok","output":"steered"}'
         let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
         let file_mask = toolset_mask(&["file".to_string()]).unwrap();
         let tools = active_tools(
-            grant(file_mask, 4),
+            grant(file_mask),
             axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
         );
         let exec = ToolExecutor::new(&dir, &memory, tools);
@@ -9675,7 +9928,7 @@ echo '{"status":"ok","output":"steered"}'
         let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
         let file_mask = toolset_mask(&["file".to_string()]).unwrap();
         let tools = active_tools(
-            grant(file_mask, 4),
+            grant(file_mask),
             axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
         );
         let exec = ToolExecutor::new(&dir, &memory, tools.clone());
@@ -9767,7 +10020,7 @@ echo '{"status":"ok","output":"steered"}'
         let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
         let file_mask = toolset_mask(&["file".to_string()]).unwrap();
         let tools = active_tools(
-            grant(file_mask, 4),
+            grant(file_mask),
             axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
         );
         let exec = ToolExecutor::new(&dir, &memory, tools);
@@ -10896,7 +11149,7 @@ echo '{"status":"ok","output":"steered"}'
         // 1. Default active_tools does NOT expose ask_user (schema invariance).
         let file_mask = toolset_mask(&["file".to_string()]).unwrap();
         let default_tools = active_tools(
-            grant(file_mask, 4),
+            grant(file_mask),
             axes(FreehandMode::Off, file_mask, ReceiptsMode::Full),
         );
         assert!(!default_tools.iter().any(|t| t.name.as_ref() == "ask_user"));
@@ -11114,5 +11367,204 @@ echo '{"status":"ok","output":"steered"}'
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_virtual_uris_work_for_read_search_privacy_and_read_only_mode() {
+        let root = crate::test_support::temp_dir("tools-session-uris");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let state = root.join("state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let memory = MemoryStore::open(&state).unwrap();
+        crate::sessions::record_morpheus_session_workspace(&state, "local", "alpha-tab", &repo_a)
+            .unwrap();
+        crate::sessions::append_morpheus_transcript_turn(
+            &state,
+            "local",
+            "alpha-tab",
+            crate::sessions::PreviewRole::User,
+            None,
+            "Investigate plasma_flux_bug in src/engine.rs with API_KEY=topsecretvalue999",
+        )
+        .unwrap();
+        crate::sessions::append_morpheus_transcript_turn_rich(
+            &state,
+            "local",
+            "alpha-tab",
+            crate::sessions::PreviewRole::Assistant,
+            Some("morpheus"),
+            "Fixed plasma_flux_bug.",
+            &[crate::sessions::ReplayToolCall {
+                tool: "bash".into(),
+                summary: "cargo test".into(),
+                is_error: false,
+                duration_ms: Some(40),
+            }],
+            None,
+            Some("Verified state machine."),
+        )
+        .unwrap();
+
+        crate::sessions::record_morpheus_session_workspace(&state, "local", "beta-tab", &repo_b)
+            .unwrap();
+        crate::sessions::append_morpheus_transcript_turn(
+            &state,
+            "local",
+            "beta-tab",
+            crate::sessions::PreviewRole::User,
+            None,
+            "Private beta_only_secret_topic",
+        )
+        .unwrap();
+
+        // Works in read-only mode with ZERO new tools.
+        let exec = ToolExecutor::new(&repo_a, &memory, vec![read_tool(), search_tool()])
+            .with_session_home(&home)
+            .with_read_only(true);
+
+        // 1. read session:// lists only current repo sessions.
+        let list_out = exec.execute(&ToolCall::new("s1", "read", json!({"path": "session://"})));
+        assert!(!list_out.is_error, "list failed: {}", list_out.content);
+        assert!(list_out.content.contains("morpheus/alpha-tab"));
+        assert!(!list_out.content.contains("beta-tab"));
+
+        // 2. read session://?scope=all includes other repo.
+        let list_all = exec.execute(&ToolCall::new(
+            "s2",
+            "read",
+            json!({"path": "session://?scope=all"}),
+        ));
+        assert!(!list_all.is_error);
+        assert!(list_all.content.contains("beta-tab"));
+
+        // 3. search session://?oneline=1 recalls current repo, redacts secrets, preserves paths.
+        let search_out = exec.execute(&ToolCall::new(
+            "s3",
+            "search",
+            json!({"path": "session://?oneline=1", "pattern": "plasma_flux_bug"}),
+        ));
+        assert!(
+            !search_out.is_error,
+            "search failed: {}",
+            search_out.content
+        );
+        assert!(search_out.content.contains("session://alpha-tab/turns/"));
+        assert!(!search_out.content.contains("topsecretvalue999"));
+
+        // 4. read session://<ref>/sketch and turns/1?tools=1&thought=1.
+        let sketch_out = exec.execute(&ToolCall::new(
+            "s4",
+            "read",
+            json!({"path": "session://alpha-tab/sketch"}),
+        ));
+        assert!(!sketch_out.is_error);
+        assert!(sketch_out.content.contains("src/engine.rs"));
+        assert!(!sketch_out.content.contains("topsecretvalue999"));
+
+        let turns_out = exec.execute(&ToolCall::new(
+            "s5",
+            "read",
+            json!({"path": "session://alpha-tab/turns/1?tools=1&thought=1"}),
+        ));
+        assert!(!turns_out.is_error, "turns failed: {}", turns_out.content);
+        assert!(turns_out.content.contains("cargo test"));
+        assert!(turns_out.content.contains("Verified state machine."));
+        assert!(!turns_out.content.contains("topsecretvalue999"));
+
+        // 5. search session://<ref>?regex=1 scans inside one session.
+        let scan_out = exec.execute(&ToolCall::new(
+            "s6",
+            "search",
+            json!({"path": "session://alpha-tab?regex=1", "pattern": "plasma_[a-z]+_bug"}),
+        ));
+        assert!(!scan_out.is_error, "scan failed: {}", scan_out.content);
+        assert!(scan_out.content.contains("turn 1"));
+
+        // 6. Cross-repo session read is denied without scope=all.
+        let denied = exec.execute(&ToolCall::new(
+            "s7",
+            "read",
+            json!({"path": "session://beta-tab"}),
+        ));
+        assert!(denied.is_error);
+        assert!(denied.content.contains("another repository"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_uri_fails_closed_on_invalid_since_and_read_only_in_repo_makes_zero_writes() {
+        let root = crate::test_support::temp_dir("session-uri-readonly-since");
+        let repo = root.join("repo");
+        let state_inside_repo = repo.join(".morpheus-state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&state_inside_repo).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let memory = crate::memory::MemoryStore::open(&state_inside_repo).unwrap();
+        crate::sessions::record_morpheus_session_workspace(
+            &state_inside_repo,
+            "local",
+            "ro-tab",
+            &repo,
+        )
+        .unwrap();
+        crate::sessions::append_morpheus_transcript_turn(
+            &state_inside_repo,
+            "local",
+            "ro-tab",
+            crate::sessions::PreviewRole::User,
+            None,
+            "Verify zero sqlite writes in read_only_mode_probe",
+        )
+        .unwrap();
+
+        let exec = ToolExecutor::new(&repo, &memory, vec![read_tool(), search_tool()])
+            .with_session_home(&home)
+            .with_read_only(true);
+
+        // 1. Invalid / multi-byte UTF-8 since= fails closed (never panics, never silently ignored).
+        let bad_read = exec.execute(&ToolCall::new(
+            "r1",
+            "read",
+            json!({"path": "session://?since=7天"}),
+        ));
+        assert!(bad_read.is_error, "invalid since= must fail closed on read");
+        let bad_search = exec.execute(&ToolCall::new(
+            "r2",
+            "search",
+            json!({"path": "session://?since=not-a-date", "pattern": "probe"}),
+        ));
+        assert!(
+            bad_search.is_error,
+            "invalid since= must fail closed on search"
+        );
+
+        // 2. read_only + state_dir inside repo uses in-memory SQLite -> zero sqlite files created.
+        let sqlite_path = crate::session_recall::sessions_fts_index_path(&state_inside_repo);
+        assert!(!sqlite_path.exists());
+        let search_out = exec.execute(&ToolCall::new(
+            "r3",
+            "search",
+            json!({"path": "session://", "pattern": "read_only_mode_probe"}),
+        ));
+        assert!(
+            !search_out.is_error,
+            "in-memory search failed: {}",
+            search_out.content
+        );
+        assert!(search_out.content.contains("morpheus/ro-tab"));
+        assert!(
+            !sqlite_path.exists(),
+            "read-only mode must NEVER create sessions_fts.sqlite inside the repository"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

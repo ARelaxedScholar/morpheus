@@ -99,7 +99,7 @@ fn peak_child_rss_kib() -> Option<u64> {
     }
 }
 
-fn write_session(state: &Path, host: &str, tab: &str, rows: &[(&str, String)]) {
+fn write_session(state: &Path, workspace: &Path, host: &str, tab: &str, rows: &[(&str, String)]) {
     let logs = state.join("logs");
     let transcripts = state.join("transcripts");
     std::fs::create_dir_all(&logs).expect("logs");
@@ -109,10 +109,19 @@ fn write_session(state: &Path, host: &str, tab: &str, rows: &[(&str, String)]) {
         "{\"seq\":1,\"kind\":\"RequestShaped\",\"request_id\":\"req_perf\",\"harness\":\"morpheus\"}\n",
     )
     .expect("ledger");
-    let body: String = rows
-        .iter()
-        .map(|(role, text)| format!("{}\n", serde_json::json!({"role": role, "text": text})))
-        .collect();
+    let mut body = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "session_meta",
+            "workspace": workspace.display().to_string(),
+        })
+    );
+    for (role, text) in rows {
+        body.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"role": role, "text": text})
+        ));
+    }
     std::fs::write(transcripts.join(format!("{host}-{tab}.jsonl")), body).expect("transcript");
 }
 
@@ -299,6 +308,7 @@ fn release_metrics() {
     for index in 0..2_000u64 {
         write_session(
             &state,
+            &ws.dir,
             host,
             &format!("primary-{index:04}"),
             &[(
@@ -310,6 +320,7 @@ fn release_metrics() {
     for index in 0..300 {
         write_session(
             &state,
+            &ws.dir,
             host,
             &format!("child-{index:03}-implementer"),
             &[("user", format!("CHILD-ONLY-{index:03} delegated"))],
@@ -361,7 +372,7 @@ fn release_metrics() {
             )
         })
         .collect();
-    write_session(&state, host, "long-conversation", &long_rows);
+    write_session(&state, &ws.dir, host, "long-conversation", &long_rows);
     let mut replay = spawn_pane(
         &ws,
         &binary,
@@ -402,7 +413,13 @@ fn release_metrics() {
             "{\"seq\":1,\"kind\":\"RequestShaped\",\"request_id\":\"req_tools\",\"harness\":\"morpheus\"}\n",
         )
         .expect("ledger");
-        let mut body = String::new();
+        let mut body = format!(
+            "{}\n",
+            json!({
+                "kind": "session_meta",
+                "workspace": ws.dir.display().to_string(),
+            })
+        );
         for index in 0..500u64 {
             body.push_str(&format!(
                 "{}\n",

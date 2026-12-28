@@ -1086,7 +1086,6 @@ while True:
             toolsets: file_mask,
             prompt_sections: 0,
             workspaces: ws_mask,
-            max_fuel: 8,
             allow_freehand: false,
             allow_handle_receipts: false,
             allow_edg: false,

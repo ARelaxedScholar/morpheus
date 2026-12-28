@@ -106,7 +106,7 @@ Morpheus discovers user hooks from `~/.config/morpheus/hooks.json`, `~/.gemini/c
 
 ### `/goal` Verification Loop
 
-Run `/goal <objective>` in the TUI (or `/goal off` to clear) to activate a built-in `Stop` verification gate (`◎ goal` status-bar pill and composer hint). While active, Morpheus blocks premature `NO_TOOL_CALL` completion until concrete tool/Mark verification evidence has been recorded or an explicit `<goal_complete>` evidence checklist is present, while remaining strictly bounded by the role's `max_fuel` ceiling.
+Run `/goal <objective>` in the TUI (or `/goal off` to clear) to activate a built-in `Stop` verification gate (`◎ goal` status-bar pill and composer hint). While active, Morpheus blocks premature `NO_TOOL_CALL` completion until concrete tool/Mark verification evidence has been recorded or an explicit `<goal_complete>` evidence checklist is present (bounded by consecutive no-tool-call nudge caps so stuck loops still terminate cleanly).
 
 ### OS-Level `bash` Sandbox (`--sandbox`)
 
@@ -335,7 +335,7 @@ morpheus update --local          # fast incremental `[profile.local]` build + in
 | Colorized git diff / reversible checkpoint undo / isolated worktrees | `/diff`, `/undo [list]`, `/worktree [new|switch|remove]` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]`, `/auth` |
 | Browse/pin/borrow skills, inspect rules, hooks, and MCP servers | `/skills`, `/<skill-name> [args]`, `/rules`, `/hooks`, `/mcp` |
-| Enable/disable fuel-bounded `/goal` verification loop | `/goal <objective>`, `/goal off` |
+| Enable/disable `/goal` verification loop | `/goal <objective>`, `/goal off` |
 | 1-keystroke 429 / quota-wall auto-failover (when banner is visible) | `Enter` (sealed handoff + retry), `Tab` (next candidate), `Esc` (dismiss) |
 | Forward a slash command directly to a native harness | `/<harness>:<cmd> [args]` (e.g. `/claude:compact`) |
 | Hot-reload profiles, tiers, themes, skills, and model catalog | `/reload` |
@@ -525,14 +525,13 @@ morpheus-runtime  I/O, ledger, adapters, MCP, skills, Git safety (unverified, ~8
 morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, 1,615 LOC)
 ```
 
-`morpheus-core` ([morpheus-core/src/spec.rs](../morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](../morpheus-core/spec.edw.lock.json)) is checked in CI with Verus and Edelweiss (zero `assume`, zero `admit`, zero `unsafe`). It covers five pure state-machine invariants:
+`morpheus-core` ([morpheus-core/src/spec.rs](../morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](../morpheus-core/spec.edw.lock.json)) is checked in CI with Verus and Edelweiss (zero `assume`, zero `admit`, zero `unsafe`). It covers pure state-machine invariants:
 
 - **No privilege escalation:** child role permissions (`grant.rs`) can only narrow parent permissions, never widen them.
-- **Deterministic refusals:** every policy check (`sight.rs`) is total and returns from a closed 9-code vocabulary (stale epoch, fuel exhausted, unsupported harness flag, lower-tier freehand crossover, unbound handle, etc.).
-- **Guaranteed loop termination:** each step consumes exactly 1 fuel unit and stops at `0`.
+- **Deterministic refusals and prefix monotonicity:** every policy check (`sight.rs`) is total, returns from a closed 8-code vocabulary (stale epoch, unsupported harness flag, lower-tier freehand crossover, unbound handle, etc.), and never grows the shaped token prefix.
 - **Verified-only promotion:** checkpoint states (`mark.rs`) only reach verified status through a passing deterministic verifier, never narrative output.
 - **Structured-only boundaries:** when a role requires machine-readable output (`barricade.rs`), prose is refused at the edge.
-- **SIM & Continual RSI invariants (`sim.rs`):** disjoint `evolve`/`held_out` split hygiene and functional non-interference (held-out outcomes cannot influence optimizer feedback or SIM transitions), pre-evaluation prediction partitioning (`fixed` disjoint from `missed`, `fixed | missed == predicted`), exact integer cross-product trial scoring (`p1 * t2` vs. `p2 * t1` bounded up to `10^9` trials without IEEE-754 float rounding), lossless identical-root-cause merging, four-condition projections, and fuel-bounded Equation (3) round transitions.
+- **SIM & Continual RSI invariants (`sim.rs`):** disjoint `evolve`/`held_out` split hygiene and functional non-interference (held-out outcomes cannot influence optimizer feedback or SIM transitions), pre-evaluation prediction partitioning (`fixed` disjoint from `missed`, `fixed | missed == predicted`), exact integer cross-product trial scoring (`p1 * t2` vs. `p2 * t1` bounded up to `10^9` trials without IEEE-754 float rounding), lossless identical-root-cause merging, four-condition projections, and round-budget-bounded Equation (3) transitions.
 
 ### Scope & TCB Boundary
 

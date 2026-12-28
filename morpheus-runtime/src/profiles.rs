@@ -185,8 +185,6 @@ pub struct RoleProfile {
     pub allow_edg: bool,
     #[serde(default)]
     pub allow_budget_meter: bool,
-    #[serde(default)]
-    pub max_fuel: u64,
     /// Optional per-turn output token cap override for the built-in loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
@@ -330,7 +328,6 @@ impl RoleProfile {
             allow_edg: self.allow_edg,
             allow_budget_meter: self.allow_budget_meter,
             policy_epoch,
-            max_fuel: self.max_fuel,
         })
     }
 
@@ -595,7 +592,6 @@ fn default_profiles_with(
             allow_handle_receipts: true,
             allow_edg: false,
             allow_budget_meter: true,
-            max_fuel: 50,
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
@@ -642,7 +638,6 @@ fn default_profiles_with(
             allow_handle_receipts: true,
             allow_edg: true,
             allow_budget_meter: true,
-            max_fuel: 200,
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
@@ -681,7 +676,6 @@ fn default_profiles_with(
             allow_handle_receipts: false,
             allow_edg: false,
             allow_budget_meter: false,
-            max_fuel: 100,
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
@@ -715,7 +709,6 @@ fn default_profiles_with(
             allow_handle_receipts: true,
             allow_edg: false,
             allow_budget_meter: false,
-            max_fuel: 20,
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
@@ -763,7 +756,6 @@ fn default_profiles_with(
             allow_handle_receipts: true,
             allow_edg: true,
             allow_budget_meter: true,
-            max_fuel: 500,
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
@@ -948,8 +940,46 @@ mod tests {
         );
         assert!(free.allow_freehand);
         assert!(!free.barricade);
-        assert_eq!(free.max_fuel, 500);
         assert_ne!(free.policy_axes().unwrap().toolsets, 0);
+    }
+
+    #[test]
+    fn legacy_profile_toml_with_max_fuel_still_loads_cleanly() {
+        let dir = crate::test_support::temp_dir("profile-legacy-max-fuel");
+        let path = dir.join("implementer.toml");
+        std::fs::write(
+            &path,
+            r#"
+role = "implementer"
+harness = "morpheus"
+adapter_tier = "wire_overlay"
+provider = "anthropic"
+model = "claude-sonnet-4-6"
+model_tier = "frontier"
+toolsets = ["file", "terminal"]
+prompt_sections = ["identity", "safety"]
+workspaces = ["repo_read", "repo_write"]
+allow_freehand = true
+allow_handle_receipts = true
+allow_edg = true
+allow_budget_meter = true
+max_fuel = 200
+barricade = false
+
+[policy]
+freehand = "off"
+receipts = "handle"
+edg = "gdr_ccs"
+budget_meter = "visible"
+"#,
+        )
+        .unwrap();
+        let profile = load_profile(&path).expect("legacy profile with max_fuel must still load");
+        assert_eq!(profile.role, "implementer");
+        assert_eq!(profile.harness, "morpheus");
+        assert!(profile.allow_freehand);
+        assert!(profile.declaration_grant(1).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

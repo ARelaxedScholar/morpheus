@@ -194,29 +194,6 @@ pub fn harness_display(name: &str) -> String {
     }
 }
 
-/// A compact fuel meter: `fuel ████░░░░ 4/10`.
-pub fn render_fuel_bar(theme: &Theme, remaining: u64, total: u64) -> String {
-    let width = 20usize;
-    let total = total.max(1);
-    let capped = remaining.min(total);
-    let filled = ((capped as u128 * width as u128) / total as u128) as usize;
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
-    let tone = if capped == 0 {
-        Tone::Refused
-    } else if capped * 4 < total {
-        Tone::Pending
-    } else {
-        Tone::Verified
-    };
-    format!(
-        "{} {} {}/{}",
-        theme.dim("fuel"),
-        theme.tone(tone, bar),
-        capped,
-        total
-    )
-}
-
 pub fn model_tier_label(tier: ModelTier) -> &'static str {
     match tier {
         ModelTier::Lower => "lower",
@@ -263,12 +240,11 @@ pub struct Ribbon<'a> {
     pub model: &'a str,
     pub model_tier: ModelTier,
     pub policy: PolicyAxes,
-    pub fuel: u64,
     pub mark: MarkState,
     pub tab: &'a str,
 }
 
-/// `[MORPHEUS] role · harness (tier) · model (tier) · policy · fuel · mark`.
+/// `[MORPHEUS] role · harness (tier) · model (tier) · policy · mark`.
 pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
     let separator = theme.dim(" · ");
 
@@ -319,12 +295,6 @@ pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
         },
     );
 
-    let fuel = if ribbon.fuel == 0 {
-        theme.red("0")
-    } else {
-        theme.green(ribbon.fuel)
-    };
-
     let adapter_tone = match ribbon.adapter_tier {
         AdapterTier::WireOverlay => Tone::Chrome,
         AdapterTier::NativeCli => Tone::Pending,
@@ -351,7 +321,6 @@ pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
             theme.tone(model_tone, model_tier_label(ribbon.model_tier))
         ),
         format!("{} {policy} {secondary} {sections}", theme.dim("policy")),
-        format!("{} {fuel}", theme.dim("fuel")),
         format!(
             "{} {}",
             theme.dim("mark"),
@@ -367,13 +336,12 @@ pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
 // ---------------------------------------------------------------------------
 
 /// One calm status line for the interactive pane:
-/// `morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 50 · Pending`.
+/// `morpheus · implementer · reasonix · deepseek-v4.1-pro · Pending`.
 pub fn render_status_line(
     theme: &Theme,
     role: &str,
     harness: &str,
     model: &str,
-    fuel: u64,
     mark: MarkState,
 ) -> String {
     [
@@ -381,7 +349,6 @@ pub fn render_status_line(
         role.to_string(),
         harness.to_string(),
         model.to_string(),
-        format!("{} {fuel}", theme.dim("fuel")),
         theme.tone(mark_tone(mark), mark_label(mark)),
     ]
     .join(&theme.dim(" · "))
@@ -571,13 +538,11 @@ pub struct RunFooter<'a> {
     pub status: &'a str,
     pub duration_ms: Option<u64>,
     pub stats: Option<RunStats>,
-    /// Fuel left after the turn.
-    pub fuel: u64,
     /// Ledger sequence of the turn's last row.
     pub seq: Option<u64>,
 }
 
-/// `ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2`.
+/// `ok · 2.2s · 7,319 in (96% cached) · 3 out · seq 2`.
 pub fn render_run_footer(theme: &Theme, footer: &RunFooter<'_>) -> String {
     let status_tone = if footer.status == "ok" {
         Tone::Verified
@@ -602,7 +567,6 @@ pub fn render_run_footer(theme: &Theme, footer: &RunFooter<'_>) -> String {
             parts.push(theme.dim(format!("{} out", format_count(output))));
         }
     }
-    parts.push(theme.dim(format!("fuel {}", footer.fuel)));
     if let Some(seq) = footer.seq {
         parts.push(theme.dim(format!("seq {seq}")));
     }
@@ -920,7 +884,6 @@ fn refusal_explanation(reason: RefusalReason) -> &'static str {
             "the policy snapshot epoch no longer matches the workspace epoch."
         }
         RefusalReason::UnknownHarness => "the harness is not in the Morpheus adapter registry.",
-        RefusalReason::BudgetExhausted => "no fuel remains for another shaped call.",
         RefusalReason::UnsupportedAdapterAxis => {
             "the bound adapter cannot enforce that axis natively without transport interception."
         }
@@ -941,9 +904,6 @@ pub(crate) fn refusal_hint(reason: RefusalReason) -> &'static str {
         RefusalReason::UnboundReceipt => "bind a handle first, or use --receipts full.",
         RefusalReason::StalePolicy => "reopen the pane, then retry.",
         RefusalReason::UnknownHarness => "run `morpheus status` to see every known harness.",
-        RefusalReason::BudgetExhausted => {
-            "run /fuel reset, raise max_fuel on the role profile, or start a new tab (/new)."
-        }
         RefusalReason::UnsupportedAdapterAxis => {
             "drop the axis (e.g. /freehand off), or use the built-in morpheus harness."
         }
@@ -2023,7 +1983,6 @@ mod tests {
                 model: "deepseek-v4.1-pro",
                 model_tier: ModelTier::Frontier,
                 policy,
-                fuel: 200,
                 mark: MarkState::Pending,
                 tab: "main",
             },
@@ -2036,7 +1995,6 @@ mod tests {
         assert!(ribbon.contains("edg gdr_ccs"));
         assert!(ribbon.contains("meter visible"));
         assert!(ribbon.contains("sections identity,tool_contract,safety"));
-        assert!(ribbon.contains("fuel 200"));
         assert!(ribbon.contains("mark Pending"));
         assert!(!ribbon.contains('\x1b'));
     }
@@ -2424,7 +2382,6 @@ mod tests {
                 status: "ok",
                 duration_ms: claude_no_cw_stats.duration_ms,
                 stats: Some(claude_no_cw_stats),
-                fuel: 48,
                 seq: Some(3),
             },
         );
@@ -2468,14 +2425,10 @@ mod tests {
                 status: &exit_label(Some(0)),
                 duration_ms: stats.duration_ms,
                 stats: Some(stats),
-                fuel: 49,
                 seq: Some(2),
             },
         );
-        assert_eq!(
-            footer,
-            "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2"
-        );
+        assert_eq!(footer, "ok · 2.2s · 7,319 in (96% cached) · 3 out · seq 2");
         assert!(!footer.contains('\x1b'));
         assert!(!footer.contains("Some("));
     }
@@ -2498,12 +2451,11 @@ mod tests {
             "implementer",
             "reasonix",
             "deepseek-v4.1-pro",
-            50,
             MarkState::Pending,
         );
         assert_eq!(
             line,
-            "morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 50 · Pending"
+            "morpheus · implementer · reasonix · deepseek-v4.1-pro · Pending"
         );
         assert!(!line.contains('\x1b'));
     }
@@ -2519,11 +2471,10 @@ mod tests {
                 status: &exit_label(Some(2)),
                 duration_ms: Some(340),
                 stats: None,
-                fuel: 7,
                 seq: None,
             },
         );
-        assert_eq!(footer, "exit 2 · 340ms · fuel 7");
+        assert_eq!(footer, "exit 2 · 340ms");
         assert!(!footer.contains("Some("));
     }
 

@@ -3,9 +3,7 @@
 //! Morpheus owns this transport. Every turn is shaped by [`tools::active_tools`]
 //! and the role's prompt sections, gated through
 //! [`MorpheusEngine::gate_sight`] (which delegates to the verified
-//! `DefaultSightPolicy`), and only then sent to a BYOK provider. Fuel starts at
-//! the narrowed grant's `max_fuel` and is decremented by the sight policy on
-//! every shaped turn, which is what proves termination.
+//! `DefaultSightPolicy`), and only then sent to a BYOK provider.
 //!
 //! Conversation history is append-only: user intent and every prior message
 //! are preserved verbatim. When receipts are handle-addressed, oversized tool
@@ -322,6 +320,15 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
 /// Maximum consecutive truncated turns (`finish_reason == "length"` or
 /// `stop_reason == "max_tokens"`) nudged to continue before failing loudly.
 pub const MAX_CONSECUTIVE_TRUNCATIONS: u32 = 3;
+
+/// Maximum consecutive hook-triggered continuations (`PostInvocation`
+/// `force_continue` or `Stop` `should_continue`) without an intervening tool
+/// call before the loop terminates cleanly.
+pub const MAX_CONSECUTIVE_HOOK_CONTINUATIONS: u32 = 5;
+
+/// Maximum consecutive `/goal` verification stop-gate nudges without an
+/// intervening tool call before the loop terminates cleanly.
+pub const MAX_CONSECUTIVE_GOAL_NUDGES: u32 = 5;
 
 /// True when a provider's stop/finish reason signals output-token truncation.
 pub fn is_truncated_stop_reason(stop_reason: Option<&str>) -> bool {
@@ -1413,7 +1420,6 @@ pub struct CompactionDecision {
 pub enum BuiltinEvent {
     TurnStarted {
         turn: u64,
-        remaining_fuel: u64,
     },
     ToolCall {
         turn: u64,
@@ -1445,10 +1451,6 @@ pub enum BuiltinEvent {
     ThinkingDelta {
         turn: u64,
         text: String,
-    },
-    Fuel {
-        turn: u64,
-        remaining_fuel: u64,
     },
     Truncated {
         turn: u64,
@@ -1572,7 +1574,7 @@ pub type SteerMailbox = Arc<Mutex<Vec<String>>>;
 /// Everything needed to run one built-in Loop under a narrowed grant.
 pub struct BuiltinLoopRequest<'a> {
     pub role: &'a RoleProfile,
-    /// Call context. `remaining_fuel` is overwritten with `grant.max_fuel`.
+    /// Call context for sight gating.
     pub ctx: CallContext,
     pub grant: Grant,
     /// The verbatim user prompt. It is never rewritten.
@@ -1609,7 +1611,8 @@ pub struct BuiltinLoopRequest<'a> {
     /// Optional `/goal` objective; when set, a built-in `Stop` verification gate
     /// blocks premature `NO_TOOL_CALL` termination until concrete tool/Mark
     /// verification evidence or an explicit `<goal_complete>` evidence checklist
-    /// is present (still strictly bounded by `grant.max_fuel`).
+    /// is present (bounded by `MAX_CONSECUTIVE_GOAL_NUDGES` when no tool calls
+    /// are executed).
     pub goal_mode: Option<String>,
     /// Optional pre-loaded lifecycle hook registry. When `None`, `run_builtin_loop`
     /// discovers hooks for `engine.workspace()` automatically (cached via fast
@@ -1811,8 +1814,6 @@ pub struct BuiltinRunResult {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub elided_bytes: u64,
-    pub remaining_fuel: u64,
-    pub fuel_initial: u64,
     pub ledger_rows: Vec<LedgerRow>,
     pub provider: String,
     pub model: String,
@@ -1839,8 +1840,6 @@ pub struct BuiltinPreview {
     pub prefix_tokens: u64,
     pub input_prefix_tokens: u64,
     pub request_sha256: String,
-    pub fuel_before: u64,
-    pub fuel_after: u64,
     pub metrics: ShapedMetrics,
 }
 
@@ -1897,16 +1896,6 @@ impl std::io::Write for DigestWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-const LOW_FUEL_WRAPUP_THRESHOLD: u64 = 4;
-
-fn low_fuel_wrapup_cue(remaining_fuel: u64, fuel_initial: u64) -> String {
-    format!(
-        "\n\n[LOW FUEL WARNING: {remaining_fuel}/{fuel_initial} turns remaining]\n\
-         Fuel cutoff is imminent. Stop exploratory work, commit pending changes, \
-         and wrap up your final response before fuel reaches 0."
-    )
 }
 
 fn request_digest(request: &ProviderRequest) -> Result<(u64, String)> {
@@ -2209,7 +2198,6 @@ fn full_system_prompt(
     mcp_inventory: Option<&str>,
     skills_index: Option<&str>,
     tools: &[ToolDefinition],
-    fuel: u64,
     hashlines: bool,
 ) -> String {
     let mut out = String::new();
@@ -2252,11 +2240,6 @@ fn full_system_prompt(
             out.push_str(instructions);
             out.push('\n');
         }
-    }
-    if section_granted(grant.prompt_sections, "budget") {
-        out.push_str(&format!(
-            "Budget: {fuel} shaped turns remain. Each turn consumes one unit.\n"
-        ));
     }
     if section_granted(grant.prompt_sections, "edg") {
         out.push_str("Guard reuse: reuse a verified result instead of recomputing it.\n");
@@ -2319,7 +2302,6 @@ struct LoopState<'a> {
     total_output_tokens: u64,
     total_cache_read_tokens: u64,
     total_cache_creation_tokens: u64,
-    remaining_fuel: u64,
     last_prefix_bytes: u64,
     last_prefix_tokens: u64,
     last_tools_bytes: u64,
@@ -2546,7 +2528,6 @@ impl<'a> LoopState<'a> {
             mcp_inventory.as_deref(),
             skills_index.as_deref(),
             expanded_tools,
-            grant.max_fuel,
             request.hashlines,
         );
         let mut minimal = collapsed.then(|| minimal_system_prompt(request.role, grant, &workspace));
@@ -2731,7 +2712,6 @@ impl<'a> LoopState<'a> {
             total_output_tokens: 0,
             total_cache_read_tokens: 0,
             total_cache_creation_tokens: 0,
-            remaining_fuel: grant.max_fuel,
             last_prefix_bytes: 0,
             last_prefix_tokens: 0,
             last_tools_bytes: 0,
@@ -3009,20 +2989,8 @@ impl<'a> LoopState<'a> {
     }
 
     fn plan_turn(&self) -> Result<TurnPlan> {
-        let low_fuel_cue = (self.policy.budget_meter == morpheus_core::BudgetMeterMode::Visible
-            && self.remaining_fuel > 0
-            && self.remaining_fuel <= LOW_FUEL_WRAPUP_THRESHOLD)
-            .then(|| low_fuel_wrapup_cue(self.remaining_fuel, self.grant.max_fuel));
-        let (system, system_json_bytes) = match low_fuel_cue {
-            Some(cue) => {
-                let mut s = String::with_capacity(self.shaped_system.len() + cue.len());
-                s.push_str(&self.shaped_system);
-                s.push_str(&cue);
-                let bytes = serde_json::to_vec(&s)?.len() as u64;
-                (s, bytes)
-            }
-            None => (self.shaped_system.clone(), self.shaped_system_json_bytes),
-        };
+        let system = self.shaped_system.clone();
+        let system_json_bytes = self.shaped_system_json_bytes;
         let request = ProviderRequest {
             model: self.model.clone(),
             system,
@@ -3092,7 +3060,6 @@ impl<'a> LoopState<'a> {
             self.policy,
         );
         ctx.policy_epoch = self.grant.policy_epoch;
-        ctx.remaining_fuel = self.remaining_fuel;
         ctx.input_prefix_tokens = plan.input_prefix_tokens;
         ctx.elide_receipt_requested = plan.elide_receipt_requested;
         ctx.receipt_handle_bound = self.policy.receipts == ReceiptsMode::Handle;
@@ -3239,6 +3206,8 @@ pub fn run_builtin_loop(
         }
     }
     let mut consecutive_truncations: u32 = 0;
+    let mut consecutive_hook_continuations: u32 = 0;
+    let mut consecutive_goal_nudges: u32 = 0;
     let mut ttsr_rewinds_this_turn: u32 = 0;
     let mut turn_attempt: u32 = 0;
 
@@ -3247,14 +3216,11 @@ pub fn run_builtin_loop(
             return Err(RuntimeError::Cancelled);
         }
         let turn = state.turns + 1;
-        sink.emit(&BuiltinEvent::TurnStarted {
-            turn,
-            remaining_fuel: state.remaining_fuel,
-        });
+        sink.emit(&BuiltinEvent::TurnStarted { turn });
         crate::diagnostics::record(
             crate::diagnostics::DiagnosticEventKind::Phase,
             Some("builtin"),
-            format!("turn {turn} started · fuel {}", state.remaining_fuel),
+            format!("turn {turn} started"),
         );
         // PreInvocation lifecycle hook (zero subprocesses when no hook matches).
         if state.hooks.has_hooks_for(HookEvent::PreInvocation) {
@@ -3264,7 +3230,6 @@ pub fn run_builtin_loop(
                     role: state.role.role.clone(),
                     request_id: state.request_id.clone(),
                     turn,
-                    remaining_fuel: state.remaining_fuel,
                     message_count: state.messages.len(),
                 },
             );
@@ -3356,21 +3321,15 @@ pub fn run_builtin_loop(
             }
         };
         debug_assert_eq!(metrics.output_prefix_tokens, plan.shape.prefix_tokens);
-        state.remaining_fuel = metrics.next_fuel;
         state.last_prefix_bytes = plan.shape.prefix_bytes;
         state.last_prefix_tokens = metrics.output_prefix_tokens;
         state.last_tools_bytes = plan.shape.tools_bytes;
         state.pending.clear();
-        sink.emit(&BuiltinEvent::Fuel {
-            turn,
-            remaining_fuel: state.remaining_fuel,
-        });
 
         const MAX_TTSR_REWINDS_PER_TURN: u32 = 4;
         const TTSR_ROLLING_WINDOW_BYTES: usize = 4096;
-        let can_ttsr_rewind = !state.ttsr_rules.is_empty()
-            && ttsr_rewinds_this_turn < MAX_TTSR_REWINDS_PER_TURN
-            && state.remaining_fuel > 0;
+        let can_ttsr_rewind =
+            !state.ttsr_rules.is_empty() && ttsr_rewinds_this_turn < MAX_TTSR_REWINDS_PER_TURN;
         let ttsr_tripped = AtomicBool::new(false);
         let mut ttsr_hit: Option<TtsrMatch> = None;
         let mut ttsr_text_window = String::new();
@@ -3444,7 +3403,6 @@ pub fn run_builtin_loop(
             apply_ttsr_rewind(&mut state, turn, hit, sink);
             ttsr_rewinds_this_turn = ttsr_rewinds_this_turn.saturating_add(1);
             turn_attempt = turn_attempt.saturating_add(1);
-            consecutive_truncations = 0;
             continue;
         }
         let response = match stream_result {
@@ -3480,7 +3438,10 @@ pub fn run_builtin_loop(
                     ),
                 );
                 turn_attempt = turn_attempt.saturating_add(1);
+                ttsr_rewinds_this_turn = 0;
                 consecutive_truncations = 0;
+                consecutive_hook_continuations = 0;
+                consecutive_goal_nudges = 0;
                 continue;
             }
             Err(error) => return Err(error),
@@ -3492,7 +3453,7 @@ pub fn run_builtin_loop(
         // unescaped string value inside tool call inputs against ALL TTSR
         // rules (covers non-streaming providers, repeat violations, and
         // guarantees violated tool calls NEVER execute — failing closed if
-        // retries/fuel are exhausted).
+        // retries are exhausted).
         if !state.ttsr_rules.is_empty() {
             let mut post_hit = if !response.text.is_empty() {
                 match_ttsr(&mut state.ttsr_rules, &response.text)
@@ -3530,10 +3491,9 @@ pub fn run_builtin_loop(
                     apply_ttsr_rewind(&mut state, turn, hit, sink);
                     ttsr_rewinds_this_turn = ttsr_rewinds_this_turn.saturating_add(1);
                     turn_attempt = turn_attempt.saturating_add(1);
-                    consecutive_truncations = 0;
                     continue;
                 }
-                // Rewinds or fuel exhausted: fail closed whenever the response
+                // Rewinds exhausted: fail closed whenever the response
                 // attempts to execute any tool call so a violating ToolCall can
                 // NEVER execute on disk. Pure text responses after the per-turn
                 // rewind cap fall through so the turn terminates cleanly.
@@ -3574,7 +3534,6 @@ pub fn run_builtin_loop(
                 }
             }
         }
-        ttsr_rewinds_this_turn = 0;
         turn_attempt = 0;
         // The model answered, so the rendered note really reached it. Commit
         // exactly once: later turns of this loop reuse the same block. A
@@ -3634,7 +3593,6 @@ pub fn run_builtin_loop(
                     role: state.role.role.clone(),
                     request_id: state.request_id.clone(),
                     turn,
-                    remaining_fuel: state.remaining_fuel,
                     assistant_text: response.text.clone(),
                     tool_call_count: response.tool_calls.len(),
                 },
@@ -3729,21 +3687,26 @@ pub fn run_builtin_loop(
                     preempted_stream: false,
                     skipped_tools: 0,
                 });
+                ttsr_rewinds_this_turn = 0;
                 consecutive_truncations = 0;
+                consecutive_hook_continuations = 0;
+                consecutive_goal_nudges = 0;
                 continue;
             }
-            // PostInvocation force_continue (strictly bounded by remaining_fuel).
+            // PostInvocation force_continue (bounded by MAX_CONSECUTIVE_HOOK_CONTINUATIONS
+            // when no tool calls are executed).
             if let Some(reason) = post_invocation_force_continue {
-                if state.remaining_fuel > 0 {
+                if consecutive_hook_continuations < MAX_CONSECUTIVE_HOOK_CONTINUATIONS {
+                    consecutive_hook_continuations += 1;
                     Arc::make_mut(&mut state.messages)
                         .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(reason));
-                    consecutive_truncations = 0;
                     continue;
                 }
             }
             // Stop lifecycle hook (zero subprocesses when no hook matches;
-            // strictly bounded by remaining_fuel so it can never loop infinitely).
+            // bounded by MAX_CONSECUTIVE_HOOK_CONTINUATIONS so it can never loop
+            // infinitely without tool progress).
             if state.hooks.has_hooks_for(HookEvent::Stop) {
                 let stop_out = state.hooks.run_stop(
                     state.engine.workspace(),
@@ -3751,7 +3714,6 @@ pub fn run_builtin_loop(
                         role: state.role.role.clone(),
                         request_id: state.request_id.clone(),
                         turn,
-                        remaining_fuel: state.remaining_fuel,
                         final_text: response.text.clone(),
                         goal: state.goal_mode.clone(),
                     },
@@ -3762,45 +3724,49 @@ pub fn run_builtin_loop(
                         .unwrap_or_else(|| "Stop policy hook failed".into());
                     return Err(RuntimeError::Tool(reason));
                 }
-                if stop_out.should_continue && state.remaining_fuel > 0 {
+                if stop_out.should_continue
+                    && consecutive_hook_continuations < MAX_CONSECUTIVE_HOOK_CONTINUATIONS
+                {
+                    consecutive_hook_continuations += 1;
                     let nudge = stop_out.reason.unwrap_or_else(|| {
                         "A Stop hook requested continuation; address the remaining requirement before finishing.".into()
                     });
                     Arc::make_mut(&mut state.messages)
                         .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(nudge));
-                    consecutive_truncations = 0;
                     continue;
                 }
             }
-            // Built-in `/goal` Stop verification gate (strictly bounded by
-            // `grant.max_fuel` via `state.remaining_fuel > 0`).
+            // Built-in `/goal` Stop verification gate (bounded by
+            // `MAX_CONSECUTIVE_GOAL_NUDGES` when no tool calls are executed).
             if let Some(goal) = state.goal_mode.clone() {
                 if !state.has_goal_verification_evidence(start_seq, &response.text)
-                    && state.remaining_fuel > 0
+                    && consecutive_goal_nudges < MAX_CONSECUTIVE_GOAL_NUDGES
                 {
+                    consecutive_goal_nudges += 1;
                     crate::diagnostics::record(
                         crate::diagnostics::DiagnosticEventKind::Phase,
                         Some("goal"),
                         format!(
-                            "turn {turn} goal gate blocked premature stop (remaining_fuel={})",
-                            state.remaining_fuel
+                            "turn {turn} goal gate blocked premature stop (nudge {consecutive_goal_nudges}/{MAX_CONSECUTIVE_GOAL_NUDGES})"
                         ),
                     );
                     Arc::make_mut(&mut state.messages)
                         .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(format!(
-                        "[GOAL GATE: verification incomplete for objective {:?}] You attempted to finish without recorded tool/Mark verification evidence or an explicit `<goal_complete>` evidence checklist. Run concrete verification checks (or include a `<goal_complete>...</goal_complete>` evidence checklist summarizing verified checks) before stopping. ({} turns of fuel remaining.)",
-                        goal, state.remaining_fuel
+                        "[GOAL GATE: verification incomplete for objective {:?}] You attempted to finish without recorded tool/Mark verification evidence or an explicit `<goal_complete>` evidence checklist. Run concrete verification checks (or include a `<goal_complete>...</goal_complete>` evidence checklist summarizing verified checks) before stopping. (Nudge {}/{}.)",
+                        goal, consecutive_goal_nudges, MAX_CONSECUTIVE_GOAL_NUDGES
                     )));
-                    consecutive_truncations = 0;
                     continue;
                 }
             }
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
             return finish(&state, request_id, start_seq, final_text);
         }
+        ttsr_rewinds_this_turn = 0;
         consecutive_truncations = 0;
+        consecutive_hook_continuations = 0;
+        consecutive_goal_nudges = 0;
 
         if let Some(unauthorized) = response
             .tool_calls
@@ -4356,7 +4322,6 @@ pub fn preview_builtin_turn(
     engine: &MorpheusEngine,
     request: BuiltinLoopRequest<'_>,
 ) -> Result<BuiltinPreview> {
-    let fuel_before = request.grant.max_fuel;
     // A preview renders memory but must not deliver it.
     let state = LoopState::new(engine, request)?;
     let plan = state.plan_turn()?;
@@ -4377,8 +4342,6 @@ pub fn preview_builtin_turn(
         prefix_tokens: metrics.output_prefix_tokens,
         input_prefix_tokens: plan.input_prefix_tokens,
         request_sha256: plan.shape.request_sha256,
-        fuel_before,
-        fuel_after: metrics.next_fuel,
         metrics,
     })
 }
@@ -4442,8 +4405,6 @@ fn finish(
         total_input_tokens: state.total_input_tokens,
         total_output_tokens: state.total_output_tokens,
         elided_bytes: state.elided_bytes,
-        remaining_fuel: state.remaining_fuel,
-        fuel_initial: state.grant.max_fuel,
         ledger_rows,
         provider: state.provider_name.clone(),
         model: state.model.clone(),

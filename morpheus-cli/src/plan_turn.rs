@@ -427,7 +427,6 @@ impl NativeTurn {
             stderr: "plan cancelled before synthesis".to_string(),
             metrics: ShapedMetrics {
                 output_prefix_tokens: 0,
-                next_fuel: 0,
                 elided_tokens: 0,
             },
         }
@@ -1364,7 +1363,6 @@ mod tests {
             stderr: String::new(),
             metrics: ShapedMetrics {
                 output_prefix_tokens: 0,
-                next_fuel: 0,
                 elided_tokens: 0,
             },
         }

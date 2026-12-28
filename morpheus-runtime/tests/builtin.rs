@@ -30,9 +30,8 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn narrow_grant(engine: &MorpheusEngine, role: &str, tier: ModelTier, parent_fuel: u64) -> Grant {
-    let mut parent = engine.operator_grant();
-    parent.max_fuel = parent_fuel;
+fn narrow_grant(engine: &MorpheusEngine, role: &str, tier: ModelTier) -> Grant {
+    let parent = engine.operator_grant();
     engine.grant_for_role(parent, role, tier, u64::MAX).unwrap()
 }
 
@@ -71,7 +70,7 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
     let dir = temp_dir("multi-turn");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -140,7 +139,6 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
     assert_eq!(result.final_text, "done: HELLO morpheus");
     assert_eq!(result.total_input_tokens, 70);
     assert_eq!(result.total_output_tokens, 11);
-    assert_eq!(result.remaining_fuel, 5);
     assert_eq!(result.elided_bytes, 0);
     assert_eq!(
         result.tools,
@@ -183,12 +181,6 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
         .filter(|event| matches!(event, BuiltinEvent::ToolCall { .. }))
         .count();
     assert_eq!(tool_calls, 4);
-    let fuel_events = sink
-        .events
-        .iter()
-        .filter(|event| matches!(event, BuiltinEvent::Fuel { .. }))
-        .count();
-    assert_eq!(fuel_events, 5);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -200,7 +192,7 @@ fn read_only_builtin_child_refuses_write_and_bash() {
     let profile = engine.profile("implementer").unwrap().clone();
     // Deliberately wide: the loop must enforce read-only even if the caller
     // hands it an implementer grant with repo_write and terminal.
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let mut ctx = context(
         &engine,
         "implementer",
@@ -267,7 +259,7 @@ fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
     let dir = temp_dir("freehand-collapse");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
 
     let off_ctx = context(
         &engine,
@@ -339,7 +331,7 @@ fn freehand_on_lower_tier_is_refused_before_any_provider_call() {
     let dir = temp_dir("below-tier");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower);
     let ctx = context(
         &engine,
         "implementer",
@@ -433,7 +425,7 @@ fn a_refused_builtin_turn_keeps_the_echo_and_the_use_count() {
     let note = engine
         .learn_note("the release is cut on Thursdays")
         .unwrap();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower);
     let ctx = context(
         &engine,
         "implementer",
@@ -480,7 +472,7 @@ fn a_successful_builtin_turn_delivers_the_echo_once() {
     let note = engine
         .learn_note("the release is cut on Thursdays")
         .unwrap();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
 
     let mut first_ctx = context(
         &engine,
@@ -528,7 +520,7 @@ fn a_second_builtin_turn_does_not_deliver_the_note_again() {
     let note = engine
         .learn_note("the release is cut on Thursdays")
         .unwrap();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let mut sink = CollectingSink::default();
 
     let mut first_ctx = context(
@@ -591,7 +583,7 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
     let dir = temp_dir("handle-receipts");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -725,67 +717,11 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
 }
 
 #[test]
-fn fuel_exhaustion_stops_exactly_when_fuel_reaches_zero() {
-    let dir = temp_dir("fuel");
-    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
-    let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 1);
-    assert_eq!(grant.max_fuel, 1);
-    let ctx = context(
-        &engine,
-        "implementer",
-        ModelTier::Frontier,
-        FreehandMode::Off,
-        ReceiptsMode::Full,
-    );
-    let provider = ScriptedProvider::new(
-        "scripted",
-        vec![
-            ProviderResponse::tool_use(
-                "",
-                vec![ToolCall::new("c1", "bash", json!({"command": "echo hi"}))],
-                4,
-                2,
-            ),
-            ProviderResponse::final_text("never reached", 1, 1),
-        ],
-    );
-    let mut sink = CollectingSink::default();
-    let error = run_builtin_loop(
-        &engine,
-        request(&engine, &profile, ctx, grant, "one turn only"),
-        &provider,
-        &mut sink,
-    )
-    .unwrap_err();
-
-    assert_eq!(error.refusal_reason(), Some(RefusalReason::BudgetExhausted));
-    assert_eq!(
-        provider.call_count(),
-        1,
-        "the second turn must be refused before the provider call"
-    );
-    let rows = engine.ledger().rows().unwrap();
-    let refusal = rows.last().unwrap();
-    assert_eq!(refusal.kind, RowKind::DeliveryRefused);
-    assert_eq!(refusal.reason.as_deref(), Some("budget_exhausted"));
-    assert!(sink.events.iter().any(|event| matches!(
-        event,
-        BuiltinEvent::Refused {
-            reason: RefusalReason::BudgetExhausted,
-            ..
-        }
-    )));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn barricaded_role_refuses_prose_and_accepts_a_clean_json_verdict() {
     let dir = temp_dir("barricade");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("reviewer").unwrap().clone();
-    let grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier);
 
     let prose_ctx = context(
         &engine,
@@ -863,7 +799,7 @@ fn orchestrator_dispatch_runs_a_child_and_returns_its_output() {
     let dir = temp_dir("orchestrator-dispatch");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("orchestrator").unwrap().clone();
-    let grant = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "orchestrator", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "orchestrator",
@@ -937,7 +873,7 @@ fn multi_turn_history_reaches_provider_with_stable_prefix() {
     let dir = temp_dir("multi-turn-history");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
 
     // Turn 1: empty history preserves exact single-turn behavior.
     let ctx1 = context(
@@ -1024,7 +960,7 @@ fn multi_turn_history_with_handle_receipts_elides_stale_tool_results_cleanly() {
     let dir = temp_dir("multi-turn-history-elision");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -1136,7 +1072,7 @@ fn skills_progressive_disclosure_and_dynamic_reload() {
 
     let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -1235,7 +1171,7 @@ fn load_skill_bundled_files_escape_rejection_and_readonly_global_allowlist() {
 
     let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -1369,7 +1305,7 @@ fn active_skills_allowed_tools_strictly_narrows_and_never_widens_grant() {
 
     // 1. Narrowing an implementer grant down to `read` + `search` only.
     let imp_profile = engine.profile("implementer").unwrap().clone();
-    let imp_grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let imp_grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let imp_ctx = context(
         &engine,
         "implementer",
@@ -1407,7 +1343,7 @@ fn active_skills_allowed_tools_strictly_narrows_and_never_widens_grant() {
 
     // 2. A read-only role's Grant MUST NEVER be widened by a skill's `allowed-tools: Write, Bash`.
     let rev_profile = engine.profile("reviewer").unwrap().clone();
-    let rev_grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier, 6);
+    let rev_grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier);
     let mut rev_ctx = context(
         &engine,
         "reviewer",
@@ -1583,7 +1519,7 @@ fn lazy_mcp_defers_over_threshold_tools_into_search_and_call_with_readonly_enfor
 
     let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let mut grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    let mut grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     // Explicitly enable `mcp` toolset and keep `repo_write` cleared to verify readOnlyHint enforcement.
     grant.toolsets |= morpheus_runtime::profiles::toolset_mask(&["mcp".into()]).unwrap();
     grant.workspaces = morpheus_runtime::profiles::workspace_mask(&["repo_read".into()]).unwrap();
@@ -1704,7 +1640,7 @@ fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_
         .unwrap();
 
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -1820,7 +1756,7 @@ fn blackhole_auto_compaction_dedups_superseded_reads_preserves_facts_and_makes_z
         .unwrap();
 
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let v1_body = format!(
         "pub fn old_gate() {{\n{}\n}}\n",
         "    let stale_line = 0;\n".repeat(160)
@@ -1992,7 +1928,7 @@ fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trus
 
     let engine = MorpheusEngine::open(&sub, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
 
     // 1. Untrusted nested workspace: global rules load, repo ancestor rule stays blocked.
     let ctx_untrusted = context(
@@ -2069,7 +2005,7 @@ fn hooks_pre_tool_use_deny_and_shallow_overwrite_and_post_tool_use_rewrite() {
     let dir = temp_dir("hooks-tool-lifecycle");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -2186,14 +2122,15 @@ esac"#,
 }
 
 #[test]
-fn hooks_session_start_pre_invocation_and_stop_bounded_by_max_fuel() {
+fn hooks_session_start_pre_invocation_and_stop_bounded_by_consecutive_nudge_cap() {
+    use morpheus_runtime::builtin_loop::MAX_CONSECUTIVE_HOOK_CONTINUATIONS;
     use morpheus_runtime::hooks::{HookDefinition, HookEvent, HookRegistry, HookSource};
     use std::sync::Arc;
 
-    let dir = temp_dir("hooks-stop-fuel");
+    let dir = temp_dir("hooks-stop-cap");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 3);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -2218,7 +2155,8 @@ fn hooks_session_start_pre_invocation_and_stop_bounded_by_max_fuel() {
         dir.join("hooks.json"),
     )
     .unwrap();
-    // Always asks to continue; must still terminate strictly at max_fuel = 3!
+    // Always asks to continue; must still terminate cleanly at
+    // MAX_CONSECUTIVE_HOOK_CONTINUATIONS + 1 turns when no tool calls run.
     let stop_hook = HookDefinition::new(
         HookEvent::Stop,
         None,
@@ -2233,24 +2171,23 @@ fn hooks_session_start_pre_invocation_and_stop_bounded_by_max_fuel() {
         true,
     ));
 
-    let provider = ScriptedProvider::new(
-        "scripted",
-        vec![
-            ProviderResponse::final_text("turn 1 answer", 10, 4),
-            ProviderResponse::final_text("turn 2 answer", 12, 4),
-            ProviderResponse::final_text("turn 3 final", 14, 4),
-        ],
-    );
+    let expected_turns = u64::from(MAX_CONSECUTIVE_HOOK_CONTINUATIONS) + 1;
+    let responses: Vec<ProviderResponse> = (1..=expected_turns)
+        .map(|i| ProviderResponse::final_text(format!("turn {i} answer"), 10, 4))
+        .collect();
+    let provider = ScriptedProvider::new("scripted", responses);
 
     let mut sink = CollectingSink::default();
     let req = request(&engine, &profile, ctx, grant, "hello").with_hooks(registry);
     let result = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
-    assert_eq!(result.turns, 3, "Stop continuation must stop at max_fuel");
-    assert_eq!(result.remaining_fuel, 0);
-    assert_eq!(result.final_text, "turn 3 final");
+    assert_eq!(
+        result.turns, expected_turns,
+        "Stop continuation must terminate cleanly at MAX_CONSECUTIVE_HOOK_CONTINUATIONS"
+    );
+    assert_eq!(result.final_text, format!("turn {expected_turns} answer"));
 
     let recorded = provider.requests();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), expected_turns as usize);
     assert!(recorded[0].system.contains("SESSION_START_MARKER"));
     let turn1_user = format!("{:?}", recorded[0].messages);
     assert!(turn1_user.contains("PRE_INV_INJECTED_STEP"));
@@ -2261,7 +2198,8 @@ fn hooks_session_start_pre_invocation_and_stop_bounded_by_max_fuel() {
 }
 
 #[test]
-fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fuel() {
+fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_nudge_cap() {
+    use morpheus_runtime::builtin_loop::MAX_CONSECUTIVE_GOAL_NUDGES;
     use morpheus_runtime::hooks::HookRegistry;
     use std::sync::Arc;
 
@@ -2271,7 +2209,7 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
     let empty_hooks = Arc::new(HookRegistry::empty(true));
 
     // Case A: premature stop blocked on turn 1, then accepted on turn 2 via `<goal_complete>` checklist.
-    let grant_a = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let grant_a = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx_a = context(
         &engine,
         "implementer",
@@ -2313,7 +2251,7 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
         perms.set_mode(0o755);
         std::fs::set_permissions(&stub_cargo, perms).unwrap();
     }
-    let grant_b = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let grant_b = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx_b = context(
         &engine,
         "implementer",
@@ -2344,8 +2282,9 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
     assert_eq!(res_b.turns, 2);
     assert_eq!(res_b.final_text, "Tests passed.");
 
-    // Case C: model never provides evidence -> bounded strictly by `max_fuel = 3`.
-    let grant_c = narrow_grant(&engine, "implementer", ModelTier::Frontier, 3);
+    // Case C: model never provides evidence -> terminates cleanly at
+    // MAX_CONSECUTIVE_GOAL_NUDGES + 1 turns without looping infinitely.
+    let grant_c = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx_c = context(
         &engine,
         "implementer",
@@ -2353,21 +2292,17 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
         FreehandMode::Off,
         ReceiptsMode::Full,
     );
-    let provider_c = ScriptedProvider::new(
-        "scripted",
-        vec![
-            ProviderResponse::final_text("Done 1", 10, 2),
-            ProviderResponse::final_text("Done 2", 10, 2),
-            ProviderResponse::final_text("Done 3", 10, 2),
-        ],
-    );
+    let expected_c_turns = u64::from(MAX_CONSECUTIVE_GOAL_NUDGES) + 1;
+    let responses_c: Vec<ProviderResponse> = (1..=expected_c_turns)
+        .map(|i| ProviderResponse::final_text(format!("Done {i}"), 10, 2))
+        .collect();
+    let provider_c = ScriptedProvider::new("scripted", responses_c);
     let req_c = request(&engine, &profile, ctx_c, grant_c, "never verified")
         .with_hooks(empty_hooks)
         .with_goal_mode(Some("verify everything".into()));
     let res_c = run_builtin_loop(&engine, req_c, &provider_c, &mut sink).unwrap();
-    assert_eq!(res_c.turns, 3);
-    assert_eq!(res_c.remaining_fuel, 0);
-    assert_eq!(res_c.final_text, "Done 3");
+    assert_eq!(res_c.turns, expected_c_turns);
+    assert_eq!(res_c.final_text, format!("Done {expected_c_turns}"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2434,7 +2369,7 @@ fn hooks_absorb_claude_settings_and_gate_workspace_hooks_on_trust() {
     // Run built-in loop with untrusted registry: Claude `Write` hook denies Morpheus `write`!
     let engine = MorpheusEngine::open(&ws, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -2515,7 +2450,7 @@ fn sandbox_strict_fail_closed_and_command_allow_rules_in_tool_executor() {
     // 3. Verify ToolExecutor enforces granular `command_allow_rules` alongside Grant.
     let memory = MemoryStore::open(&dir).unwrap();
     let engine = MorpheusEngine::open(&ws, "host", "tab").unwrap();
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -2560,7 +2495,7 @@ fn goal_mode_rejects_fake_echo_verification_and_unclosed_goal_complete_tag() {
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
     let profile = engine.profile("implementer").unwrap().clone();
     let empty_hooks = Arc::new(HookRegistry::empty(true));
-    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
     let ctx = context(
         &engine,
         "implementer",
@@ -2769,7 +2704,7 @@ fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
     };
 
     // Run 1: parent in SandboxMode::Strict dispatches in-process with read_only=true.
-    let grant_1 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 4);
+    let grant_1 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier);
     let ctx_1 = context(
         &engine,
         "orchestrator",
@@ -2802,7 +2737,7 @@ fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
     assert_eq!(res_1.final_text, "parent-1-done");
 
     // Run 2: parent in SandboxMode::Strict dispatches in-process with read_only=false.
-    let grant_2 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 4);
+    let grant_2 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier);
     let ctx_2 = context(
         &engine,
         "orchestrator",
@@ -2928,4 +2863,97 @@ fn local_skill_runner_live_exec_strips_provider_and_herdr_secrets() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ttsr_and_truncation_alternation_without_tool_calls_terminates_cleanly() {
+    let root = temp_dir("ttsr-trunc-oscillation");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    std::fs::create_dir_all(workspace.join(".morpheus/rules")).unwrap();
+    std::fs::write(
+        workspace.join(".morpheus/rules/no-forbidden.md"),
+        "---\ntrigger: ttsr\npattern: \"FORBIDDEN_TOKEN\"\n---\nNever emit FORBIDDEN_TOKEN.\n",
+    )
+    .unwrap();
+    morpheus_runtime::trust_workspace(&workspace).unwrap();
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab-ttsr-trunc").unwrap();
+    assert_eq!(
+        engine.ttsr_rules().len(),
+        1,
+        "workspace TTSR rule must be loaded after trusting workspace"
+    );
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    struct AlternatingTtsrTruncProvider {
+        calls: AtomicU64,
+    }
+    impl Provider for AlternatingTtsrTruncProvider {
+        fn name(&self) -> &str {
+            "alternating-ttsr-trunc"
+        }
+        fn complete(
+            &self,
+            _request: &ProviderRequest,
+        ) -> morpheus_runtime::Result<ProviderResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                n < 20,
+                "TTsr <-> truncation oscillation looped past 20 calls without terminating"
+            );
+            if n.is_multiple_of(2) {
+                Ok(ProviderResponse::final_text(
+                    "draft mentioning FORBIDDEN_TOKEN",
+                    10,
+                    4,
+                ))
+            } else {
+                let mut resp = ProviderResponse::final_text("partial clean draft", 10, 4);
+                resp.stop_reason = Some("max_tokens".into());
+                Ok(resp)
+            }
+        }
+    }
+
+    let provider = AlternatingTtsrTruncProvider {
+        calls: AtomicU64::new(0),
+    };
+    let mut sink = CollectingSink::default();
+    let err = run_builtin_loop(
+        &engine,
+        request(
+            &engine,
+            &profile,
+            ctx,
+            grant,
+            "Produce a short summary without violating rules.",
+        ),
+        &provider,
+        &mut sink,
+    )
+    .expect_err("alternating TTSR rewind and max_tokens truncation must terminate with an error");
+
+    let calls = provider.calls.load(Ordering::SeqCst);
+    assert!(
+        calls <= 8,
+        "expected bounded termination in <= 8 provider calls (4 TTSR rewinds + 3 truncation retries + 1 terminal truncation), got {calls}"
+    );
+    assert!(
+        err.to_string().contains("truncated"),
+        "expected truncation termination error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

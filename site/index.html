@@ -775,7 +775,7 @@
                   <strong>No privilege escalation</strong>
                   <p>
                     Child role permissions can only narrow parent grants, never
-                    widen toolsets, paths, or fuel.
+                    widen toolsets, paths, or policy axes.
                   </p>
                 </div>
               </li>
@@ -784,19 +784,10 @@
                 <div>
                   <strong>Closed deterministic refusals</strong>
                   <p>
-                    Every policy check is total and returns from a closed 9-code
-                    vocabulary (stale epoch, fuel exhausted, unsupported flag,
-                    lower-tier freehand crossover, unbound handle).
-                  </p>
-                </div>
-              </li>
-              <li>
-                <span class="th-file">sight.rs</span>
-                <div>
-                  <strong>Guaranteed loop termination</strong>
-                  <p>
-                    Every turn consumes exactly 1 fuel unit and halts
-                    deterministically at <code>0</code>.
+                    Every policy check is total and returns from a closed 8-code
+                    vocabulary (stale epoch, unsupported flag, lower-tier
+                    freehand crossover, unbound handle) while never growing the
+                    shaped prefix.
                   </p>
                 </div>
               </li>
@@ -826,7 +817,7 @@
                   <strong>Held-out self-improvement firewall</strong>
                   <p>
                     Self-improvement memory enforces disjoint evolve/held-out
-                    splits and fuel-bounded round transitions.
+                    splits and round-budget-bounded transitions.
                   </p>
                 </div>
               </li>

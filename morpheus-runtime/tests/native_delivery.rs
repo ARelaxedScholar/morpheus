@@ -39,12 +39,11 @@ fn full_grant(epoch: u64) -> Grant {
         allow_edg: true,
         allow_budget_meter: true,
         policy_epoch: epoch,
-        max_fuel: 100,
     }
 }
 
 /// A context for a native CLI run: frontier tier, freehand off (a `native_cli`
-/// adapter can enforce that), a bound receipt handle and fuel inside the grant.
+/// adapter can enforce that), and a bound receipt handle.
 fn native_ctx(request_id: &str, epoch: u64) -> CallContext {
     let mut ctx = CallContext::new(
         request_id,
@@ -62,7 +61,6 @@ fn native_ctx(request_id: &str, epoch: u64) -> CallContext {
         },
     );
     ctx.policy_epoch = epoch;
-    ctx.remaining_fuel = 5;
     ctx.input_prefix_tokens = 1000;
     ctx.receipt_handle_bound = true;
     ctx

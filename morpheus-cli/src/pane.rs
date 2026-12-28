@@ -594,7 +594,6 @@ fn print_status_header(
             &state.role,
             &theme::harness_display(&state.harness),
             &profile.model,
-            profile.max_fuel,
             mark,
         )
     );

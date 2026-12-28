@@ -2682,7 +2682,6 @@ mod tests {
     fn metrics() -> ShapedMetrics {
         ShapedMetrics {
             output_prefix_tokens: 12,
-            next_fuel: 4,
             elided_tokens: 0,
         }
     }
@@ -2708,7 +2707,6 @@ mod tests {
             allow_edg: true,
             allow_budget_meter: true,
             policy_epoch: epoch,
-            max_fuel: 100,
         }
     }
 
@@ -3197,7 +3195,6 @@ for raw in sys.stdin:
         assert_eq!(result.session_id, "sess_mock");
         assert_eq!(result.text, "Hello, world!");
         assert_eq!(result.status_code, Some(0));
-        assert_eq!(result.metrics.next_fuel, 4);
         assert!(
             result
                 .raw_events
@@ -3809,7 +3806,6 @@ for raw in sys.stdin:
             open_axes(),
         );
         ctx.policy_epoch = 0;
-        ctx.remaining_fuel = 5;
         ctx.input_prefix_tokens = 10;
 
         let result = cli
@@ -3854,7 +3850,7 @@ for raw in sys.stdin:
         let cli = NativeCli::new(&ledger);
         let mut axes = open_axes();
         axes.freehand = FreehandMode::On;
-        let mut ctx = crate::adapters::CallContext::new(
+        let ctx = crate::adapters::CallContext::new(
             "req_acp_refused",
             "agy",
             "google",
@@ -3862,7 +3858,6 @@ for raw in sys.stdin:
             ModelTier::Frontier,
             axes,
         );
-        ctx.remaining_fuel = 5;
 
         let error = cli
             .run(&ctx, grant(0), spec, "say hello", &[], &dir, 0)
@@ -4597,7 +4592,6 @@ for raw in sys.stdin:
             );
             ctx.thinking_effort = Some("high".into());
             ctx.policy_epoch = 0;
-            ctx.remaining_fuel = 5;
             ctx.input_prefix_tokens = 10;
 
             let cancel_flag = AtomicBool::new(false);
@@ -4687,7 +4681,6 @@ for raw in sys.stdin:
             );
             ctx.thinking_effort = Some("high".into());
             ctx.policy_epoch = 0;
-            ctx.remaining_fuel = 5;
             ctx.input_prefix_tokens = 10;
 
             let cancel_flag = AtomicBool::new(false);
@@ -4751,7 +4744,6 @@ for raw in sys.stdin:
                 open_axes(),
             );
             ctx.policy_epoch = 0;
-            ctx.remaining_fuel = 5;
             ctx.input_prefix_tokens = 10;
 
             let started = AtomicBool::new(false);
@@ -4842,7 +4834,6 @@ for raw in sys.stdin:
                 open_axes(),
             );
             ctx.policy_epoch = 0;
-            ctx.remaining_fuel = 5;
             ctx.input_prefix_tokens = 10;
 
             let cancel_flag = Arc::new(AtomicBool::new(false));

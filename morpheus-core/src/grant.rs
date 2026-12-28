@@ -64,11 +64,6 @@ impl crate::spec::GrantPolicy for DefaultGrantPolicy {
         let p = pp & cp;
         let w = (pw & cw) & workspace_mask;
         let f = freehand_narrowed(parent.allow_freehand, child_decl.allow_freehand, tier);
-        let mf = if parent.max_fuel <= child_decl.max_fuel {
-            parent.max_fuel
-        } else {
-            child_decl.max_fuel
-        };
         let res = Grant {
             toolsets: t,
             prompt_sections: p,
@@ -79,7 +74,6 @@ impl crate::spec::GrantPolicy for DefaultGrantPolicy {
             allow_edg: parent.allow_edg && child_decl.allow_edg,
             allow_budget_meter: parent.allow_budget_meter && child_decl.allow_budget_meter,
             policy_epoch: parent.policy_epoch,
-            max_fuel: mf,
         };
         // Mask coordinates after intersection are stable under re-intersection
         // with either input: this is exactly what `grant_subset` demands.
@@ -102,8 +96,7 @@ impl crate::spec::GrantPolicy for DefaultGrantPolicy {
             && (!child.allow_handle_receipts || parent.allow_handle_receipts)
             && (!child.allow_edg || parent.allow_edg)
             && (!child.allow_budget_meter || parent.allow_budget_meter)
-            && child.policy_epoch == parent.policy_epoch
-            && child.max_fuel <= parent.max_fuel;
+            && child.policy_epoch == parent.policy_epoch;
         assert(ok <==> crate::spec::grant_subset(child, parent));
         ok
     }

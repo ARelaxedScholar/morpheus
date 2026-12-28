@@ -715,7 +715,6 @@ mod tests {
             allow_edg: true,
             allow_budget_meter: true,
             policy_epoch: 0,
-            max_fuel: 100,
         }
     }
 

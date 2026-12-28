@@ -38,13 +38,12 @@ morpheus-core     Pure policy kernel (Verus + Edelweiss verified, 1,615 LOC)
 
 ### Formally Verified (`morpheus-core`, `1,615 LOC`)
 
-`morpheus-core` (`morpheus-core/src/spec.rs`, locked by `morpheus-core/spec.edw.lock.json`) is verified in CI via Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`, no lint escapes) for five pure policy invariants:
+`morpheus-core` (`morpheus-core/src/spec.rs`, locked by `morpheus-core/spec.edw.lock.json`) is verified in CI via Verus and Edelweiss (`0 assume`, `0 admit`, `0 unsafe`, no lint escapes) for four core policy invariants (plus SIM/CRSI invariants in `sim.rs`):
 
 1. **Grant monotonicity (`grant.rs`):** child role grants can only narrow parent permissions, never widen them.
-2. **Deterministic sight refusals (`sight.rs`):** every policy check is total and returns from a closed 9-code refusal vocabulary.
-3. **Loop fuel termination (`sight.rs`):** every allowed step consumes exactly 1 fuel unit and terminates at `0`.
-4. **Verified-only Mark promotion (`mark.rs`):** checkpoints reach verified status only through a passing deterministic verifier, never narrative prose.
-5. **Structured artifact barricade (`barricade.rs`):** barricaded roles refuse raw prose at the boundary.
+2. **Deterministic sight refusals (`sight.rs`):** every policy check is total, returns from a closed 8-code refusal vocabulary, and never grows the shaped token prefix.
+3. **Verified-only Mark promotion (`mark.rs`):** checkpoints reach verified status only through a passing deterministic verifier, never narrative prose.
+4. **Structured artifact barricade (`barricade.rs`):** barricaded roles refuse raw prose at the boundary.
 
 ### Unverified Imperative Shell (`~148k LOC`)
 

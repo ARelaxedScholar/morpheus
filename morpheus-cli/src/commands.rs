@@ -2654,7 +2654,6 @@ fn profiles_list(app: &App) -> Result<i32, CliError> {
                     Tone::Dim
                 },
             ),
-            Cell::new(format!("{}", profile.max_fuel)),
         ]);
     }
 
@@ -2679,7 +2678,6 @@ fn profiles_list(app: &App) -> Result<i32, CliError> {
                 "TIER",
                 "FREEHAND",
                 "BARRICADE",
-                "FUEL",
             ],
             &rows
         )
@@ -2741,7 +2739,6 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
             )
         )
     );
-    let _ = writeln!(out, "{}", kv(&app.theme, "fuel", profile.max_fuel));
     let _ = writeln!(
         out,
         "{}",
@@ -2872,7 +2869,6 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
             yes_no(&app.theme, grant.allow_budget_meter)
         )
     );
-    let _ = writeln!(out, "{}", kv(&app.theme, "max fuel", grant.max_fuel));
     let _ = writeln!(
         out,
         "{}",
@@ -4241,7 +4237,6 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // adapter elides; that is what makes handle-mode receipts attributable.
     ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
     ctx.input_prefix_tokens = estimate_tokens(&spec.prompt);
-    ctx.remaining_fuel = profile.max_fuel;
     ctx.permission = app.permission.unwrap_or_default();
 
     // The read-only posture's axes were resolved above, before explicit
@@ -4316,7 +4311,6 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             model: &ctx.model,
             model_tier: ctx.tier,
             policy: ctx.policy,
-            fuel: ctx.remaining_fuel,
             mark,
             tab: engine.tab(),
         },
@@ -4455,10 +4449,6 @@ fn run_dry_wire(
                 format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
             ),
             theme::CardRow::new("policy", policy_text(&shaped.policy)),
-            theme::CardRow::new(
-                "fuel",
-                format!("{} → {}", ctx.remaining_fuel, shaped.metrics.next_fuel),
-            ),
             theme::CardRow::toned(
                 "prefix",
                 format!("{} tokens", shaped.metrics.output_prefix_tokens),
@@ -4495,7 +4485,6 @@ fn run_dry_wire(
         "sandbox": sandbox_preview_json(false),
         "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&shaped.grant),
-        "fuel": {"before": ctx.remaining_fuel, "after": shaped.metrics.next_fuel},
         "metrics": {
             "output_prefix_tokens": shaped.metrics.output_prefix_tokens,
             "elided_tokens": shaped.metrics.elided_tokens,
@@ -4547,10 +4536,6 @@ fn run_dry_native(
                 format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
             ),
             theme::CardRow::new("policy", policy_text(&ctx.policy)),
-            theme::CardRow::new(
-                "fuel",
-                format!("{} → {}", ctx.remaining_fuel, preview.metrics.next_fuel),
-            ),
             theme::CardRow::new("command", command_line.clone()),
             theme::CardRow::toned("ledger", ledger_point_text(point.as_ref()), Tone::Dim),
         ],
@@ -4578,7 +4563,6 @@ fn run_dry_native(
         "sandbox": sandbox_preview_json(false),
         "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&grant),
-        "fuel": {"before": ctx.remaining_fuel, "after": preview.metrics.next_fuel},
         "command": {"program": preview.program, "args": preview.args},
         "ledger": ledger_point_json(point.as_ref()),
     });
@@ -4938,7 +4922,6 @@ fn run_builtin(
         turns: 0,
         input_tokens: 0,
         output_tokens: 0,
-        remaining_fuel: grant.max_fuel,
         elided_bytes: 0,
         elided_handles: Vec::new(),
     };
@@ -4947,15 +4930,7 @@ fn run_builtin(
         Ok(result) => result,
         Err(error) => {
             if error.refusal_reason().is_some() {
-                return refuse_builtin_run(
-                    app,
-                    engine,
-                    ctx,
-                    &sink,
-                    grant.max_fuel,
-                    start_seq,
-                    error,
-                );
+                return refuse_builtin_run(app, engine, ctx, &sink, start_seq, error);
             }
             return render_builtin_error(
                 app,
@@ -4964,7 +4939,6 @@ fn run_builtin(
                 &config,
                 spec,
                 &sink,
-                grant.max_fuel,
                 start_seq,
                 started.elapsed().as_millis() as u64,
                 error,
@@ -4992,7 +4966,6 @@ fn render_builtin_error(
     config: &ProviderConfig,
     spec: &RunSpec,
     sink: &BuiltinCliSink<'_>,
-    fuel_initial: u64,
     start_seq: u64,
     elapsed_ms: u64,
     error: RuntimeError,
@@ -5031,22 +5004,19 @@ fn render_builtin_error(
             "output_tokens": sink.output_tokens,
             "elided_bytes": elided_bytes,
             "elided_handles": handles,
-            "fuel": {"initial": fuel_initial, "remaining": sink.remaining_fuel},
             "elapsed_ms": elapsed_ms,
             "ledger": ledger_point_json(point.as_ref()),
         });
         app.emit("", value);
     } else {
         eprintln!(
-            "{} {} (turns={}, tokens={} in / {} out, elided={} bytes, fuel={}/{})",
+            "{} {} (turns={}, tokens={} in / {} out, elided={} bytes)",
             app.theme.red("error:"),
             error,
             sink.turns,
             sink.input_tokens,
             sink.output_tokens,
             elided_bytes,
-            sink.remaining_fuel,
-            fuel_initial,
         );
     }
     Ok(1)
@@ -5062,7 +5032,6 @@ struct BuiltinCliSink<'a> {
     turns: u64,
     input_tokens: u64,
     output_tokens: u64,
-    remaining_fuel: u64,
     elided_bytes: u64,
     elided_handles: Vec<String>,
 }
@@ -5073,6 +5042,9 @@ impl EventSink for BuiltinCliSink<'_> {
             sink.emit(event);
         }
         match event {
+            BuiltinEvent::TurnStarted { turn } => {
+                self.turns = self.turns.max(*turn);
+            }
             BuiltinEvent::AssistantText {
                 turn,
                 input_tokens,
@@ -5082,13 +5054,6 @@ impl EventSink for BuiltinCliSink<'_> {
                 self.turns = self.turns.max(*turn);
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
-            }
-            BuiltinEvent::Fuel {
-                turn,
-                remaining_fuel,
-            } => {
-                self.turns = self.turns.max(*turn);
-                self.remaining_fuel = *remaining_fuel;
             }
             BuiltinEvent::ToolResult {
                 bytes,
@@ -5105,15 +5070,8 @@ impl EventSink for BuiltinCliSink<'_> {
         }
         let theme = &self.app.theme;
         match event {
-            BuiltinEvent::TurnStarted {
-                turn,
-                remaining_fuel,
-            } => {
-                println!(
-                    "\n{} {}",
-                    theme.dim(format!("turn {turn}")),
-                    theme.dim(format!("fuel {remaining_fuel}")),
-                );
+            BuiltinEvent::TurnStarted { turn } => {
+                println!("\n{}", theme.dim(format!("turn {turn}")));
             }
             BuiltinEvent::ToolCall {
                 tool, arguments, ..
@@ -5151,8 +5109,7 @@ impl EventSink for BuiltinCliSink<'_> {
             },
             BuiltinEvent::AssistantText { .. }
             | BuiltinEvent::AssistantDelta { .. }
-            | BuiltinEvent::ThinkingDelta { .. }
-            | BuiltinEvent::Fuel { .. } => {}
+            | BuiltinEvent::ThinkingDelta { .. } => {}
             BuiltinEvent::Truncated {
                 stop_reason,
                 retry,
@@ -5269,10 +5226,6 @@ fn render_builtin_preview(
             ),
             theme::CardRow::new("policy", policy_text(&ctx.policy)),
             theme::CardRow::new("sandbox", sandbox_text),
-            theme::CardRow::new(
-                "fuel",
-                format!("{} → {}", preview.fuel_before, preview.fuel_after),
-            ),
             theme::CardRow::toned(
                 "tools",
                 format!("{tools_text} ({} tools)", preview.tools_count),
@@ -5320,7 +5273,6 @@ fn render_builtin_preview(
         "prefix_tokens": preview.prefix_tokens,
         "input_prefix_tokens": preview.input_prefix_tokens,
         "request_sha256": preview.request_sha256,
-        "fuel": {"before": preview.fuel_before, "after": preview.fuel_after},
         "request": serde_json::to_value(&preview.request)?,
         "ledger": ledger_point_json(point.as_ref()),
     });
@@ -5359,11 +5311,9 @@ fn render_builtin_result(
                 result.total_cache_creation_tokens,
                 builtin_accounting,
             )),
-            fuel: result.remaining_fuel,
             seq: point.as_ref().map(|(seq, _)| *seq),
         },
     );
-    let fuel_bar = theme::render_fuel_bar(&app.theme, result.remaining_fuel, result.fuel_initial);
     let mut handles: Vec<String> = Vec::new();
     for row in &result.ledger_rows {
         for reference in &row.elided {
@@ -5386,7 +5336,6 @@ fn render_builtin_result(
             ),
         ),
         theme::CardRow::new("elided", format!("{} bytes", result.elided_bytes)),
-        theme::CardRow::new("fuel", fuel_bar.clone()),
         theme::CardRow::new("tools", join_names(&result.tools)),
     ];
     if result.deduped_tool_outputs > 0 {
@@ -5504,7 +5453,6 @@ fn render_builtin_result(
             "cache_creation_input_tokens": result.total_cache_creation_tokens,
             "compaction_decisions": result.compaction_decisions,
         },
-        "fuel": {"initial": result.fuel_initial, "remaining": result.remaining_fuel},
         "tools": result.tools,
         "barricaded": result.barricaded,
         "output": json_output_text,
@@ -5531,7 +5479,7 @@ fn compact_json(value: &Value) -> String {
 
 fn grant_text(grant: &Grant) -> String {
     format!(
-        "toolsets={} sections={} workspaces={} freehand={} handles={} fuel={}",
+        "toolsets={} sections={} workspaces={} freehand={} handles={}",
         join_names(&toolset_names(grant.toolsets)),
         join_names(&prompt_section_names(grant.prompt_sections)),
         join_names(&workspace_names(grant.workspaces)),
@@ -5541,7 +5489,6 @@ fn grant_text(grant: &Grant) -> String {
         } else {
             "no"
         },
-        grant.max_fuel,
     )
 }
 
@@ -5822,7 +5769,6 @@ fn emit_native_turn(
                 .and_then(|stats| stats.duration_ms)
                 .or_else(|| Some(started.elapsed().as_millis() as u64)),
             stats,
-            fuel: result.metrics.next_fuel,
             seq: point.as_ref().map(|(seq, _)| *seq),
         },
     );
@@ -5888,7 +5834,6 @@ fn emit_native_turn(
         "metrics": {
             "output_prefix_tokens": result.metrics.output_prefix_tokens,
             "elided_tokens": result.metrics.elided_tokens,
-            "next_fuel": result.metrics.next_fuel,
         },
         "ledger": ledger_point_json(point.as_ref()),
     });
@@ -6045,7 +5990,6 @@ fn plan_turn_metrics(turn: &NativeTurn) -> Value {
     json!({
         "output_prefix_tokens": turn.metrics.output_prefix_tokens,
         "elided_tokens": turn.metrics.elided_tokens,
-        "next_fuel": turn.metrics.next_fuel,
     })
 }
 
@@ -6424,7 +6368,6 @@ fn refuse_builtin_run(
     engine: &MorpheusEngine,
     ctx: &morpheus_runtime::CallContext,
     sink: &BuiltinCliSink<'_>,
-    fuel_initial: u64,
     start_seq: u64,
     error: RuntimeError,
 ) -> Result<i32, CliError> {
@@ -6471,7 +6414,6 @@ fn refuse_builtin_run(
         "output_tokens": sink.output_tokens,
         "elided_bytes": elided_bytes,
         "elided_handles": handles,
-        "fuel": {"initial": fuel_initial, "remaining": sink.remaining_fuel},
         "ledger": ledger_point_json(point.as_ref()),
     });
     app.emit(human, value);
@@ -7522,7 +7464,6 @@ fn grant_json(grant: &Grant) -> Value {
         "allow_edg": grant.allow_edg,
         "allow_budget_meter": grant.allow_budget_meter,
         "policy_epoch": grant.policy_epoch,
-        "max_fuel": grant.max_fuel,
     })
 }
 
@@ -7536,7 +7477,6 @@ fn profile_json(profile: &RoleProfile) -> Value {
         "model_tier": theme::model_tier_label(profile.model_tier()),
         "barricade": profile.barricade,
         "artifact_schema": profile.artifact_schema,
-        "max_fuel": profile.max_fuel,
         "toolsets": profile.effective_toolset_names(),
         "prompt_sections": profile.effective_prompt_section_names(),
         "workspaces": profile.workspaces,
@@ -7801,6 +7741,49 @@ fn cmd_sessions(app: &App, action: Option<crate::cli::SessionsCmd>) -> Result<i3
         Some(SessionsCmd::Inspect { id, limit }) => {
             cmd_sessions_inspect(app, &state_dir, &host, &id, limit)
         }
+        Some(SessionsCmd::Recall {
+            query,
+            oneline,
+            all_repos,
+            harness,
+            since,
+            include_children,
+            limit,
+        }) => cmd_sessions_recall(
+            app,
+            &state_dir,
+            &host,
+            query.as_deref(),
+            oneline,
+            all_repos,
+            harness.as_deref(),
+            since.as_deref(),
+            include_children,
+            limit,
+        ),
+        Some(SessionsCmd::Sketch {
+            id,
+            all_repos,
+            max_chars,
+        }) => cmd_sessions_sketch(app, &state_dir, &host, &id, all_repos, max_chars),
+        Some(SessionsCmd::Scan {
+            id,
+            query,
+            regex,
+            all_repos,
+            limit,
+        }) => cmd_sessions_scan(app, &state_dir, &host, &id, &query, regex, all_repos, limit),
+        Some(SessionsCmd::Get {
+            id,
+            from,
+            to,
+            tools,
+            thought,
+            all_repos,
+            max_chars,
+        }) => cmd_sessions_get(
+            app, &state_dir, &host, &id, from, to, tools, thought, all_repos, max_chars,
+        ),
     }
 }
 
@@ -7811,6 +7794,8 @@ fn session_json(session: &morpheus_runtime::ResumableSession) -> Value {
         "source": session.source.prefix(),
         "is_child": session.is_child,
         "lineage": session.lineage,
+        "workspace": session.workspace,
+        "verified_marks": session.verified_marks,
         "title": session.title,
         "excerpt": session.excerpt,
         "turns": session.turns,
@@ -7964,6 +7949,158 @@ fn cmd_sessions_inspect(
         };
         println!("[{role}] {}", msg.text);
     }
+    Ok(0)
+}
+
+/// Parse `--since` accepting relative durations (`7d`, `24h`, `2w`, `30m`, `90s`)
+/// or calendar dates (`YYYY-MM-DD`, UTC start of day) into Unix milliseconds.
+fn parse_since_unix_ms(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Message("--since value cannot be empty".into()));
+    }
+    morpheus_runtime::parse_since_unix_ms(trimmed, morpheus_runtime::now_unix_ms()).ok_or_else(|| {
+        CliError::Message(format!(
+            "invalid --since `{trimmed}` (expected duration like 7d, 24h, 2w, 30m, 60s or YYYY-MM-DD)"
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_sessions_recall(
+    app: &App,
+    state_dir: &Path,
+    host: &str,
+    query: Option<&str>,
+    oneline: bool,
+    all_repos: bool,
+    harness: Option<&str>,
+    since: Option<&str>,
+    include_children: bool,
+    limit: usize,
+) -> Result<i32, CliError> {
+    let since_unix_ms = match since {
+        Some(raw) => Some(parse_since_unix_ms(raw)?),
+        None => None,
+    };
+    let scope = if all_repos {
+        morpheus_runtime::RecallScope::AllRepos
+    } else {
+        morpheus_runtime::RecallScope::CurrentRepo(app.dir.clone())
+    };
+    let query_trimmed = query.map(str::trim).unwrap_or("");
+    if query_trimmed.is_empty() {
+        let summaries = morpheus_runtime::list_sessions_summary(
+            state_dir,
+            host,
+            None,
+            &scope,
+            harness,
+            since_unix_ms,
+            include_children,
+            limit,
+        )?;
+        let human = morpheus_runtime::format_sessions_summary(&summaries, all_repos);
+        let payload = json!({
+            "schema": "morpheus-sessions-recall/v1",
+            "mode": "summary",
+            "scope_all_repos": all_repos,
+            "total": summaries.len(),
+            "sessions": summaries,
+        });
+        app.emit(human, payload);
+        return Ok(0);
+    }
+
+    let options = morpheus_runtime::RecallOptions {
+        query: query_trimmed.to_string(),
+        scope,
+        harness: harness.map(str::to_string),
+        since_unix_ms,
+        include_children,
+        limit,
+    };
+    let response = morpheus_runtime::recall_sessions(state_dir, host, None, &options)?;
+    let human = if oneline {
+        response.format_oneline()
+    } else {
+        response.format_full()
+    };
+    let mut payload = serde_json::to_value(&response)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("schema".into(), json!("morpheus-sessions-recall/v1"));
+        obj.insert("mode".into(), json!("recall"));
+    }
+    app.emit(human, payload);
+    Ok(0)
+}
+
+fn cmd_sessions_sketch(
+    app: &App,
+    state_dir: &Path,
+    host: &str,
+    id: &str,
+    all_repos: bool,
+    max_chars: usize,
+) -> Result<i32, CliError> {
+    let sketch = morpheus_runtime::sketch_session(
+        state_dir, host, None, &app.dir, all_repos, id, max_chars,
+    )?;
+    let human = sketch.format_text();
+    let mut payload = serde_json::to_value(&sketch)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("schema".into(), json!("morpheus-session-sketch/v1"));
+    }
+    app.emit(human, payload);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_sessions_scan(
+    app: &App,
+    state_dir: &Path,
+    host: &str,
+    id: &str,
+    query: &str,
+    regex: bool,
+    all_repos: bool,
+    limit: usize,
+) -> Result<i32, CliError> {
+    let scan = morpheus_runtime::scan_session(
+        state_dir, host, None, &app.dir, all_repos, id, query, regex, limit,
+    )?;
+    let human = scan.format_text();
+    let mut payload = serde_json::to_value(&scan)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("schema".into(), json!("morpheus-session-scan/v1"));
+    }
+    app.emit(human, payload);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_sessions_get(
+    app: &App,
+    state_dir: &Path,
+    host: &str,
+    id: &str,
+    from: usize,
+    to: Option<usize>,
+    tools: bool,
+    thought: bool,
+    all_repos: bool,
+    max_chars: usize,
+) -> Result<i32, CliError> {
+    let to_turn = to.unwrap_or(from);
+    let view = morpheus_runtime::get_session_turns(
+        state_dir, host, None, &app.dir, all_repos, id, from, to_turn, tools, thought, max_chars,
+    )?;
+    let human = view.format_text();
+    let mut payload = serde_json::to_value(&view)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("schema".into(), json!("morpheus-session-get/v1"));
+    }
+    app.emit(human, payload);
     Ok(0)
 }
 
@@ -8189,7 +8326,6 @@ mod tests {
             stderr: String::new(),
             metrics: ShapedMetrics {
                 output_prefix_tokens: 0,
-                next_fuel: 0,
                 elided_tokens: 0,
             },
         }

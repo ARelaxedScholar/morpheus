@@ -64,17 +64,40 @@ fn default_version() -> u32 {
 
 /// Optional Grant-narrowing declaration attached to a compiled skill.
 ///
-/// A skill may only narrow the caller's Grant (fewer toolsets, lower fuel,
-/// read-only); it can never widen capabilities.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A skill may only narrow the caller's Grant (fewer toolsets, read-only);
+/// it can never widen capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillGrantDecl {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_fuel: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_toolsets: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillGrantDeclWire {
+    #[serde(default)]
+    read_only: Option<bool>,
+    #[serde(default)]
+    allowed_toolsets: Option<Vec<String>>,
+    /// Accepted for backward compatibility with historical `skill.dag.json`
+    /// files; ignored at runtime and never serialized.
+    #[serde(default, rename = "max_fuel")]
+    _max_fuel: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for SkillGrantDecl {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = SkillGrantDeclWire::deserialize(deserializer)?;
+        Ok(Self {
+            read_only: wire.read_only,
+            allowed_toolsets: wire.allowed_toolsets,
+        })
+    }
 }
 
 /// Pure, deterministic predicate evaluated against completed `depends_on` nodes.
@@ -2429,6 +2452,42 @@ mod tests {
             "mutating exec must not run under grant_narrow.read_only=true"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_narrow_rejects_unknown_fields_and_accepts_legacy_max_fuel() {
+        let misspelled = r#"{
+            "version": 1,
+            "name": "bad-grant-field",
+            "grant_narrow": { "readonly": true },
+            "nodes": [
+                { "id": "ok", "kind": "exec", "argv": ["true"], "read_only": true }
+            ]
+        }"#;
+        let err = parse_compiled_skill(misspelled)
+            .expect_err("misspelled grant_narrow field must fail closed");
+        assert!(
+            err.contains("unknown field") && err.contains("readonly"),
+            "unexpected error: {err}"
+        );
+
+        let legacy = r#"{
+            "version": 1,
+            "name": "legacy-max-fuel",
+            "grant_narrow": { "read_only": true, "max_fuel": 50 },
+            "nodes": [
+                { "id": "ok", "kind": "exec", "argv": ["true"], "read_only": true }
+            ]
+        }"#;
+        let (skill, _) = parse_compiled_skill(legacy)
+            .expect("legacy grant_narrow with max_fuel must parse cleanly");
+        let grant = skill.grant_narrow.as_ref().expect("grant_narrow present");
+        assert_eq!(grant.read_only, Some(true));
+        let serialized = serde_json::to_string(grant).expect("serialize grant_narrow");
+        assert!(
+            !serialized.contains("max_fuel"),
+            "max_fuel must never be serialized: {serialized}"
+        );
     }
 
     #[test]

@@ -25,10 +25,10 @@ verus! {
 // Closed refusal vocabulary (docs/contracts-spec.md §2.4)
 // ----------------------------------------------------------------------------
 
-/// The nine, and only nine, reasons a request or artifact may be refused.
+/// The eight, and only eight, reasons a request or artifact may be refused.
 ///
 /// `MalformedBarricadeArtifact` is the artifact-edge refusal (§3.2); the other
-/// eight are model-boundary refusals (§1, §2).
+/// seven are model-boundary refusals (§1, §2).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum RefusalReason {
     /// Requested tier-gated behaviour that the routed model cannot carry.
@@ -43,8 +43,6 @@ pub enum RefusalReason {
     StalePolicy,
     /// Harness is not one of the known adapters.
     UnknownHarness,
-    /// No fuel remains for another shaped call.
-    BudgetExhausted,
     /// Requested axis cannot be enforced on this route, without interception.
     UnsupportedAdapterAxis,
     /// Barricaded role emitted something that is not a valid structured artifact.
@@ -133,7 +131,6 @@ pub struct Grant {
     pub allow_edg: bool,
     pub allow_budget_meter: bool,
     pub policy_epoch: u64,
-    pub max_fuel: u64,
 }
 
 /// One request as it arrives at the seam, before shaping.
@@ -156,8 +153,6 @@ pub struct SightRequest {
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct ShapedMetrics {
     pub output_prefix_tokens: u64,
-    /// Fuel after this sighting: one unit is consumed per shaped call.
-    pub next_fuel: u64,
     /// Prefix tokens removed by handle-based receipt elision.
     pub elided_tokens: u64,
 }
@@ -214,21 +209,12 @@ pub proof fn lemma_sat_sub_le(a: u64, b: u64)
 {
 }
 
-/// `sat_sub` by one is exact subtraction whenever fuel remains.
-pub proof fn lemma_sat_sub_one(a: u64)
-    requires
-        a > 0,
-    ensures
-        sat_sub(a, 1u64) == (a - 1) as u64,
-{
-}
-
 // ----------------------------------------------------------------------------
 // Grant algebra (docs/contracts-spec.md §2)
 // ----------------------------------------------------------------------------
 
 /// `child` never exceeds `parent` in any coordinate authority is measured on:
-/// mask subset, boolean narrowing, same policy epoch, no larger fuel ceiling.
+/// mask subset, boolean narrowing, same policy epoch.
 pub open spec fn grant_subset(child: Grant, parent: Grant) -> bool {
     (child.toolsets & parent.toolsets) == child.toolsets
         && (child.prompt_sections & parent.prompt_sections) == child.prompt_sections
@@ -238,7 +224,6 @@ pub open spec fn grant_subset(child: Grant, parent: Grant) -> bool {
         && (child.allow_edg ==> parent.allow_edg)
         && (child.allow_budget_meter ==> parent.allow_budget_meter)
         && child.policy_epoch == parent.policy_epoch
-        && child.max_fuel <= parent.max_fuel
 }
 
 /// The exact grant formation rule: intersection of parent, declaration, tier
@@ -261,11 +246,6 @@ pub open spec fn narrowed_grant(
         allow_edg: parent.allow_edg && child_decl.allow_edg,
         allow_budget_meter: parent.allow_budget_meter && child_decl.allow_budget_meter,
         policy_epoch: parent.policy_epoch,
-        max_fuel: if parent.max_fuel <= child_decl.max_fuel {
-            parent.max_fuel
-        } else {
-            child_decl.max_fuel
-        },
     }
 }
 
@@ -326,13 +306,6 @@ pub open spec fn refused_stale_policy(req: SightRequest, grant: Grant, current_e
     req.policy_epoch != current_epoch || grant.policy_epoch != current_epoch
 }
 
-/// Fuel must both remain and stay inside the grant's own ceiling. A caller
-/// that reports more fuel than the grant ever issued is refused as
-/// `BudgetExhausted`, never silently clamped.
-pub open spec fn refused_budget_exhausted(grant: Grant, remaining_fuel: u64) -> bool {
-    remaining_fuel == 0u64 || remaining_fuel > grant.max_fuel
-}
-
 /// `freehand: on` on a `Lower`-tier route is the measured-loss crossover refusal.
 pub open spec fn refused_below_tier_crossover(req: SightRequest) -> bool {
     req.policy.freehand == FreehandMode::On && req.tier == ModelTier::Lower
@@ -371,14 +344,11 @@ pub open spec fn sight_refusal_reason(
     grant: Grant,
     adapter: AdapterCapabilities,
     current_epoch: u64,
-    remaining_fuel: u64,
 ) -> Option<RefusalReason> {
     if refused_unknown_harness(req) {
         Option::Some(RefusalReason::UnknownHarness)
     } else if refused_stale_policy(req, grant, current_epoch) {
         Option::Some(RefusalReason::StalePolicy)
-    } else if refused_budget_exhausted(grant, remaining_fuel) {
-        Option::Some(RefusalReason::BudgetExhausted)
     } else if refused_below_tier_crossover(req) {
         Option::Some(RefusalReason::BelowTierCrossover)
     } else if refused_unsupported_adapter_axis(req, grant, adapter) {
@@ -408,12 +378,8 @@ pub open spec fn elided_token_count(req: SightRequest) -> u64 {
 }
 
 /// Deterministic shaping arithmetic. Token counts are removed with saturating
-/// subtraction, so the shaped prefix can never exceed the input prefix, and
-/// exactly one fuel unit is consumed by an allowed sighting.
-pub open spec fn compute_shaped_metrics(
-    req: SightRequest,
-    remaining_fuel: u64,
-) -> ShapedMetrics {
+/// subtraction, so the shaped prefix can never exceed the input prefix.
+pub open spec fn compute_shaped_metrics(req: SightRequest) -> ShapedMetrics {
     ShapedMetrics {
         output_prefix_tokens: sat_sub(
             sat_sub(
@@ -422,15 +388,14 @@ pub open spec fn compute_shaped_metrics(
             ),
             elided_token_count(req),
         ),
-        next_fuel: sat_sub(remaining_fuel, 1u64),
         elided_tokens: elided_token_count(req),
     }
 }
 
-/// Shaped prefix never grows, for any request and any fuel level.
-pub proof fn lemma_shaped_prefix_never_grows(req: SightRequest, remaining_fuel: u64)
+/// Shaped prefix never grows, for any request.
+pub proof fn lemma_shaped_prefix_never_grows(req: SightRequest)
     ensures
-        compute_shaped_metrics(req, remaining_fuel).output_prefix_tokens <= req.input_prefix_tokens,
+        compute_shaped_metrics(req).output_prefix_tokens <= req.input_prefix_tokens,
 {
     let step1 = sat_sub(req.input_prefix_tokens, req.tool_strip_tokens);
     let step2 = sat_sub(step1, req.prompt_strip_tokens);
@@ -449,11 +414,10 @@ pub open spec fn sight_decision(
     grant: Grant,
     adapter: AdapterCapabilities,
     current_epoch: u64,
-    remaining_fuel: u64,
 ) -> SightDecision {
-    match sight_refusal_reason(req, grant, adapter, current_epoch, remaining_fuel) {
+    match sight_refusal_reason(req, grant, adapter, current_epoch) {
         Option::Some(reason) => SightDecision::Refused(reason),
-        Option::None => SightDecision::Allowed(compute_shaped_metrics(req, remaining_fuel)),
+        Option::None => SightDecision::Allowed(compute_shaped_metrics(req)),
     }
 }
 
@@ -565,10 +529,8 @@ pub trait GrantPolicy {
                 && child_decl.allow_handle_receipts),
             res.allow_edg <==> (parent.allow_edg && child_decl.allow_edg),
             res.allow_budget_meter <==> (parent.allow_budget_meter && child_decl.allow_budget_meter),
-            // Epoch never advanced, fuel ceiling never raised.
-            res.policy_epoch == parent.policy_epoch,
-            res.max_fuel <= parent.max_fuel,
-            res.max_fuel <= child_decl.max_fuel;
+            // Epoch never advanced.
+            res.policy_epoch == parent.policy_epoch;
 
     /// True exactly when `child` is a subset of `parent` in every coordinate.
     fn check_grant_subset(child: Grant, parent: Grant) -> (ok: bool)
@@ -583,11 +545,10 @@ pub trait SightPolicy {
         grant: Grant,
         adapter: AdapterCapabilities,
         current_epoch: u64,
-        remaining_fuel: u64,
     ) -> (res: SightDecision)
         ensures
             // The verdict is exactly the pure function of the inputs.
-            res == sight_decision(req, grant, adapter, current_epoch, remaining_fuel),
+            res == sight_decision(req, grant, adapter, current_epoch),
             // Bidirectional: allowed iff there is no refusal reason, and
             // refused iff there is one.
             is_sight_allowed(res) <==> (sight_refusal_reason(
@@ -595,52 +556,37 @@ pub trait SightPolicy {
                 grant,
                 adapter,
                 current_epoch,
-                remaining_fuel,
             ) == Option::None),
             is_sight_refused(res) <==> (sight_refusal_reason(
                 req,
                 grant,
                 adapter,
                 current_epoch,
-                remaining_fuel,
             ) != Option::None),
             // Allowed path: exactly the shaped metrics, no other payload.
-            is_sight_allowed(res) ==> res == SightDecision::Allowed(compute_shaped_metrics(
-                req,
-                remaining_fuel,
-            )),
+            is_sight_allowed(res) ==> res == SightDecision::Allowed(compute_shaped_metrics(req)),
             // Refused path: exactly the first applicable reason.
             is_sight_refused(res) ==> match sight_refusal_reason(
                 req,
                 grant,
                 adapter,
                 current_epoch,
-                remaining_fuel,
             ) {
                 Option::Some(reason) => res == SightDecision::Refused(reason),
                 Option::None => false,
             },
             // An allowed request is always inside every grant coordinate.
             is_sight_allowed(res) ==> grant_allows_policy_axes(grant, req.policy),
-            // Allowed means both epochs are current and fuel is inside the
-            // grant's own ceiling, not merely nonzero.
+            // Allowed means both epochs are current.
             is_sight_allowed(res) ==> (grant.policy_epoch == current_epoch
-                && req.policy_epoch == current_epoch
-                && remaining_fuel > 0
-                && remaining_fuel <= grant.max_fuel),
+                && req.policy_epoch == current_epoch),
             is_sight_allowed(res) ==> (req.policy.toolsets & grant.toolsets) == req.policy.toolsets,
             is_sight_allowed(res) ==> (req.policy.prompt_sections & grant.prompt_sections)
                 == req.policy.prompt_sections,
             is_sight_allowed(res) ==> (req.elide_receipt_requested ==> req.receipt_handle_bound),
-            // Shaping never grows the prefix and consumes exactly one fuel unit.
-            is_sight_allowed(res) ==> compute_shaped_metrics(req, remaining_fuel).output_prefix_tokens
-                <= req.input_prefix_tokens,
-            is_sight_allowed(res) ==> compute_shaped_metrics(req, remaining_fuel).next_fuel
-                == sat_sub(remaining_fuel, 1u64),
-            (is_sight_allowed(res) && remaining_fuel > 0) ==> compute_shaped_metrics(
-                req,
-                remaining_fuel,
-            ).next_fuel == (remaining_fuel - 1) as u64;
+            // Shaping never grows the prefix.
+            is_sight_allowed(res) ==> compute_shaped_metrics(req).output_prefix_tokens
+                <= req.input_prefix_tokens;
 }
 
 /// The mark gate: a mark is recorded only after a deterministic check passes.
@@ -706,7 +652,6 @@ pub open spec fn witness_parent_grant() -> Grant {
         allow_edg: true,
         allow_budget_meter: true,
         policy_epoch: 7u64,
-        max_fuel: 100u64,
     }
 }
 
@@ -721,7 +666,6 @@ pub open spec fn witness_child_grant() -> Grant {
         allow_edg: false,
         allow_budget_meter: true,
         policy_epoch: 7u64,
-        max_fuel: 50u64,
     }
 }
 
@@ -737,7 +681,6 @@ pub open spec fn witness_overreaching_grant() -> Grant {
         allow_edg: true,
         allow_budget_meter: false,
         policy_epoch: 8u64,
-        max_fuel: 100u64,
     }
 }
 
@@ -842,7 +785,6 @@ pub open spec fn witness_sight_grant() -> Grant {
         allow_edg: false,
         allow_budget_meter: true,
         policy_epoch: 3u64,
-        max_fuel: 10u64,
     }
 }
 
@@ -857,12 +799,11 @@ pub open spec fn witness_stale_grant() -> Grant {
         allow_edg: false,
         allow_budget_meter: true,
         policy_epoch: 2u64,
-        max_fuel: 10u64,
     }
 }
 
-/// A request with every gate satisfied: known harness, current epoch, fuel
-/// remaining, frontier tier, fully capable adapter, in-grant policy masks.
+/// A request with every gate satisfied: known harness, current epoch,
+/// frontier tier, fully capable adapter, in-grant policy masks.
 pub open spec fn witness_allowed_request() -> SightRequest {
     SightRequest {
         harness_known: true,
@@ -884,23 +825,20 @@ pub open spec fn witness_allowed_request() -> SightRequest {
 /// the documented priority order.
 pub proof fn witness_sight_both_paths()
     ensures
-        // Allow path: no reason, exact metrics, bounded prefix, one fuel burnt.
+        // Allow path: no reason, exact metrics, bounded prefix.
         sight_refusal_reason(
             witness_allowed_request(),
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::None,
         sight_decision(
             witness_allowed_request(),
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == SightDecision::Allowed(ShapedMetrics {
             output_prefix_tokens: 70u64,
-            next_fuel: 4u64,
             elided_tokens: 0u64,
         }),
         is_sight_allowed(sight_decision(
@@ -908,16 +846,13 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         )),
-        compute_shaped_metrics(witness_allowed_request(), 5u64).next_fuel == 4u64,
         // Refuse path: unknown harness outranks everything else.
         sight_refusal_reason(
             witness_unknown_harness_request(),
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::UnknownHarness),
         // Refuse path: stale policy.
         sight_refusal_reason(
@@ -925,7 +860,6 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             4u64,
-            5u64,
         ) == Option::Some(RefusalReason::StalePolicy),
         // Refuse path: stale grant epoch, even though the request epoch is
         // fresh (the request says 3, the grant says 2, current is 3).
@@ -934,45 +868,19 @@ pub proof fn witness_sight_both_paths()
             witness_stale_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::StalePolicy),
         sight_decision(
             witness_allowed_request(),
             witness_stale_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == SightDecision::Refused(RefusalReason::StalePolicy),
-        // Refuse path: budget exhausted.
-        sight_refusal_reason(
-            witness_allowed_request(),
-            witness_sight_grant(),
-            witness_full_adapter(),
-            3u64,
-            0u64,
-        ) == Option::Some(RefusalReason::BudgetExhausted),
-        // Refuse path: reported fuel exceeds the grant's own ceiling (11 > 10).
-        sight_refusal_reason(
-            witness_allowed_request(),
-            witness_sight_grant(),
-            witness_full_adapter(),
-            3u64,
-            11u64,
-        ) == Option::Some(RefusalReason::BudgetExhausted),
-        sight_decision(
-            witness_allowed_request(),
-            witness_sight_grant(),
-            witness_full_adapter(),
-            3u64,
-            11u64,
-        ) == SightDecision::Refused(RefusalReason::BudgetExhausted),
         // Refuse path: lower tier requested freehand.
         sight_refusal_reason(
             witness_lower_tier_request(),
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::BelowTierCrossover),
         // The refused path is an actual refused verdict, not just a reason.
         sight_decision(
@@ -980,14 +888,12 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == SightDecision::Refused(RefusalReason::BelowTierCrossover),
         is_sight_refused(sight_decision(
             witness_lower_tier_request(),
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         )),
         // Refuse path: adapter cannot enforce the requested axis.
         sight_refusal_reason(
@@ -995,7 +901,6 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_limited_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::UnsupportedAdapterAxis),
         // Refuse path: toolset bit outside the grant.
         sight_refusal_reason(
@@ -1003,7 +908,6 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::ToolsetNotGranted),
         // Refuse path: prompt-section bit outside the grant.
         sight_refusal_reason(
@@ -1011,7 +915,6 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::PromptSectionNotGranted),
         // Refuse path: elision requested without a bound handle.
         sight_refusal_reason(
@@ -1019,7 +922,6 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             3u64,
-            5u64,
         ) == Option::Some(RefusalReason::UnboundReceipt),
         // Priority is part of the contract: unknown harness beats stale policy.
         sight_refusal_reason(
@@ -1027,14 +929,13 @@ pub proof fn witness_sight_both_paths()
             witness_sight_grant(),
             witness_full_adapter(),
             4u64,
-            0u64,
         ) == Option::Some(RefusalReason::UnknownHarness),
 {
     // The concrete mask facts behind the allow path (0b01 subset of 0b11).
     assert((0b0001u64 & 0b0011u64) == 0b0001u64) by (bit_vector);
     // The concrete mask facts behind the toolset/prompt refusals.
     assert((0b0100u64 & 0b0011u64) != 0b0100u64) by (bit_vector);
-    lemma_shaped_prefix_never_grows(witness_allowed_request(), 5u64);
+    lemma_shaped_prefix_never_grows(witness_allowed_request());
 }
 
 pub open spec fn witness_unknown_harness_request() -> SightRequest {

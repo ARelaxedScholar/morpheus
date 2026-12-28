@@ -17,6 +17,7 @@ mod math;
 mod mermaid;
 mod onboard_ui;
 mod palette_ui;
+mod resume_ui;
 mod selection;
 mod skills_ui;
 mod slash_complete;
@@ -49,6 +50,7 @@ use self::palette_ui::{
     draw_command_palette, slash_requires_argument, slash_shortcut_hint, CommandPaletteModal,
     PaletteAction, PaletteCategory, PaletteItem, PaletteTarget,
 };
+use self::resume_ui::draw_resume_picker;
 use self::selection::*;
 use self::skills_ui::{
     render_skills_modal, SkillModalItem, SkillsModalAction, SkillsModalState,
@@ -130,8 +132,8 @@ use morpheus_runtime::sessions::{
     append_morpheus_transcript_message, copy_morpheus_transcript_for_fork,
     discover_resumable_sessions_streaming_with_cache, extract_conversation_replay,
     morpheus_ledger_path, morpheus_tab_exists, rename_morpheus_tab, resume_foreign_session,
-    search_session_content, seed_morpheus_transcript, session_search_text, PreviewMessage,
-    PreviewRole, ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    search_session_content, session_search_text, PreviewMessage, PreviewRole, ReplayToolCall,
+    ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
@@ -1681,11 +1683,9 @@ enum WorkerResult {
     Assistant {
         acp_session_id: Option<String>,
         harness: String,
-        turn_role: String,
         text: String,
         tools: Vec<ToolPill>,
         footer: String,
-        next_fuel: Option<u64>,
         usage: Option<TurnUsage>,
     },
     DryRun {
@@ -3016,9 +3016,16 @@ struct SessionIndex {
     home_override: Option<PathBuf>,
 }
 
+static SESSION_CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_session_cache_tmp_path(cache_path: &std::path::Path) -> PathBuf {
+    let seq = SESSION_CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cache_path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()))
+}
+
 impl SessionIndex {
-    fn start(workspace_dir: &std::path::Path, host: &str) -> Self {
-        let mut idx = Self {
+    fn idle_empty() -> Self {
+        Self {
             sessions: Vec::new(),
             by_path: HashMap::new(),
             scanning: false,
@@ -3027,7 +3034,11 @@ impl SessionIndex {
             version: 0,
             rx: None,
             home_override: None,
-        };
+        }
+    }
+
+    fn start(workspace_dir: &std::path::Path, host: &str) -> Self {
+        let mut idx = Self::idle_empty();
         idx.spawn_scan(workspace_dir, host, true);
         idx
     }
@@ -3063,7 +3074,7 @@ impl SessionIndex {
     fn spawn_scan(&mut self, workspace_dir: &std::path::Path, host: &str, seed_from_disk: bool) {
         let cache_path = workspace_dir
             .join(".morpheus")
-            .join("sessions_cache_v4.json");
+            .join("sessions_cache_v5.json");
         let (tx, rx) = mpsc::channel();
         let dir = workspace_dir.to_path_buf();
         let host = host.to_string();
@@ -3127,9 +3138,11 @@ impl SessionIndex {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(json) = serde_json::to_string(&collected) {
-                let tmp = cache_path.with_extension(format!("json.tmp.{}", std::process::id()));
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &cache_path);
+                let tmp = next_session_cache_tmp_path(&cache_path);
+                if std::fs::write(&tmp, json).is_err()
+                    || std::fs::rename(&tmp, &cache_path).is_err()
+                {
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
             let _ = tx.send(SessionIndexMsg::Done(collected));
@@ -3233,20 +3246,90 @@ impl SessionIndex {
 const RESUME_SOURCES: &[(SessionSource, &str)] = &[
     (SessionSource::MorpheusTab, "morpheus"),
     (SessionSource::Agy, "agy"),
-    (SessionSource::Pi, "pi"),
     (SessionSource::Claude, "claude"),
     (SessionSource::Codex, "codex"),
+    (SessionSource::Omp, "omp"),
+    (SessionSource::Pi, "pi"),
     (SessionSource::Reasonix, "reasonix"),
+    (SessionSource::Qwen, "qwen"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeScope {
+    ThisRepo,
+    AllRepos,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedSessionPreview {
+    opening_user: Option<String>,
+    latest_user: Option<String>,
+    latest_assistant: Option<String>,
+}
+
+/// Maximum number of off-thread conversation previews cached in `ResumePicker`.
+const RESUME_PREVIEW_CACHE_CAP: usize = 32;
 
 /// Result of the background full-content search.
 enum DeepSearchMsg {
+    FtsHit {
+        path: PathBuf,
+        score: f64,
+        snippet: String,
+    },
     Hit(PathBuf),
+    /// The raw-text scan finished so longer queries can safely narrow hits
+    /// immediately without waiting for any cold FTS5 index build.
+    RawComplete,
     /// A file could not be read, so the result set may be incomplete.
     Incomplete,
 }
 
+fn query_broadens_repo_scope(query: &str) -> bool {
+    query.split_whitespace().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        lower.starts_with("repo:")
+            || lower.starts_with("workspace:")
+            || lower.starts_with("project:")
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct ResumeFilterCacheKey {
+    index_version: u64,
+    source_filter: Option<usize>,
+    query: String,
+    deep_version: u64,
+    show_children: bool,
+    scope: ResumeScope,
+    scope_explicit: bool,
+}
+
+struct PendingFtsSearch {
+    tx: mpsc::Sender<DeepSearchMsg>,
+    stop: Arc<AtomicBool>,
+    state_dir: PathBuf,
+    host: String,
+    query: String,
+    workspace_filter: Option<PathBuf>,
+    allowed_paths: std::collections::HashSet<PathBuf>,
+}
+
 struct ResumePicker {
+    workspace_matcher: morpheus_runtime::WorkspaceMatcher,
+    scope: ResumeScope,
+    /// True once the user explicitly pressed Ctrl+R or clicked the scope pill.
+    scope_explicit: bool,
+    /// Effective cross-repo visibility for the last filtered pass.
+    effective_all_repos: bool,
+    /// True when `ThisRepo` had 0 matches and auto-broadened gracefully to all.
+    auto_broadened_empty_repo: bool,
+    repo_match_count: usize,
+    total_scope_count: usize,
+    /// Cached per-harness counts and hidden-child count in the active scope so
+    /// `draw_resume_picker` does zero O(N) scans per frame.
+    source_counts: [usize; 8],
+    hidden_children: usize,
     source_filter: Option<usize>,
     query: String,
     /// Sub-sessions are hidden by default, matching
@@ -3256,26 +3339,47 @@ struct ResumePicker {
     show_children: bool,
     cursor: usize,
     selected: usize,
-    cached_key: Option<(u64, Option<usize>, String, u64, bool)>,
+    cached_key: Option<ResumeFilterCacheKey>,
     cached_indices: Vec<usize>,
     /// Query the background raw-text search is running for.
     deep_query: String,
     /// Input that produced the current hits. A paste and Enter can arrive
     /// in one event batch, before the next background search starts.
-    deep_input: Option<(String, bool)>,
+    deep_input: Option<(String, bool, bool)>,
     /// Filters change which bodies were read, even when the text is unchanged.
     deep_filters: morpheus_runtime::ParsedSessionQuery,
     children_visible: bool,
     /// Sessions whose *contents* matched `deep_query` (not their title).
     deep_hits: std::collections::HashSet<PathBuf>,
+    /// FTS5 ranked score + snippet per session path.
+    deep_snippets: HashMap<PathBuf, (f64, String)>,
     deep_rx: Option<Receiver<DeepSearchMsg>>,
     deep_stop: Option<Arc<AtomicBool>>,
+    /// Ensures at most one FTS5 query/sync thread is in flight at a time so
+    /// fast typing never piles up concurrent SQLite index syncs.
+    fts_busy: Arc<AtomicBool>,
+    /// Set when `fts_busy` was already true for the latest `deep_input`; as
+    /// soon as `fts_busy` clears we re-trigger FTS5 so BM25 snippets are never
+    /// dropped after fast typing.
+    fts_pending: bool,
+    fts_pending_ctx: Option<PendingFtsSearch>,
     /// Bumped on every hit so the filtered-index cache invalidates.
     deep_version: u64,
     /// True once a query ran to completion (so a longer query can reuse it).
     deep_complete: bool,
     /// True when a body scan hit an unreadable file or was otherwise partial.
     deep_incomplete: bool,
+    /// Recorded when an in-repo (`all_repos == false`) deep scan finishes with 0
+    /// hits for `(query, include_children, source_filter)` so unscoped queries
+    /// broaden cleanly to legacy workspace-less tabs and other repos.
+    repo_deep_miss: Option<(String, bool, Option<usize>)>,
+    /// Bounded off-thread cache of extracted conversation previews.
+    preview_cache: HashMap<(PathBuf, u64), CachedSessionPreview>,
+    preview_order: VecDeque<(PathBuf, u64)>,
+    preview_rx: Option<Receiver<((PathBuf, u64), CachedSessionPreview)>>,
+    preview_inflight: Option<(PathBuf, u64)>,
+    preview_busy: bool,
+    preview_wanted: Option<(PathBuf, u64, SessionSource)>,
 }
 
 /// Shortest query worth a raw-text scan of the whole session store.
@@ -3288,9 +3392,25 @@ impl Drop for ResumePicker {
 }
 
 impl ResumePicker {
+    #[cfg(test)]
     fn open(initial_query: String) -> Self {
+        let workspace = std::env::current_dir().unwrap_or_default();
+        Self::open_for_workspace(initial_query, workspace)
+    }
+
+    fn open_for_workspace(initial_query: String, workspace: PathBuf) -> Self {
         let cursor = initial_query.len();
+        let workspace_matcher = morpheus_runtime::WorkspaceMatcher::new(&workspace);
         Self {
+            workspace_matcher,
+            scope: ResumeScope::ThisRepo,
+            scope_explicit: false,
+            effective_all_repos: false,
+            auto_broadened_empty_repo: false,
+            repo_match_count: 0,
+            total_scope_count: 0,
+            source_counts: [0; 8],
+            hidden_children: 0,
             source_filter: None,
             query: initial_query,
             show_children: false,
@@ -3303,18 +3423,31 @@ impl ResumePicker {
             deep_filters: Default::default(),
             children_visible: false,
             deep_hits: std::collections::HashSet::new(),
+            deep_snippets: HashMap::new(),
             deep_rx: None,
             deep_stop: None,
+            fts_busy: Arc::new(AtomicBool::new(false)),
+            fts_pending: false,
+            fts_pending_ctx: None,
             deep_version: 0,
             deep_complete: false,
             deep_incomplete: false,
+            repo_deep_miss: None,
+            preview_cache: HashMap::new(),
+            preview_order: VecDeque::new(),
+            preview_rx: None,
+            preview_inflight: None,
+            preview_busy: false,
+            preview_wanted: None,
         }
     }
 
-    /// Score a row against the query: `None` means filtered out, higher sorts
-    /// first. Exact title/metadata substring matches outrank fuzzy matches,
-    /// which outrank raw-content hits.
-    fn match_score(&self, query: &str, session: &ResumableSession) -> Option<i32> {
+    /// Pure in-memory workspace matcher (zero filesystem syscalls per session).
+    pub(super) fn session_in_workspace(&self, session: &ResumableSession) -> bool {
+        self.workspace_matcher.matches(session)
+    }
+
+    fn metadata_score(query: &str, session: &ResumableSession) -> Option<i32> {
         if query.is_empty() {
             return Some(0);
         }
@@ -3328,63 +3461,128 @@ impl ResumePicker {
         if hay.contains(query) {
             return Some(10_000);
         }
-        if let Some(score) = fuzzy_score_lowercase(query, &hay) {
-            return Some(score.saturating_add(2));
+        fuzzy_score_lowercase(query, &hay).map(|score| score.saturating_add(2))
+    }
+
+    fn deep_input_matches_query(&self, include_children: bool) -> bool {
+        self.deep_input
+            .as_ref()
+            .is_some_and(|(input, children, _)| {
+                input == &self.query && *children == include_children
+            })
+    }
+
+    /// Score a row against the query: `None` means filtered out, higher sorts
+    /// first. Exact title/metadata substring matches outrank fuzzy matches,
+    /// which outrank FTS5/raw-content hits.
+    #[cfg(test)]
+    fn match_score(&self, query: &str, session: &ResumableSession) -> Option<i32> {
+        self.match_score_with_children(query, session, self.children_visible || self.show_children)
+    }
+
+    fn match_score_with_children(
+        &self,
+        query: &str,
+        session: &ResumableSession,
+        include_children: bool,
+    ) -> Option<i32> {
+        if let Some(score) = Self::metadata_score(query, session) {
+            return Some(score);
         }
-        (self.deep_input_current() && self.deep_hits.contains(&session.path)).then_some(0)
+        if self.deep_input_matches_query(include_children) {
+            if let Some((fts_score, _)) = self.deep_snippets.get(&session.path) {
+                let scaled = (fts_score * 100.0).clamp(1.0, 9_000.0) as i32;
+                return Some(scaled);
+            }
+            if self.deep_hits.contains(&session.path) {
+                return Some(0);
+            }
+        }
+        None
     }
 
     fn deep_input_current(&self) -> bool {
-        self.deep_input.as_ref().is_some_and(|(input, children)| {
-            input == &self.query && *children == self.show_children
-        })
+        self.deep_input
+            .as_ref()
+            .is_some_and(|(input, children, all_repos)| {
+                input == &self.query
+                    && *children == self.show_children
+                    && *all_repos == self.effective_all_repos
+            })
     }
 
-    /// Start (or replace) the background raw-text search for the current query.
+    /// Start (or replace) the background FTS5 + raw-text search for the current query.
     ///
-    /// Titles only describe a session's opening turns; a conversation is
-    /// findable "even though I know what was in it" only if the picker also
-    /// searches the bodies of the files.
-    fn ensure_deep_search(&mut self, all: &[ResumableSession]) {
+    /// Runs `morpheus_runtime::search_session_snippets` first for sub-5ms FTS5
+    /// BM25 ranked hits + snippets, then falls back to `search_session_content`
+    /// for any unindexed/remaining files so newly written files are never missed.
+    fn ensure_deep_search(
+        &mut self,
+        state_dir: &Path,
+        host: &str,
+        workspace: &Path,
+        all: &[ResumableSession],
+    ) {
         if self.deep_input_current() {
+            self.maybe_spawn_pending_fts();
             return;
         }
         let mut parsed = morpheus_runtime::ParsedSessionQuery::parse(&self.query);
         let include_children = *parsed.include_children.get_or_insert(self.show_children);
+        let effective_all = self.compute_effective_all_repos(all, include_children, &parsed);
+        self.effective_all_repos = effective_all;
         let query = parsed.text.take().unwrap_or_default().to_lowercase();
         if query.chars().count() < MIN_DEEP_QUERY_CHARS {
             if !self.deep_query.is_empty() {
                 self.stop_deep_search();
                 self.deep_hits.clear();
+                self.deep_snippets.clear();
                 self.deep_incomplete = false;
                 self.deep_version = self.deep_version.wrapping_add(1);
             }
-            self.deep_input = Some((self.query.clone(), self.show_children));
+            self.deep_input = Some((self.query.clone(), self.show_children, effective_all));
             return;
         }
-        if query == self.deep_query && self.deep_filters == parsed {
-            self.deep_input = Some((self.query.clone(), self.show_children));
+        if query == self.deep_query
+            && self.deep_filters == parsed
+            && self
+                .deep_input
+                .as_ref()
+                .is_some_and(|(_, _, prev_all)| *prev_all == effective_all)
+        {
+            self.deep_input = Some((self.query.clone(), self.show_children, effective_all));
+            self.maybe_spawn_pending_fts();
             return;
         }
-        // Extending a finished query can only narrow the result set, so rescan
-        // just the previous hits. Typing past the third character then costs
-        // nothing instead of re-reading the whole store per keystroke.
         let narrow = self.deep_complete
             && !self.deep_query.is_empty()
             && self.deep_filters == parsed
+            && self
+                .deep_input
+                .as_ref()
+                .is_some_and(|(_, _, prev_all)| *prev_all == effective_all)
             && query.starts_with(&self.deep_query);
-        let paths: Vec<_> = all
+        let in_scope: Vec<&ResumableSession> = all
             .iter()
             .filter(|s| include_children || !s.is_child)
+            .filter(|s| effective_all || self.session_in_workspace(s))
             .filter(|s| parsed.matches_filters(s))
+            .collect();
+        // Compute allowed_paths for FTS5 BEFORE applying `narrow` so Porter-stemmed
+        // matches (e.g. extending `fixe` -> `fixed` matching `fixing`) are never dropped.
+        let allowed_paths: std::collections::HashSet<PathBuf> =
+            in_scope.iter().map(|s| s.path.clone()).collect();
+        let paths: Vec<_> = in_scope
+            .into_iter()
             .filter(|s| !narrow || self.deep_hits.contains(&s.path))
             .map(|s| (s.path.clone(), s.source.clone()))
             .collect();
         self.stop_deep_search();
-        self.deep_input = Some((self.query.clone(), self.show_children));
+        self.deep_input = Some((self.query.clone(), self.show_children, effective_all));
         self.deep_query = query.clone();
         self.deep_filters = parsed;
         self.deep_hits.clear();
+        self.deep_snippets.clear();
         self.deep_complete = false;
         self.deep_incomplete = false;
         self.deep_version = self.deep_version.wrapping_add(1);
@@ -3392,6 +3590,17 @@ impl ResumePicker {
         let (tx, rx) = mpsc::channel();
         self.deep_stop = Some(Arc::clone(&stop));
         self.deep_rx = Some(rx);
+        self.fts_pending = true;
+        self.fts_pending_ctx = Some(PendingFtsSearch {
+            tx: tx.clone(),
+            stop: Arc::clone(&stop),
+            state_dir: state_dir.to_path_buf(),
+            host: host.to_string(),
+            query: query.clone(),
+            workspace_filter: (!effective_all).then(|| workspace.to_path_buf()),
+            allowed_paths,
+        });
+        self.maybe_spawn_pending_fts();
         std::thread::spawn(move || {
             for (path, source) in paths {
                 if stop.load(Ordering::Relaxed) {
@@ -3402,11 +3611,71 @@ impl ResumePicker {
                     if tx.send(DeepSearchMsg::Hit(path)).is_err() {
                         return;
                     }
-                } else if !found.complete && !found.cancelled {
-                    // The file could not be read: the visible result set is
-                    // partial and the picker must say so instead of implying
-                    // that no match exists.
-                    if tx.send(DeepSearchMsg::Incomplete).is_err() {
+                } else if !found.complete
+                    && !found.cancelled
+                    && tx.send(DeepSearchMsg::Incomplete).is_err()
+                {
+                    return;
+                }
+            }
+            if !stop.load(Ordering::Relaxed) {
+                let _ = tx.send(DeepSearchMsg::RawComplete);
+            }
+        });
+    }
+
+    fn maybe_spawn_pending_fts(&mut self) {
+        if !self.fts_pending {
+            return;
+        }
+        if self
+            .fts_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.fts_pending = false;
+        let Some(ctx) = self.fts_pending_ctx.take() else {
+            self.fts_busy.store(false, Ordering::Release);
+            return;
+        };
+        let fts_busy = Arc::clone(&self.fts_busy);
+        std::thread::spawn(move || {
+            struct BusyGuard(Arc<AtomicBool>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = BusyGuard(fts_busy);
+            if ctx.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(snippets) = morpheus_runtime::search_session_snippets(
+                &ctx.state_dir,
+                &ctx.host,
+                None,
+                &ctx.query,
+                ctx.workspace_filter.as_deref(),
+                50,
+            ) {
+                for (path, (score, snippet)) in snippets {
+                    if ctx.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !ctx.allowed_paths.contains(&path) {
+                        continue;
+                    }
+                    if ctx
+                        .tx
+                        .send(DeepSearchMsg::FtsHit {
+                            path,
+                            score,
+                            snippet,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -3421,19 +3690,43 @@ impl ResumePicker {
         self.deep_rx = None;
         self.deep_input = None;
         self.deep_query.clear();
+        self.fts_pending = false;
+        self.fts_pending_ctx = None;
     }
 
-    /// Drain finished raw-text hits. Returns `true` when the visible set
+    /// Drain finished FTS5 and raw-text hits. Returns `true` when the visible set
     /// changed and the frame should be redrawn.
     fn poll_deep_search(&mut self) -> bool {
+        self.maybe_spawn_pending_fts();
         let Some(rx) = &self.deep_rx else {
             return false;
         };
         let mut changed = false;
         loop {
             match rx.try_recv() {
+                Ok(DeepSearchMsg::FtsHit {
+                    path,
+                    score,
+                    snippet,
+                }) => {
+                    self.deep_hits.insert(path.clone());
+                    self.deep_snippets.insert(path, (score, snippet));
+                    changed = true;
+                }
                 Ok(DeepSearchMsg::Hit(path)) => {
                     self.deep_hits.insert(path);
+                    changed = true;
+                }
+                Ok(DeepSearchMsg::RawComplete) => {
+                    self.deep_complete = !self.deep_incomplete;
+                    if self.deep_complete && self.deep_hits.is_empty() {
+                        if let Some((ref q_in, ch_in, false)) = self.deep_input {
+                            self.repo_deep_miss = Some((q_in.clone(), ch_in, self.source_filter));
+                            if self.scope == ResumeScope::ThisRepo && !self.scope_explicit {
+                                self.effective_all_repos = true;
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 Ok(DeepSearchMsg::Incomplete) => {
@@ -3447,6 +3740,14 @@ impl ResumePicker {
                     // A partial scan cannot safely narrow a longer query: the
                     // unread files may contain the extension.
                     self.deep_complete = !self.deep_incomplete;
+                    if self.deep_complete && self.deep_hits.is_empty() {
+                        if let Some((ref q_in, ch_in, false)) = self.deep_input {
+                            self.repo_deep_miss = Some((q_in.clone(), ch_in, self.source_filter));
+                            if self.scope == ResumeScope::ThisRepo && !self.scope_explicit {
+                                self.effective_all_repos = true;
+                            }
+                        }
+                    }
                     changed = true;
                     break;
                 }
@@ -3463,25 +3764,287 @@ impl ResumePicker {
         self.deep_rx.is_some()
     }
 
+    fn cached_preview(&self, session: &ResumableSession) -> Option<&CachedSessionPreview> {
+        let key = (session.path.clone(), session.updated_unix_ms);
+        self.preview_cache.get(&key)
+    }
+
+    /// Trigger an off-thread preview load for the highlighted session if not
+    /// already cached or in flight, bounded to a single active worker thread.
+    fn ensure_preview_loaded(&mut self, session: &ResumableSession) {
+        let key = (session.path.clone(), session.updated_unix_ms);
+        if self.preview_cache.contains_key(&key) {
+            self.preview_wanted = None;
+            return;
+        }
+        if self.preview_inflight.as_ref() == Some(&key) {
+            self.preview_wanted = None;
+            return;
+        }
+        if self.preview_busy {
+            self.preview_wanted = Some((
+                session.path.clone(),
+                session.updated_unix_ms,
+                session.source.clone(),
+            ));
+            return;
+        }
+        self.spawn_preview_worker(
+            session.path.clone(),
+            session.updated_unix_ms,
+            session.source.clone(),
+        );
+    }
+
+    fn spawn_preview_worker(&mut self, path: PathBuf, updated_unix_ms: u64, source: SessionSource) {
+        let key = (path.clone(), updated_unix_ms);
+        let (tx, rx) = mpsc::channel();
+        self.preview_rx = Some(rx);
+        self.preview_inflight = Some(key.clone());
+        self.preview_busy = true;
+        std::thread::spawn(move || {
+            let preview =
+                match morpheus_runtime::extract_conversation_preview(&path, source, 12, 1_200) {
+                    Ok(p) => {
+                        let opening_user = p
+                            .messages
+                            .iter()
+                            .find(|m| m.role == PreviewRole::User && !m.text.trim().is_empty())
+                            .map(|m| m.text.clone());
+                        let latest_user = p
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == PreviewRole::User && !m.text.trim().is_empty())
+                            .map(|m| m.text.clone());
+                        let latest_assistant = p
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == PreviewRole::Assistant && !m.text.trim().is_empty())
+                            .map(|m| m.text.clone());
+                        CachedSessionPreview {
+                            opening_user,
+                            latest_user,
+                            latest_assistant,
+                        }
+                    }
+                    Err(_) => CachedSessionPreview::default(),
+                };
+            let _ = tx.send((key, preview));
+        });
+    }
+
+    /// Poll the off-thread preview loader. Returns `true` when a preview arrived.
+    fn poll_preview(&mut self) -> bool {
+        let Some(rx) = &self.preview_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((key, preview)) => {
+                self.preview_rx = None;
+                self.preview_inflight = None;
+                self.preview_busy = false;
+                if !self.preview_cache.contains_key(&key) {
+                    if self.preview_order.len() >= RESUME_PREVIEW_CACHE_CAP {
+                        if let Some(evicted) = self.preview_order.pop_front() {
+                            self.preview_cache.remove(&evicted);
+                        }
+                    }
+                    self.preview_order.push_back(key.clone());
+                }
+                self.preview_cache.insert(key, preview);
+                if let Some((path, updated, source)) = self.preview_wanted.take() {
+                    if !self.preview_cache.contains_key(&(path.clone(), updated)) {
+                        self.spawn_preview_worker(path, updated, source);
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.preview_rx = None;
+                self.preview_inflight = None;
+                self.preview_busy = false;
+                if let Some((path, updated, source)) = self.preview_wanted.take() {
+                    if !self.preview_cache.contains_key(&(path.clone(), updated)) {
+                        self.spawn_preview_worker(path, updated, source);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn should_auto_broaden_scope(
+        &self,
+        all: &[ResumableSession],
+        in_repo: &[bool],
+        include_children: bool,
+        src_filter: Option<&SessionSource>,
+        parsed: &morpheus_runtime::ParsedSessionQuery,
+        repo_filtered_count: usize,
+    ) -> bool {
+        let query_broadens = parsed.project.is_some() || query_broadens_repo_scope(&self.query);
+        if self.scope != ResumeScope::ThisRepo || self.scope_explicit || query_broadens {
+            return false;
+        }
+        if repo_filtered_count == 0 {
+            return true;
+        }
+        let q = parsed
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        let has_in_repo_hit = all.iter().zip(in_repo.iter()).any(|(s, &matched_ws)| {
+            matched_ws
+                && (include_children || !s.is_child)
+                && src_filter.is_none_or(|f| &s.source == f)
+                && parsed.matches_filters(s)
+                && self
+                    .match_score_with_children(&q, s, include_children)
+                    .is_some()
+        });
+        if has_in_repo_hit {
+            return false;
+        }
+        if q.chars().count() < MIN_DEEP_QUERY_CHARS {
+            return true;
+        }
+        if self.repo_deep_miss.as_ref().is_some_and(|(mq, mch, msrc)| {
+            mq == &self.query && *mch == include_children && *msrc == self.source_filter
+        }) {
+            return true;
+        }
+        all.iter().any(|s| {
+            (include_children || !s.is_child)
+                && src_filter.is_none_or(|f| &s.source == f)
+                && parsed.matches_filters(s)
+                && Self::metadata_score(&q, s).is_some()
+        })
+    }
+
+    fn compute_effective_all_repos(
+        &self,
+        all: &[ResumableSession],
+        include_children: bool,
+        parsed: &morpheus_runtime::ParsedSessionQuery,
+    ) -> bool {
+        if self.scope == ResumeScope::AllRepos
+            || parsed.project.is_some()
+            || query_broadens_repo_scope(&self.query)
+        {
+            return true;
+        }
+        if self.scope_explicit {
+            return false;
+        }
+        let src_filter = self.active_source_filter();
+        let mut in_repo = Vec::with_capacity(all.len());
+        let mut repo_filtered_count = 0usize;
+        for s in all {
+            let matched_ws = self.session_in_workspace(s);
+            in_repo.push(matched_ws);
+            if matched_ws
+                && (include_children || !s.is_child)
+                && src_filter.is_none_or(|f| &s.source == f)
+                && parsed.matches_filters(s)
+            {
+                repo_filtered_count += 1;
+            }
+        }
+        self.should_auto_broaden_scope(
+            all,
+            &in_repo,
+            include_children,
+            src_filter,
+            parsed,
+            repo_filtered_count,
+        )
+    }
+
     /// Return cached filtered session indexes, recomputing only when the
-    /// session index version, source filter, or query string changes.
+    /// session index version, source filter, scope, or query string changes.
     fn filtered_indices_cached<'a>(
         &'a mut self,
         all: &[ResumableSession],
         index_version: u64,
     ) -> &'a [usize] {
-        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q, d, c)| {
-            *v == index_version
-                && *f == self.source_filter
-                && q == &self.query
-                && *d == self.deep_version
-                && *c == self.show_children
-        });
+        let desired_key = ResumeFilterCacheKey {
+            index_version,
+            source_filter: self.source_filter,
+            query: self.query.clone(),
+            deep_version: self.deep_version,
+            show_children: self.show_children,
+            scope: self.scope,
+            scope_explicit: self.scope_explicit,
+        };
+        let cache_hit = self.cached_key.as_ref() == Some(&desired_key);
         if !cache_hit {
             let src_filter = self.active_source_filter();
             let parsed = morpheus_runtime::ParsedSessionQuery::parse(&self.query);
             let include_children = parsed.include_children.unwrap_or(self.show_children);
             self.children_visible = include_children;
+
+            // Single pass to compute workspace membership and scope counts.
+            let mut in_repo = Vec::with_capacity(all.len());
+            let mut total_scope_count = 0usize;
+            let mut repo_match_count = 0usize;
+            let mut repo_filtered_count = 0usize;
+            for s in all {
+                let matched_ws = self.session_in_workspace(s);
+                in_repo.push(matched_ws);
+                if include_children || !s.is_child {
+                    total_scope_count += 1;
+                    if matched_ws {
+                        repo_match_count += 1;
+                        if src_filter.is_none_or(|f| &s.source == f) && parsed.matches_filters(s) {
+                            repo_filtered_count += 1;
+                        }
+                    }
+                }
+            }
+            let query_broadens = parsed.project.is_some() || query_broadens_repo_scope(&self.query);
+            let auto_broadened = self.should_auto_broaden_scope(
+                all,
+                &in_repo,
+                include_children,
+                src_filter,
+                &parsed,
+                repo_filtered_count,
+            );
+            let effective_all =
+                self.scope == ResumeScope::AllRepos || query_broadens || auto_broadened;
+
+            let mut source_counts = [0usize; 8];
+            let mut hidden_children = 0usize;
+            for (s, &matched_ws) in all.iter().zip(in_repo.iter()) {
+                if !effective_all && !matched_ws {
+                    continue;
+                }
+                if s.is_child && !include_children {
+                    hidden_children += 1;
+                    continue;
+                }
+                if let Some(pos) = RESUME_SOURCES.iter().position(|(src, _)| src == &s.source) {
+                    if let Some(slot) = source_counts.get_mut(pos) {
+                        *slot += 1;
+                    }
+                }
+            }
+
+            self.repo_match_count = repo_match_count;
+            self.total_scope_count = total_scope_count;
+            self.auto_broadened_empty_repo = auto_broadened;
+            self.effective_all_repos = effective_all;
+            self.source_counts = source_counts;
+            self.hidden_children = hidden_children;
+
             let q = parsed
                 .text
                 .as_deref()
@@ -3493,6 +4056,7 @@ impl ResumePicker {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| include_children || !s.is_child)
+                    .filter(|(i, _)| effective_all || in_repo[*i])
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
                     .filter(|(_, s)| parsed.matches_filters(s))
                     .map(|(i, _)| i)
@@ -3509,26 +4073,34 @@ impl ResumePicker {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| include_children || !s.is_child)
+                    .filter(|(i, _)| effective_all || in_repo[*i])
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
                     .filter(|(_, s)| parsed.matches_filters(s))
-                    .filter_map(|(i, s)| self.match_score(&q, s).map(|score| (score, i)))
+                    .filter_map(|(i, s)| {
+                        self.match_score_with_children(&q, s, include_children)
+                            .map(|score| (score, i))
+                    })
                     .collect();
                 // Stable sort keeps newest-first order inside each score band.
                 scored.sort_by_key(|a| (all[a.1].is_child, std::cmp::Reverse(a.0)));
                 self.cached_indices = scored.into_iter().map(|(_, i)| i).collect();
             }
-            self.cached_key = Some((
-                index_version,
-                self.source_filter,
-                self.query.clone(),
-                self.deep_version,
-                self.show_children,
-            ));
+            self.cached_key = Some(desired_key);
             if self.selected >= self.cached_indices.len() {
                 self.selected = self.cached_indices.len().saturating_sub(1);
             }
         }
         &self.cached_indices
+    }
+
+    fn toggle_scope(&mut self) {
+        self.scope = match self.scope {
+            ResumeScope::ThisRepo => ResumeScope::AllRepos,
+            ResumeScope::AllRepos => ResumeScope::ThisRepo,
+        };
+        self.scope_explicit = true;
+        self.selected = 0;
+        self.cached_key = None;
     }
 
     fn insert_char(&mut self, c: char) {
@@ -3635,6 +4207,15 @@ impl ResumePicker {
             None => Some(0),
             Some(i) if i + 1 < RESUME_SOURCES.len() => Some(i + 1),
             Some(_) => None,
+        };
+        self.selected = 0;
+    }
+
+    fn cycle_source_filter_prev(&mut self) {
+        self.source_filter = match self.source_filter {
+            None => Some(RESUME_SOURCES.len().saturating_sub(1)),
+            Some(0) => None,
+            Some(i) => Some(i - 1),
         };
         self.selected = 0;
     }
@@ -4799,9 +5380,11 @@ struct UiHitMap {
     slash_cmds: Vec<String>,
     modal_rect: Option<Rect>,
     modal_search_inner: Option<Rect>,
+    modal_scope_pill: Option<Rect>,
     modal_filter_pills: Vec<(Rect, Option<usize>)>,
     modal_list_area: Option<Rect>,
     modal_scroll_offset: usize,
+    modal_row_height: u16,
     auth_action_buttons: Vec<(Rect, AuthAction)>,
     team_action_buttons: Vec<(Rect, TeamAction)>,
     orchestrator_strip_slots: Vec<(Rect, Option<TeamSlot>)>,
@@ -4881,7 +5464,6 @@ fn append_prompt_history_to(path: &std::path::Path, entry: &str) {
 struct MetaRefreshResult {
     gen: u64,
     profiles: Vec<RoleProfile>,
-    max_fuel: Option<u64>,
     profile_freehand: Option<FreehandMode>,
     adapter_tier: Option<AdapterTier>,
     mark: Option<MarkState>,
@@ -5057,8 +5639,6 @@ struct TuiState {
     toast_seen: Option<(String, Instant)>,
     /// First Ctrl+C with a non-empty draft warns instead of discarding it.
     quit_armed: bool,
-    fuel: u64,
-    max_fuel: u64,
     model: String,
     model_tier: ModelTier,
     /// True while the model came from automatic resolution (harness/profile
@@ -5188,10 +5768,6 @@ struct TuiState {
     busy_since: Option<Instant>,
     started_at: Instant,
     worker_rx: Option<Receiver<WorkerMsg>>,
-    /// Role active when the currently running worker turn was dispatched, so
-    /// streaming/final fuel updates from an old role never poison a newly
-    /// switched role's fuel ceiling.
-    in_flight_turn_role: Option<String>,
     /// Plan execution thread. Kept until its completion message arrives so a
     /// cancelled plan cannot be replaced by a concurrent new plan.
     plan_thread: Option<std::thread::JoinHandle<()>>,
@@ -5521,7 +6097,11 @@ impl TuiState {
             .unwrap_or(0)
             + 1;
         let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
-        let session_index = SessionIndex::start(&state_dir, &host);
+        let session_index = if cfg!(test) {
+            SessionIndex::idle_empty()
+        } else {
+            SessionIndex::start(&state_dir, &host)
+        };
         let model_catalog = ModelCatalog::start(&app.dir, spec.name);
         let cached_profiles = engine.profiles().to_vec();
         let profile_freehand = profile
@@ -5665,8 +6245,6 @@ impl TuiState {
             role_toast: None,
             toast_seen: None,
             quit_armed: false,
-            fuel: profile.max_fuel,
-            max_fuel: profile.max_fuel,
             model,
             model_tier,
             model_auto,
@@ -5758,7 +6336,6 @@ impl TuiState {
             busy_since: None,
             started_at: Instant::now(),
             worker_rx: None,
-            in_flight_turn_role: None,
             plan_thread: None,
             plan_cancel_requested: false,
             decisions: Default::default(),
@@ -5952,8 +6529,6 @@ impl TuiState {
             .unwrap_or(0);
         let next = &profiles[(cur_idx + 1) % profiles.len()];
         self.role = next.role.clone();
-        self.max_fuel = next.max_fuel;
-        self.fuel = next.max_fuel;
         self.profile_freehand = next
             .policy_axes()
             .map(|a| a.freehand)
@@ -5990,10 +6565,9 @@ impl TuiState {
             self.role_toast = None;
         } else {
             self.role_toast = Some(format!(
-                "{} · {}  [tools: {tools} · fuel {}{bar}]",
+                "{} · {}  [tools: {tools}{bar}]",
                 self.role,
                 role_description(&self.role),
-                self.max_fuel
             ));
         }
     }
@@ -6109,11 +6683,9 @@ impl TuiState {
                 return;
             };
             let profiles = engine.profiles().to_vec();
-            let mut max_fuel = None;
             let mut profile_freehand = None;
             let mut snap = InspectorSnapshot::default();
             if let Ok(profile) = engine.profile(&role) {
-                max_fuel = Some(profile.max_fuel);
                 let axes = profile.policy_axes().ok();
                 profile_freehand = axes.as_ref().map(|a| a.freehand);
                 snap.axes = axes;
@@ -6166,7 +6738,6 @@ impl TuiState {
             let _ = tx.send(MetaRefreshResult {
                 gen,
                 profiles,
-                max_fuel,
                 profile_freehand,
                 adapter_tier,
                 mark,
@@ -6189,12 +6760,6 @@ impl TuiState {
             return false;
         };
         self.cached_profiles = res.profiles;
-        if let Some(max_fuel) = res.max_fuel {
-            self.max_fuel = max_fuel;
-            if self.fuel > self.max_fuel {
-                self.fuel = self.max_fuel;
-            }
-        }
         if let Some(fh) = res.profile_freehand {
             self.profile_freehand = fh;
         }
@@ -9290,7 +9855,7 @@ impl TuiState {
         // A turn that just finished must be on disk before discovery scans.
         flush_transcript_writes();
         self.session_index.refresh(&self.state_dir, &self.host);
-        self.resume_picker = Some(ResumePicker::open(query));
+        self.resume_picker = Some(ResumePicker::open_for_workspace(query, self.dir.clone()));
     }
 
     fn open_auth_modal(&mut self) {
@@ -9544,21 +10109,12 @@ impl TuiState {
             .cloned();
         if let Some(profile) = profile.as_ref() {
             self.role = profile.role.clone();
-            self.max_fuel = profile.max_fuel;
-            self.fuel = profile.max_fuel;
             self.profile_freehand = profile
                 .policy_axes()
                 .map(|a| a.freehand)
                 .unwrap_or(FreehandMode::Off);
         } else {
             self.role = "orchestrator".into();
-            let fallback_max = self
-                .open_engine()
-                .ok()
-                .and_then(|e| e.profile("orchestrator").ok().map(|p| p.max_fuel))
-                .unwrap_or(50);
-            self.max_fuel = fallback_max;
-            self.fuel = fallback_max;
         }
         if let Some(sup) = self.orchestrator_team.supervisor.clone() {
             self.apply_role_binding(&sup);
@@ -10177,16 +10733,9 @@ impl TuiState {
                     Ok(WorkerMsg::BuiltinEvent(ev)) => {
                         changed = true;
                         match ev {
-                            BuiltinEvent::TurnStarted {
-                                turn,
-                                remaining_fuel,
-                            } => {
-                                if self.in_flight_turn_role.as_deref() == Some(self.role.as_str()) {
-                                    self.fuel = remaining_fuel.min(self.max_fuel);
-                                }
+                            BuiltinEvent::TurnStarted { turn } => {
                                 self.live_phase_thought = false;
-                                self.live_status =
-                                    Some(format!("turn {turn} · fuel {remaining_fuel}"));
+                                self.live_status = Some(format!("turn {turn}"));
                             }
                             BuiltinEvent::ToolCall {
                                 tool, arguments, ..
@@ -10252,11 +10801,6 @@ impl TuiState {
                                     &mut self.turn_thought,
                                     &mut self.live_status,
                                 );
-                            }
-                            BuiltinEvent::Fuel { remaining_fuel, .. } => {
-                                if self.in_flight_turn_role.as_deref() == Some(self.role.as_str()) {
-                                    self.fuel = remaining_fuel.min(self.max_fuel);
-                                }
                             }
                             BuiltinEvent::Truncated {
                                 turn,
@@ -10553,7 +11097,6 @@ impl TuiState {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clear();
             self.worker_rx = None;
-            self.in_flight_turn_role = None;
             self.active_turn_is_review = false;
             self.busy_since = None;
             self.live_status = None;
@@ -10662,7 +11205,6 @@ impl TuiState {
                 },
             );
             self.worker_rx = None;
-            self.in_flight_turn_role = None;
             self.busy_since = None;
             self.live_status = None;
             self.approval_modal = None;
@@ -10687,19 +11229,11 @@ impl TuiState {
                 WorkerResult::Assistant {
                     acp_session_id,
                     harness,
-                    turn_role,
                     text,
                     tools,
                     footer,
-                    next_fuel,
                     usage,
                 } => {
-                    if let Some(f) = next_fuel {
-                        if turn_role.is_empty() || self.role == turn_role {
-                            self.fuel = f.min(self.max_fuel);
-                        }
-                    }
-                    self.fuel = self.fuel.min(self.max_fuel);
                     if !harness.starts_with("$ ") {
                         self.usage_ledger.record_turn(&harness, &self.model, usage);
                         self.harness_tax.record_turn_usage(&harness, usage);
@@ -10940,9 +11474,6 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
-                    if reason == RefusalReason::BudgetExhausted && self.fuel > self.max_fuel {
-                        self.fuel = self.max_fuel;
-                    }
                     diagnostics::record_error(
                         format!("refusal:{reason:?}"),
                         Some("tui"),
@@ -11030,7 +11561,6 @@ impl TuiState {
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.worker_rx = None;
-            self.in_flight_turn_role = None;
             let turn_was_review = std::mem::take(&mut self.active_turn_is_review);
             self.busy_since = None;
             self.live_status = None;
@@ -12336,7 +12866,6 @@ impl TuiState {
                 let _ = self.take_steers();
                 self.reset_cli_session();
                 self.reset_warm_acp();
-                self.fuel = self.max_fuel;
                 self.refresh_meta();
                 self.session_index.refresh(&self.state_dir, &self.host);
                 self.prewarm_acp();
@@ -12470,6 +12999,12 @@ impl TuiState {
                     );
                     return;
                 }
+                let _ = morpheus_runtime::record_morpheus_session_workspace(
+                    &self.state_dir,
+                    &self.host,
+                    &fork_tab,
+                    &self.dir,
+                );
 
                 self.branches.push(SavedBranch {
                     tab: self.tab.clone(),
@@ -13245,7 +13780,7 @@ impl TuiState {
                     self.push_system(
                         "goal mode active",
                         format!(
-                            "objective: {obj}\nBuilt-in turns will enforce the goal verification stop gate (bounded by fuel) until verified or `/goal off`."
+                            "objective: {obj}\nBuilt-in turns will enforce the goal verification stop gate until verified or `/goal off`."
                         ),
                         SystemTone::Accent,
                     );
@@ -13876,8 +14411,6 @@ impl TuiState {
                 {
                     Ok(profile) => {
                         self.role = profile.role.clone();
-                        self.fuel = profile.max_fuel;
-                        self.max_fuel = profile.max_fuel;
                         self.profile_freehand = profile
                             .policy_axes()
                             .map(|a| a.freehand)
@@ -14687,7 +15220,7 @@ impl TuiState {
                     self.push_system(
                         "status",
                         format!(
-                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\ntokens    {}\nfuel      {}/{}\nledger    {} · tab {}\ncards     {} · latest mark {}{}",
+                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\ntokens    {}\nledger    {} · tab {}\ncards     {} · latest mark {}{}",
                             self.dir.display(),
                             self.role,
                             theme::harness_display(&self.harness),
@@ -14695,40 +15228,11 @@ impl TuiState {
                             self.model,
                             theme::model_tier_label(self.model_tier),
                             tokens_str,
-                            self.fuel,
-                            self.max_fuel,
                             chain_str,
                             self.tab,
                             cards,
                             theme::mark_label(self.mark),
                             sim_line,
-                        ),
-                        SystemTone::Accent,
-                    );
-                }
-            }
-            "fuel" => {
-                if rest.first().copied() == Some("reset") {
-                    if let Ok(engine) = self.open_engine() {
-                        if let Ok(profile) = engine.profile(&self.role) {
-                            self.max_fuel = profile.max_fuel;
-                        }
-                    }
-                    self.fuel = self.max_fuel;
-                    self.push_system(
-                        "fuel reset",
-                        format!(
-                            "role {} · fuel {}/{}\nInteractive turns start from max_fuel; autonomous, /goal, and plan-repair loops hard-stop at 0.",
-                            self.role, self.fuel, self.max_fuel
-                        ),
-                        SystemTone::Success,
-                    );
-                } else {
-                    self.push_system(
-                        "fuel",
-                        format!(
-                            "role {} · fuel {}/{}\nInteractive turns start with the active role's max_fuel; autonomous, /goal, and plan-repair loops decrement until 0.\nRun `/fuel reset` to restore fuel now, or edit `.morpheus/profiles/{}.toml` to change `max_fuel`.",
-                            self.role, self.fuel, self.max_fuel, self.role
                         ),
                         SystemTone::Accent,
                     );
@@ -14742,11 +15246,10 @@ impl TuiState {
                         .map(|p| {
                             let active = if p.role == self.role { "●" } else { " " };
                             format!(
-                                "{active} {:<13} {}  [tools: {} · fuel {}{}]",
+                                "{active} {:<13} {}  [tools: {}{}]",
                                 p.role,
                                 role_description(&p.role),
                                 p.effective_toolset_names().join(","),
-                                p.max_fuel,
                                 if p.barricade { " · barricaded" } else { "" },
                             )
                         })
@@ -15399,7 +15902,6 @@ impl TuiState {
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
-        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
@@ -15487,12 +15989,10 @@ impl TuiState {
             }
             let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
                 harness: format!("$ {cmd_owned}"),
-                turn_role: String::new(),
                 acp_session_id: None,
                 text: body,
                 tools: Vec::new(),
                 footer,
-                next_fuel: None,
                 usage: None,
             })));
         });
@@ -15893,7 +16393,10 @@ impl TuiState {
         let state_dir = self.state_dir.clone();
         let host = self.host.clone();
         let tab = self.tab.clone();
+        let dir = self.dir.clone();
         let write = move || {
+            let _ =
+                morpheus_runtime::record_morpheus_session_workspace(&state_dir, &host, &tab, &dir);
             let _ = append_morpheus_transcript_message(
                 &state_dir,
                 &host,
@@ -16057,7 +16560,13 @@ impl TuiState {
         if messages.is_empty() {
             return Ok(false);
         }
-        seed_morpheus_transcript(&self.state_dir, &self.host, target_tab, &messages)
+        morpheus_runtime::seed_morpheus_transcript_with_workspace(
+            &self.state_dir,
+            &self.host,
+            target_tab,
+            &messages,
+            Some(&self.dir),
+        )
     }
 
     fn current_tab_resume_session(&self) -> ResumableSession {
@@ -16076,6 +16585,10 @@ impl TuiState {
             updated_unix_ms: 0,
             turns: 0,
             lineage: None,
+            workspace: Some(self.dir.display().to_string()),
+            opening_prompt: String::new(),
+            latest_prompt: String::new(),
+            verified_marks: 0,
         }
     }
 
@@ -16524,7 +17037,6 @@ impl TuiState {
         }));
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
-        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_status = Some(format!("{harness} · loading native ACP session…"));
         std::thread::spawn(move || {
@@ -17327,7 +17839,6 @@ impl TuiState {
             let _ = journal.update(|run| run.status = PlanRunStatus::Running);
         }
         self.worker_rx = Some(rx);
-        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         // Stay AwaitingPlan while executing: the next assistant reply we accept
         // is the synthesis turn, which flips to Synthesizing on PlanDone.
@@ -17790,7 +18301,6 @@ impl TuiState {
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
-        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
@@ -17823,9 +18333,6 @@ impl TuiState {
         } else {
             self.role.clone()
         };
-        if review_read_only {
-            self.in_flight_turn_role = Some("reviewer".to_string());
-        }
         let harness = self.harness.clone();
         let model = self.model.clone();
         let model_tier = self.model_tier;
@@ -17878,17 +18385,6 @@ impl TuiState {
             None
         };
         let dry_run = self.dry_run;
-        // Option A: match built-in `morpheus` (`builtin_loop.rs`) by scoping
-        // fuel per fresh operator-initiated prompt on interactive external CLIs,
-        // while autonomous/internal/plan-repair/synthesis/goal loops still
-        // decrement strictly within `max_fuel` and hard-stop cleanly at 0.
-        let fresh_operator_prompt =
-            !internal && matches!(self.plan_mode, PlanMode::Off | PlanMode::AwaitingPlan);
-        if fresh_operator_prompt && !is_builtin_harness(&self.harness) {
-            self.fuel = self.max_fuel;
-        }
-        self.fuel = self.fuel.min(self.max_fuel);
-        let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
         let warm_acp_gen = Arc::clone(&self.warm_acp_gen);
         let warm_codex = Arc::clone(&self.warm_codex);
@@ -17930,7 +18426,6 @@ impl TuiState {
                 advisor_enabled,
                 lsp_manager,
                 dry_run,
-                fuel,
                 dispatch_config,
                 &effective_prompt,
                 builtin_history,
@@ -18173,7 +18668,6 @@ fn execute_worker(
     advisor_enabled: bool,
     lsp_manager: Option<Arc<morpheus_runtime::LazyLspManager>>,
     dry_run: bool,
-    current_fuel: u64,
     dispatch: DispatchConfig,
     prompt: &str,
     builtin_history: Vec<Message>,
@@ -18304,7 +18798,6 @@ fn execute_worker(
     ctx.thinking_effort = thinking_level;
     ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
     ctx.input_prefix_tokens = ((prompt.len() as u64).saturating_add(3)) / 4;
-    ctx.remaining_fuel = current_fuel;
 
     let ws_mask = match workspace_mask(&profile.workspaces) {
         Ok(m) => m,
@@ -18336,8 +18829,7 @@ fn execute_worker(
 
     if spec.name == "morpheus" {
         if dry_run {
-            let mut preview_ctx = ctx.clone();
-            preview_ctx.remaining_fuel = grant.max_fuel;
+            let preview_ctx = ctx.clone();
             let mut preview_req =
                 BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
                     .with_read_only(review_read_only || permission == PermissionPosture::Reject)
@@ -18362,7 +18854,7 @@ fn execute_worker(
                     return WorkerResult::DryRun {
                         title: "dry-run · morpheus (built-in)".into(),
                         body: format!(
-                            "provider  {}\nmodel     {} ({})\nfreehand  {}\ntools     {} ({})\nimages    {}\nprefix    {} tokens · {} bytes\nfuel      {} -> {}",
+                            "provider  {}\nmodel     {} ({})\nfreehand  {}\ntools     {} ({})\nimages    {}\nprefix    {} tokens · {} bytes",
                             ctx.provider,
                             ctx.model,
                             theme::model_tier_label(ctx.tier),
@@ -18372,8 +18864,6 @@ fn execute_worker(
                             image_parts.len(),
                             preview.metrics.output_prefix_tokens,
                             preview.prefix_bytes,
-                            preview_ctx.remaining_fuel,
-                            preview.metrics.next_fuel,
                         ),
                     };
                 }
@@ -18533,8 +19023,8 @@ fn execute_worker(
                     None => format!("{eff_in} in"),
                 };
                 let footer = format!(
-                    "ok · {:.1}s · {} turns · {} · {} out · fuel {} · seq {}",
-                    elapsed, res.turns, in_label, res.total_output_tokens, res.remaining_fuel, seq,
+                    "ok · {:.1}s · {} turns · {} · {} out · seq {}",
+                    elapsed, res.turns, in_label, res.total_output_tokens, seq,
                 );
                 let final_text = if review_read_only {
                     format_tui_review_verdict(&res.final_text).unwrap_or_else(|| {
@@ -18548,12 +19038,10 @@ fn execute_worker(
                 };
                 return WorkerResult::Assistant {
                     harness: "morpheus".into(),
-                    turn_role: role.to_string(),
                     acp_session_id: None,
                     text: final_text,
                     tools: Vec::new(),
                     footer,
-                    next_fuel: Some(res.remaining_fuel),
                     usage: Some(TurnUsage {
                         tokens,
                         context_used: None,
@@ -18592,13 +19080,7 @@ fn execute_worker(
                 Ok(preview) => {
                     return WorkerResult::DryRun {
                         title: format!("dry-run · {}", spec.name),
-                        body: format!(
-                            "command   {} {}\nfuel      {} -> {}",
-                            preview.program,
-                            preview.args.join(" "),
-                            ctx.remaining_fuel,
-                            preview.metrics.next_fuel
-                        ),
+                        body: format!("command   {} {}", preview.program, preview.args.join(" "),),
                     };
                 }
                 Err(e) => return map_runtime_error(&engine, e),
@@ -18612,12 +19094,7 @@ fn execute_worker(
             Ok(shaped) => {
                 return WorkerResult::DryRun {
                     title: format!("dry-run · {} (wire_overlay)", spec.name),
-                    body: format!(
-                        "prefix    {} tokens\nfuel      {} -> {}",
-                        shaped.metrics.output_prefix_tokens,
-                        ctx.remaining_fuel,
-                        shaped.metrics.next_fuel
-                    ),
+                    body: format!("prefix    {} tokens", shaped.metrics.output_prefix_tokens),
                 };
             }
             Err(e) => return map_runtime_error(&engine, e),
@@ -18625,7 +19102,7 @@ fn execute_worker(
     }
 
     // Preflight external CLI binary availability before gating/recording on the
-    // ledger so a missing binary never decrements fuel or spams ledger errors.
+    // ledger so a missing binary never spams ledger errors.
     let required_program = if review_read_only {
         spec.cli.map(|cli| cli.program)
     } else if spec.name == "codex" {
@@ -18660,7 +19137,7 @@ fn execute_worker(
             tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
             request_sha256: morpheus_runtime::sha256_hex(&hash_buf),
         };
-        let metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
+        let _metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
             Ok(m) => m,
             Err(e) => return map_runtime_error(&engine, e),
         };
@@ -18781,9 +19258,8 @@ fn execute_worker(
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
                 let mut footer = format!(
-                    "ok · codex app-server ({warm_label}) · {:.1}s · fuel {} · seq {}",
+                    "ok · codex app-server ({warm_label}) · {:.1}s · seq {}",
                     started.elapsed().as_secs_f64(),
-                    metrics.next_fuel,
                     seq,
                 );
                 let accounting = input_accounting_for_harness(spec.name);
@@ -18798,7 +19274,6 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
-                    turn_role: role.to_string(),
                     acp_session_id: None,
                     text: if text.trim().is_empty() {
                         "(no output)".to_string()
@@ -18807,7 +19282,6 @@ fn execute_worker(
                     },
                     tools: Vec::new(),
                     footer,
-                    next_fuel: Some(metrics.next_fuel),
                     usage: recorded_usage,
                 };
             }
@@ -18840,7 +19314,7 @@ fn execute_worker(
             tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
             request_sha256: morpheus_runtime::sha256_hex(&hash_buf),
         };
-        let metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
+        let _metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
             Ok(m) => m,
             Err(e) => return map_runtime_error(&engine, e),
         };
@@ -19021,10 +19495,9 @@ fn execute_worker(
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
                 let mut footer = format!(
-                    "ok · {} · {:.1}s · fuel {} · seq {}",
+                    "ok · {} · {:.1}s · seq {}",
                     warm_label,
                     started.elapsed().as_secs_f64(),
-                    metrics.next_fuel,
                     seq,
                 );
                 let accounting = input_accounting_for_harness(spec.name);
@@ -19051,12 +19524,10 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
-                    turn_role: role.to_string(),
                     acp_session_id: Some(warm.session.session_id().to_owned()),
                     text: final_text,
                     tools: Vec::new(),
                     footer,
-                    next_fuel: Some(metrics.next_fuel),
                     usage: recorded_usage,
                 };
             }
@@ -19166,7 +19637,6 @@ fn execute_worker(
                 cli_turn_failed,
                 started.elapsed(),
                 stats.as_ref(),
-                res.metrics.next_fuel,
                 seq,
             );
             let recorded_usage = stats.as_ref().and_then(|s| {
@@ -19189,12 +19659,10 @@ fn execute_worker(
             });
             WorkerResult::Assistant {
                 harness: spec.name.to_string(),
-                turn_role: role.to_string(),
                 acp_session_id: None,
                 text,
                 tools: Vec::new(),
                 footer,
-                next_fuel: Some(res.metrics.next_fuel),
                 usage: recorded_usage,
             }
         }
@@ -19522,12 +19990,30 @@ pub fn run_with_onboard(
         }
         let picker_open = state.resume_picker.is_some();
         if let Some(picker) = state.resume_picker.as_mut() {
-            // Raw-text search runs on its own thread; keep polling it here so a
-            // late hit reaches the screen even when the picker is idle.
+            // FTS5 + raw-text search and conversation previews run on background
+            // threads; poll finished searches before `ensure_deep_search` so an
+            // empty in-repo scan broadens immediately without waiting an extra tick.
+            if picker.poll_deep_search() {
+                dirty = true;
+            }
             if !state.session_index.scanning {
-                picker.ensure_deep_search(&state.session_index.sessions);
+                picker.ensure_deep_search(
+                    &state.state_dir,
+                    &state.host,
+                    &state.dir,
+                    &state.session_index.sessions,
+                );
             }
             if picker.poll_deep_search() {
+                dirty = true;
+            }
+            if let Some(selected_session) = picker
+                .row_at(&state.session_index, picker.selected)
+                .cloned()
+            {
+                picker.ensure_preview_loaded(&selected_session);
+            }
+            if picker.poll_preview() {
                 dirty = true;
             }
         }
@@ -19537,6 +20023,7 @@ pub fn run_with_onboard(
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.stop_deep_search();
                 picker.deep_hits.clear();
+                picker.deep_snippets.clear();
                 picker.deep_version = picker.deep_version.wrapping_add(1);
                 dirty = true;
             }
@@ -20134,6 +20621,14 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                         return true;
                     }
                 }
+                if let Some(scope_rect) = state.hit_map.modal_scope_pill {
+                    if rect_contains(scope_rect, col, row) {
+                        if let Some(picker) = state.resume_picker.as_mut() {
+                            picker.toggle_scope();
+                        }
+                        return true;
+                    }
+                }
                 for (pill_rect, filter_idx) in state.hit_map.modal_filter_pills.clone() {
                     if rect_contains(pill_rect, col, row) {
                         if let Some(picker) = state.resume_picker.as_mut() {
@@ -20155,8 +20650,13 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 }
                 if let Some(list_rect) = state.hit_map.modal_list_area {
                     if rect_contains(list_rect, col, row) {
-                        let clicked_idx =
-                            state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
+                        let row_h = state.hit_map.modal_row_height.max(1) as usize;
+                        let max_visible = (list_rect.height as usize / row_h).max(1);
+                        let rel_row = (row - list_rect.y) as usize / row_h;
+                        if rel_row >= max_visible {
+                            return false;
+                        }
+                        let clicked_idx = state.hit_map.modal_scroll_offset + rel_row;
                         let (was_selected, chosen) = {
                             let Some(picker) = state.resume_picker.as_mut() else {
                                 return false;
@@ -22148,9 +22648,11 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         );
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_search_inner = hit.modal_search_inner;
+        state.hit_map.modal_scope_pill = hit.modal_scope_pill;
         state.hit_map.modal_filter_pills = hit.modal_filter_pills;
         state.hit_map.modal_list_area = hit.modal_list_area;
         state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
+        state.hit_map.modal_row_height = hit.modal_row_height;
     } else if state.team_modal.is_some() {
         draw_team_modal(frame, area, state, &p);
     } else if let Some(picker) = state.resume_picker.as_mut() {
@@ -22168,9 +22670,11 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         );
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_search_inner = hit.modal_search_inner;
+        state.hit_map.modal_scope_pill = hit.modal_scope_pill;
         state.hit_map.modal_filter_pills = hit.modal_filter_pills;
         state.hit_map.modal_list_area = hit.modal_list_area;
         state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
+        state.hit_map.modal_row_height = hit.modal_row_height;
     } else if let Some(tree) = &state.tree_modal {
         let mut hit = UiHitMap::default();
         draw_tree_modal(frame, area, tree, state, &p, &mut hit);
@@ -22994,10 +23498,6 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         ));
     }
     right_items.push((
-        format!("fuel {}/{}", state.fuel, state.max_fuel),
-        Style::default().fg(p.text_dim).bg(p.surface),
-    ));
-    right_items.push((
         format!("{mark_glyph} {}", theme::mark_label(state.mark)),
         Style::default().fg(mark_color).bg(p.surface),
     ));
@@ -23019,7 +23519,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         })
         .sum();
     if area.width >= HARNESS_TAX_STATUS_MIN_WIDTH {
-        // Insert before `ctx`/`tok`/`fuel`/`mark`/`theme` so right-aligned
+        // Insert before `ctx`/`tok`/`mark`/`theme` so right-aligned
         // suffixes stay anchored; step down through the pill's built-in compact
         // tiers when a long model name or badge narrows available gap.
         let tier_widths = [area.width, 132, 124, HARNESS_TAX_STATUS_MIN_WIDTH];
@@ -24726,6 +25226,7 @@ fn truncate_single_line(raw: &str, max_chars: usize) -> String {
 /// Fit one line into `max_chars` by keeping both ends. Session titles are
 /// stored as `first request … latest request`, so a head-only cut threw away
 /// the half that tells two sessions apart.
+#[cfg(test)]
 fn elide_middle(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -25449,11 +25950,6 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         ));
     }
     if let Some(g) = snap.grant {
-        lines.push(kv_line(
-            "fuel cap",
-            &format!("{}/{}", state.fuel, g.max_fuel),
-            p,
-        ));
         lines.push(kv_line("epoch", &g.policy_epoch.to_string(), p));
     }
     lines.push(kv_line(
@@ -26231,7 +26727,6 @@ fn format_footer(
     structured_error: bool,
     elapsed: Duration,
     stats: Option<&RunStats>,
-    next_fuel: u64,
     seq: u64,
 ) -> String {
     let status = match exit_code {
@@ -26258,7 +26753,6 @@ fn format_footer(
             parts.push(format!("{out} out"));
         }
     }
-    parts.push(format!("fuel {next_fuel}"));
     parts.push(format!("seq {seq}"));
     parts.join(" · ")
 }
@@ -26713,7 +27207,6 @@ fn refusal_code(reason: RefusalReason) -> &'static str {
         RefusalReason::UnboundReceipt => "unbound_receipt",
         RefusalReason::StalePolicy => "stale_policy",
         RefusalReason::UnknownHarness => "unknown_harness",
-        RefusalReason::BudgetExhausted => "budget_exhausted",
         RefusalReason::UnsupportedAdapterAxis => "unsupported_adapter_axis",
         RefusalReason::MalformedBarricadeArtifact => "malformed_barricade_artifact",
     }
@@ -31401,6 +31894,12 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
                 }
                 return;
             }
+            KeyCode::Char('r') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.toggle_scope();
+                }
+                return;
+            }
             KeyCode::Char('t') => {
                 if let Some(picker) = state.resume_picker.as_mut() {
                     picker.toggle_children();
@@ -31418,6 +31917,11 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Tab => {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.cycle_source_filter();
+            }
+        }
+        KeyCode::BackTab => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.cycle_source_filter_prev();
             }
         }
         KeyCode::Left => {
@@ -31458,6 +31962,40 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
                 }
             }
         }
+        KeyCode::PageUp => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                let page_step = state
+                    .hit_map
+                    .modal_list_area
+                    .map(|r| {
+                        let rh = state.hit_map.modal_row_height.max(1);
+                        (r.height / rh).max(1) as usize
+                    })
+                    .unwrap_or(8);
+                picker.selected = picker.selected.saturating_sub(page_step);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                let len = picker
+                    .filtered_indices_cached(
+                        &state.session_index.sessions,
+                        state.session_index.version,
+                    )
+                    .len();
+                let page_step = state
+                    .hit_map
+                    .modal_list_area
+                    .map(|r| {
+                        let rh = state.hit_map.modal_row_height.max(1);
+                        (r.height / rh).max(1) as usize
+                    })
+                    .unwrap_or(8);
+                if len > 0 {
+                    picker.selected = (picker.selected + page_step).min(len - 1);
+                }
+            }
+        }
         KeyCode::Backspace => {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.backspace();
@@ -31486,291 +32024,6 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         _ => {}
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_resume_picker(
-    frame: &mut Frame,
-    area: Rect,
-    picker: &mut ResumePicker,
-    index: &SessionIndex,
-    current_tab: &str,
-    spin_tick: usize,
-    p: &TuiPalette,
-    hit: &mut UiHitMap,
-) {
-    let modal_w = area.width.saturating_sub(8).clamp(46, 94).min(area.width);
-    let modal_h = area.height.saturating_sub(6).clamp(10, 22).min(area.height);
-    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
-    let modal = Rect {
-        x,
-        y,
-        width: modal_w,
-        height: modal_h,
-    };
-    hit.modal_rect = Some(modal);
-
-    frame.render_widget(Clear, modal);
-    frame.render_widget(
-        Block::default().style(Style::default().bg(p.surface)),
-        modal,
-    );
-
-    let inner = Rect {
-        x: modal.x + 2,
-        y: modal.y + 1,
-        width: modal.width.saturating_sub(4),
-        height: modal.height.saturating_sub(2),
-    };
-    if inner.width == 0 || inner.height < 4 {
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(inner);
-
-    picker.filtered_indices_cached(&index.sessions, index.version);
-    let hidden_children = if picker.children_visible {
-        0
-    } else {
-        index
-            .sessions
-            .iter()
-            .filter(|session| session.is_child)
-            .count()
-    };
-    let count_badge = if index.scanning {
-        format!("({} · scanning…)", index.sessions.len())
-    } else if picker.deep_incomplete {
-        format!("({} · partial search)", index.sessions.len())
-    } else if hidden_children > 0 {
-        format!("({} · {hidden_children} sub hidden)", index.sessions.len())
-    } else {
-        format!("({})", index.sessions.len())
-    };
-    let title_str = "◆ resume ";
-    let badge_str = format!("{count_badge}  ");
-    let all_str = if picker.source_filter.is_none() {
-        " ALL "
-    } else {
-        " all "
-    };
-    let mut pill_x = chunks[0]
-        .x
-        .saturating_add(str_display_width(title_str) as u16)
-        .saturating_add(str_display_width(&badge_str) as u16);
-    let all_w = str_display_width(all_str) as u16;
-    hit.modal_filter_pills.push((
-        Rect {
-            x: pill_x,
-            y: chunks[0].y,
-            width: all_w,
-            height: 1,
-        },
-        None,
-    ));
-    pill_x = pill_x.saturating_add(all_w);
-
-    let mut header_spans = vec![
-        Span::styled(
-            title_str,
-            Style::default()
-                .fg(p.accent)
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(badge_str, Style::default().fg(p.muted).bg(p.surface)),
-        Span::styled(
-            all_str,
-            if picker.source_filter.is_none() {
-                Style::default()
-                    .fg(p.bg)
-                    .bg(p.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(p.muted).bg(p.surface)
-            },
-        ),
-    ];
-    for (idx, (_, label)) in RESUME_SOURCES.iter().enumerate() {
-        let active = picker.source_filter == Some(idx);
-        let pill_text = format!(" {label} ");
-        pill_x = pill_x.saturating_add(1);
-        let pw = str_display_width(&pill_text) as u16;
-        hit.modal_filter_pills.push((
-            Rect {
-                x: pill_x,
-                y: chunks[0].y,
-                width: pw,
-                height: 1,
-            },
-            Some(idx),
-        ));
-        pill_x = pill_x.saturating_add(pw);
-        header_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
-        header_spans.push(Span::styled(
-            pill_text,
-            if active {
-                Style::default()
-                    .fg(p.bg)
-                    .bg(p.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(p.text_dim).bg(p.surface)
-            },
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
-
-    hit.modal_search_inner = Some(chunks[1]);
-    let search_line = Line::from(vec![
-        Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-        if picker.query.is_empty() {
-            Span::styled(
-                "type to fuzzy-find (e.g. pi/, auth, nix) · Tab/click filters harness",
-                Style::default().fg(p.muted).bg(p.surface_alt),
-            )
-        } else {
-            Span::styled(
-                picker.query.clone(),
-                Style::default().fg(p.text).bg(p.surface_alt),
-            )
-        },
-    ]);
-    frame.render_widget(
-        Paragraph::new(search_line).style(Style::default().bg(p.surface_alt)),
-        chunks[1],
-    );
-
-    let selected = picker.selected;
-    let max_rows = chunks[3].height as usize;
-    let scroll_offset = if selected >= max_rows {
-        selected + 1 - max_rows
-    } else {
-        0
-    };
-    hit.modal_list_area = Some(chunks[3]);
-    hit.modal_scroll_offset = scroll_offset;
-
-    let deep_running = picker.deep_search_running();
-    let item_indices = &picker.cached_indices;
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    if item_indices.is_empty() && index.scanning {
-        let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
-        rows.push(Line::from(Span::styled(
-            format!("  {spin} scanning Morpheus tabs & foreign sessions..."),
-            Style::default().fg(p.accent).bg(p.surface),
-        )));
-    } else if item_indices.is_empty() && deep_running {
-        let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
-        rows.push(Line::from(Span::styled(
-            format!("  {spin} reading conversation contents..."),
-            Style::default().fg(p.accent).bg(p.surface),
-        )));
-    } else if item_indices.is_empty() {
-        rows.push(Line::from(Span::styled(
-            "  no matching sessions found",
-            Style::default().fg(p.muted).bg(p.surface),
-        )));
-    } else {
-        for (rel_idx, &sess_idx) in item_indices
-            .iter()
-            .skip(scroll_offset)
-            .take(max_rows)
-            .enumerate()
-        {
-            let Some(item) = index.sessions.get(sess_idx) else {
-                continue;
-            };
-            let abs_idx = scroll_offset + rel_idx;
-            let is_sel = abs_idx == selected;
-            let is_cur = item.source == SessionSource::MorpheusTab && item.id == current_tab;
-            let row_bg = if is_sel { p.surface_alt } else { p.surface };
-            let prefix = if is_sel {
-                "▸ "
-            } else if is_cur {
-                "● "
-            } else {
-                "  "
-            };
-            let source_color = if item.is_child {
-                p.muted
-            } else {
-                match item.source {
-                    SessionSource::MorpheusTab => p.accent,
-                    SessionSource::Agy => p.accent,
-                    SessionSource::Claude => p.warning,
-                    SessionSource::Pi | SessionSource::Omp => p.success,
-                    SessionSource::Codex => p.accent_alt,
-                    SessionSource::Reasonix => p.code_fg,
-                    SessionSource::Qwen => p.code_fg,
-                }
-            };
-            let label = if item.is_child {
-                format!("[sub] {}", item.full_label())
-            } else {
-                item.full_label()
-            };
-            let short_label = if label.chars().count() > 28 {
-                let mut s: String = label.chars().take(27).collect();
-                s.push('…');
-                s
-            } else {
-                label
-            };
-            let title_budget = (inner.width as usize).saturating_sub(36);
-            let mut title_clean = item.title.replace(['\n', '\r'], " ");
-            if let Some(lineage) = item.lineage.as_deref() {
-                title_clean = format!("{} · {title_clean}", commands::lineage_label(lineage));
-            }
-            let short_title = elide_middle(&title_clean, title_budget);
-            rows.push(Line::from(vec![
-                Span::styled(
-                    prefix,
-                    Style::default()
-                        .fg(if is_sel || is_cur { p.accent } else { p.muted })
-                        .bg(row_bg),
-                ),
-                Span::styled(
-                    format!("{:<29}", short_label),
-                    Style::default()
-                        .fg(source_color)
-                        .bg(row_bg)
-                        .add_modifier(if is_sel {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-                Span::styled(
-                    format!(" {}", short_title),
-                    Style::default()
-                        .fg(if is_sel {
-                            p.text
-                        } else if item.is_child {
-                            p.muted
-                        } else {
-                            p.text_dim
-                        })
-                        .bg(row_bg),
-                ),
-            ]));
-        }
-    }
-    frame.render_widget(Paragraph::new(rows), chunks[3]);
-
-    let safe_cursor = picker.cursor.min(picker.query.len());
-    let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
-    let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
-    set_cursor_in_bounds(frame, chunks[1], cx, chunks[1].y);
 }
 
 fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {

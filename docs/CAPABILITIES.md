@@ -26,7 +26,7 @@ CLI = official headless CLI.
 | Mid-turn steering | N (mailbox at tool boundary) | E (cancel + resend) | E (interrupt + `--resume` with explicit receipts) | E (`turn/interrupt`; CLI kill+resume with explicit receipts) | E (interrupt + `--session-id` with receipts) | E (interrupt + `--session` with receipts) | E (`session/cancel` + resend) | E/U |
 | Native commands | E (project commands) | P (ACP `available_commands_update`) | P (discovered, passthrough) | U | P | P | N (`available_commands_update`) | P |
 | Permissions | N (verified core gate) | N (permission-mode / ACP) | N (plan mode / allowlist / flags) | N (sandbox + approvals; app-server cards) | P (harness default; no Morpheus flag) | P (`--auto` only) | N (`session/request_permission`) | P (manifest overrides) |
-| Context accounting | N (fuel + token counts) | P (final usage, where reported) | P (result usage) | N (`turn` usage; app-server `tokenUsage`) | P | P | P (`usage_update` mostly dropped) | P |
+| Context accounting | N (token counts + prefix shaping) | P (final usage, where reported) | P (result usage) | N (`turn` usage; app-server `tokenUsage`) | P | P | P (`usage_update` mostly dropped) | P |
 | Images | N (built-in loop) | P (`--add-dir` + path ref; ACP `image` when advertised) | N (`--input-format stream-json` multimodal + `--add-dir`) | N (`--image <path>` on `exec` & `exec resume`) | N (`@<path>` file attachment) | N (`--file <path>`) | N when `promptCapabilities.image` is advertised | P (materialized path ref) |
 | Skills | N (discovery + tools) | E (discovery + prompt block) | E | E | E | E | E | E |
 | MCP | N (built-in MCP tools) | P (own config; ACP `mcpServers` where used) | P (config discovery; harness owns the session) | P | P | P | P (`session/new` `mcpServers`) | P |

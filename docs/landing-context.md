@@ -320,8 +320,7 @@ Expressible as Verus obligations:
 | tier gate | `freehand == On and tier == Lower => Refused(BelowTierCrossover)` |
 | elision safety | `elide(r) allowed => exists live bound handle for r` |
 | monotone shrink | `prefix_tokens(shaped) <= prefix_tokens(input)` |
-| closed refusals | `reason in {7 names}` and every refusal is a row |
-| termination | each shaped request consumes fuel; loop terminates |
+| closed refusals | `reason in {8 names}` and every refusal is a row |
 
 Not verifiable, and must not be claimed: the proxy/spawn shell, the spec's intent,
 any Python, "a model judging a model is not a mark" (policy prose, not a theorem),

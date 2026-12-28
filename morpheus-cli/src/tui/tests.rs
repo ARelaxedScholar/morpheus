@@ -2962,6 +2962,10 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
         updated_unix_ms: 0,
         turns: 1,
         lineage: None,
+        workspace: None,
+        opening_prompt: String::new(),
+        latest_prompt: String::new(),
+        verified_marks: 0,
     };
     let mut sessions = vec![row(&matching, "a"), row(&other, "b")];
     sessions[0].is_child = true;
@@ -2978,7 +2982,7 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
         "the body is not parsed into the row"
     );
 
-    picker.ensure_deep_search(&sessions);
+    picker.ensure_deep_search(&dir, "test", &dir, &sessions);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && picker.deep_hits.is_empty() {
         picker.poll_deep_search();
@@ -3001,10 +3005,10 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
         "Enter in the same input batch must never reuse old body hits"
     );
     picker.query = "harness:pi kswapd".into();
-    picker.ensure_deep_search(&sessions);
+    picker.ensure_deep_search(&dir, "test", &dir, &sessions);
     assert!(picker.filtered_indices_cached(&sessions, 0).is_empty());
     picker.query = "harness:claude kswapd".into();
-    picker.ensure_deep_search(&sessions);
+    picker.ensure_deep_search(&dir, "test", &dir, &sessions);
     let deadline = Instant::now() + Duration::from_secs(5);
     while picker.deep_search_running() && Instant::now() < deadline {
         picker.poll_deep_search();
@@ -3140,12 +3144,10 @@ fn drive_assistant_reply(state: &mut TuiState, text: &str) {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "codex".into(),
         text: text.into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: None,
     })))
     .unwrap();
@@ -4791,6 +4793,10 @@ fn native_acp_reload_boundary_still_arms_sealed_handoff() {
         updated_unix_ms: 0,
         turns: 2,
         lineage: None,
+        workspace: None,
+        opening_prompt: String::new(),
+        latest_prompt: String::new(),
+        verified_marks: 0,
     };
     let engine = state.open_engine().unwrap();
     let packet = resume_foreign_session(&engine, &session, &state.harness).unwrap();
@@ -5355,12 +5361,10 @@ fn usage_and_handoff_commands_report_exact_accounting_and_transparency() {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "claude".into(),
         text: "checked accounting".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: Some(TurnUsage {
             tokens: TokenTotals {
                 input_tokens: 200,
@@ -5441,12 +5445,10 @@ fn usage_and_handoff_commands_report_exact_accounting_and_transparency() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "codex".into(),
         text: "continued on codex".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: Some(TurnUsage {
             tokens: TokenTotals {
                 input_tokens: 2_000,
@@ -5530,12 +5532,10 @@ fn inv_ua_6_and_hr_5_session_isolation_abandoned_switches_and_failed_delivery() 
     tx_fail
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "gemini".into(),
             text: "error".into(),
             tools: Vec::new(),
-            footer: "exit 1 · 0.2s · fuel 50 · seq 1".into(),
-            next_fuel: None,
+            footer: "exit 1 · 0.2s · seq 1".into(),
             usage: None,
         })))
         .unwrap();
@@ -5556,12 +5556,10 @@ fn inv_ua_6_and_hr_5_session_isolation_abandoned_switches_and_failed_delivery() 
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "gemini".into(),
             text: "done".into(),
             tools: Vec::new(),
-            footer: "ok · 0.5s · fuel 49 · seq 2".into(),
-            next_fuel: None,
+            footer: "ok · 0.5s · seq 2".into(),
             usage: Some(TurnUsage {
                 tokens: TokenTotals {
                     input_tokens: 1_000,
@@ -5807,12 +5805,10 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     tx.send(WorkerMsg::Usage(step2)).unwrap();
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 1".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: turn1_acc.finish(
             Some(&mut prev_thread_total),
             input_accounting_for_harness("codex"),
@@ -5843,12 +5839,10 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 2 dup".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: turn2_acc.finish(
             Some(&mut prev_thread_total),
             input_accounting_for_harness("codex"),
@@ -5884,12 +5878,10 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx3);
     tx3.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 3 reset".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: turn3_acc.finish(
             Some(&mut prev_thread_total),
             input_accounting_for_harness("codex"),
@@ -5927,12 +5919,10 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx4);
     tx4.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "reasonix".into(),
         text: "acp multi-step".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: acp_acc.finish(None, input_accounting_for_harness("reasonix")),
     })))
     .unwrap();
@@ -5992,12 +5982,10 @@ fn inv_ua_6_model_attribution_abandoned_switches_and_tab_scope_isolation() {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "gemini".into(),
         text: "delivered".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: Some(TurnUsage {
             tokens: TokenTotals {
                 input_tokens: 500,
@@ -6078,6 +6066,10 @@ fn inv_ua_6_model_attribution_abandoned_switches_and_tab_scope_isolation() {
         updated_unix_ms: 0,
         turns: 0,
         lineage: None,
+        workspace: None,
+        opening_prompt: String::new(),
+        latest_prompt: String::new(),
+        verified_marks: 0,
     };
     state.apply_resume_session(session);
     assert!(
@@ -6129,12 +6121,10 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_term
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "codex".into(),
             text: "killed".into(),
             tools: Vec::new(),
             footer: "terminated by signal".into(),
-            next_fuel: None,
             usage: None,
         })))
         .unwrap();
@@ -6152,12 +6142,10 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_sh
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "$ ls".into(),
             text: "README.md".into(),
             tools: Vec::new(),
             footer: "ok".into(),
-            next_fuel: None,
             usage: None,
         })))
         .unwrap();
@@ -6184,12 +6172,10 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "codex".into(),
             text: "ok".into(),
             tools: Vec::new(),
             footer: "ok".into(),
-            next_fuel: None,
             usage: None,
         })))
         .unwrap();
@@ -6204,8 +6190,8 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     state.worker_rx = Some(rx_ref);
     tx_ref
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Refused {
-            reason: morpheus_core::RefusalReason::BudgetExhausted,
-            detail: "fuel exhausted".into(),
+            reason: morpheus_core::RefusalReason::StalePolicy,
+            detail: "stale epoch".into(),
             ledger: None,
         })))
         .unwrap();
@@ -6304,12 +6290,10 @@ fn inv_ua_6_quota_failover_after_undelivered_switch_reattributes_to_target_c_nor
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "morpheus".into(),
             text: "fixed".into(),
             tools: Vec::new(),
-            footer: "ok · 0.3s · fuel 49 · seq 1".into(),
-            next_fuel: None,
+            footer: "ok · 0.3s · seq 1".into(),
             usage: Some(TurnUsage {
                 tokens: TokenTotals {
                     input_tokens: 500,
@@ -6388,12 +6372,10 @@ fn inv_ua_6_quota_failover_after_undelivered_switch_reattributes_to_target_c_nor
     naked_state.worker_rx = Some(rx_n);
     tx_n.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "done".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: Some(TurnUsage {
             tokens: TokenTotals {
                 input_tokens: 300,
@@ -6486,9 +6468,7 @@ fn inv_ua_1_draw_top_bar_renders_ctx_and_tok_spans_with_exact_alignment() {
         MarkState::VerificationFailed => "✗",
     };
     let expected_right = format!(
-        "ctx 19.0k/128.0k · 1.2k tok · fuel {}/{} · {mark_glyph} {} · {} ",
-        state.fuel,
-        state.max_fuel,
+        "ctx 19.0k/128.0k · 1.2k tok · {mark_glyph} {} · {} ",
         theme::mark_label(state.mark),
         p.name,
     );
@@ -6535,12 +6515,10 @@ fn inv_hr_5_compact_turn_failure_preserves_prior_delivered_switch_handoff() {
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "codex".into(),
             text: "codex reply".into(),
             tools: Vec::new(),
             footer: "ok".into(),
-            next_fuel: None,
             usage: None,
         })))
         .unwrap();
@@ -6636,12 +6614,10 @@ fn inv_ua_6_apply_role_binding_updates_undelivered_handoff_target_model_on_same_
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
-            turn_role: String::new(),
             harness: "claude".into(),
             text: "looks good".into(),
             tools: Vec::new(),
             footer: "ok".into(),
-            next_fuel: None,
             usage: Some(TurnUsage {
                 tokens: TokenTotals {
                     input_tokens: 800,
@@ -7364,6 +7340,10 @@ fn foreign_resume_then_rename_seeds_full_history_without_clobbering_prior_tab() 
         updated_unix_ms: 0,
         turns: 2,
         lineage: None,
+        workspace: None,
+        opening_prompt: String::new(),
+        latest_prompt: String::new(),
+        verified_marks: 0,
     };
 
     let mut state = rename_test_state(&repo, &state_dir, "main", "claude");
@@ -8370,7 +8350,6 @@ fn builtin_multiturn_thinking_tool_call_turn_started_advances_live_steps() {
     .unwrap();
     tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::TurnStarted {
         turn: 2,
-        remaining_fuel: 95,
     }))
     .unwrap();
     assert!(state.poll_worker());
@@ -10715,12 +10694,10 @@ fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
     state.worker_rx = Some(rx1);
     tx1.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "Turn 1 finished auth_token fix".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: None,
     })))
     .unwrap();
@@ -10756,12 +10733,10 @@ fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "Turn 2 verified tests".into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: None,
         usage: None,
     })))
     .unwrap();
@@ -10992,167 +10967,12 @@ fn bug_7a_draw_handles_tiny_terminal_sizes_without_panicking() {
 }
 
 #[test]
-fn role_switch_while_busy_never_poisons_fuel_from_stale_worker_or_streaming_events() {
-    let dir = std::env::temp_dir().join(format!("morpheus-fuel-race-{}", new_req_id()));
+fn evolve_slash_command_works_cleanly_and_fuel_command_is_removed() {
+    let dir = std::env::temp_dir().join(format!("morpheus-evolve-slash-{}", new_req_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (_app, _engine, mut state) = plan_test_state(&dir);
 
-    // Start on `free` (max_fuel = 500) with an in-flight worker turn.
-    state.role = "free".into();
-    state.max_fuel = 500;
-    state.fuel = 499;
-    let (tx, rx) = mpsc::channel();
-    state.worker_rx = Some(rx);
-    state.in_flight_turn_role = Some("free".into());
-
-    // Switch role to `orchestrator` (max_fuel = 50) while the `free` turn is still busy.
-    state.cycle_role();
-    assert_eq!(state.role, "orchestrator");
-    assert_eq!(state.max_fuel, 50);
-    assert_eq!(state.fuel, 50);
-
-    // Stale streaming BuiltinEvent fuel updates from `free` must not overwrite `orchestrator`.
-    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::TurnStarted {
-        turn: 1,
-        remaining_fuel: 499,
-    }))
-    .unwrap();
-    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::Fuel {
-        turn: 1,
-        remaining_fuel: 498,
-    }))
-    .unwrap();
-    // Stale Assistant completion carrying `next_fuel: Some(498)` from `free` must not poison `orchestrator`.
-    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
-        acp_session_id: None,
-        harness: "agy".into(),
-        turn_role: "free".into(),
-        text: "finished long turn".into(),
-        tools: Vec::new(),
-        footer: "ok · warm · 4349.9s · fuel 498 · seq 4".into(),
-        next_fuel: Some(498),
-        usage: None,
-    })))
-    .unwrap();
-    state.poll_worker();
-
-    assert_eq!(state.role, "orchestrator");
-    assert_eq!(state.max_fuel, 50);
-    assert_eq!(
-        state.fuel, 50,
-        "stale next_fuel=498 from `free` must never overwrite `orchestrator` fuel=50"
-    );
-    assert!(state.in_flight_turn_role.is_none());
-
-    // When role matches `turn_role`, valid next_fuel updates normally (and stays clamped <= max_fuel).
-    let (tx2, rx2) = mpsc::channel();
-    state.worker_rx = Some(rx2);
-    state.in_flight_turn_role = Some("orchestrator".into());
-    tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
-        acp_session_id: None,
-        harness: "agy".into(),
-        turn_role: "orchestrator".into(),
-        text: "follow-up ok".into(),
-        tools: Vec::new(),
-        footer: "ok · warm · 1.2s · fuel 49 · seq 6".into(),
-        next_fuel: Some(49),
-        usage: None,
-    })))
-    .unwrap();
-    state.poll_worker();
-    assert_eq!(state.fuel, 49);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn activate_orchestrator_role_fallback_and_refusal_clamp_fuel_within_ceiling() {
-    let dir = std::env::temp_dir().join(format!("morpheus-fuel-clamp-{}", new_req_id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_app, _engine, mut state) = plan_test_state(&dir);
-
-    // Fallback branch when cached_profiles is empty must still update max_fuel and fuel.
-    state.role = "free".into();
-    state.max_fuel = 500;
-    state.fuel = 498;
-    state.cached_profiles.clear();
-    state.activate_orchestrator_role();
-    assert_eq!(state.role, "orchestrator");
-    assert_eq!(state.max_fuel, 50);
-    assert_eq!(state.fuel, 50);
-
-    // Defensive clamp on BudgetExhausted refusal prevents permanent wedging if fuel > max_fuel.
-    state.fuel = 498;
-    let (tx, rx) = mpsc::channel();
-    state.worker_rx = Some(rx);
-    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Refused {
-        reason: morpheus_core::RefusalReason::BudgetExhausted,
-        detail: "BudgetExhausted while shaping ACP turn req_1 on agy (remaining_fuel=498, grant.max_fuel=50)".into(),
-        ledger: None,
-    })))
-    .unwrap();
-    state.poll_worker();
-    assert_eq!(state.fuel, 50);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn interactive_external_cli_fuel_resets_per_operator_prompt_while_internal_loops_decrement() {
-    let dir = std::env::temp_dir().join(format!("morpheus-fuel-scope-{}", new_req_id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_app, _engine, mut state) = plan_test_state(&dir);
-
-    state.role = "orchestrator".into();
-    state.harness = "agy".into();
-    state.max_fuel = 50;
-    state.fuel = 1;
-    state.dry_run = true;
-    state.plan_mode = PlanMode::Off;
-
-    // A fresh operator prompt (`internal = false`, `PlanMode::Off`) restores `self.fuel` to `self.max_fuel`.
-    state.dispatch_prompt_with_images_inner("hello".into(), "hello".into(), Vec::new(), false);
-    assert_eq!(state.fuel, 50);
-    state.worker_rx = None;
-    state.in_flight_turn_role = None;
-    state.busy_since = None;
-
-    // An internal / plan-repair continuation keeps the decremented fuel so bounded loops terminate at 0.
-    state.fuel = 3;
-    state.plan_mode = PlanMode::Repairing;
-    state.dispatch_prompt_with_images_inner("repair".into(), "repair".into(), Vec::new(), true);
-    assert_eq!(state.fuel, 3);
-    state.worker_rx = None;
-    state.in_flight_turn_role = None;
-    state.busy_since = None;
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn fuel_and_evolve_slash_commands_work_cleanly() {
-    let dir = std::env::temp_dir().join(format!("morpheus-fuel-slash-{}", new_req_id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_app, _engine, mut state) = plan_test_state(&dir);
-
-    assert!(SLASH_COMMANDS.iter().any(|(c, _)| *c == "/fuel"));
-
-    state.role = "orchestrator".into();
-    state.max_fuel = 50;
-    state.fuel = 7;
-
-    state.handle_slash("fuel");
-    let last_body = match state.entries.last() {
-        Some(EntryKind::System { body, .. }) => body.clone(),
-        other => panic!("expected System entry for /fuel, got {other:?}"),
-    };
-    assert!(
-        last_body.contains("7/50"),
-        "unexpected /fuel output: {last_body}"
-    );
-
-    state.handle_slash("fuel reset");
-    assert_eq!(state.fuel, 50);
+    assert!(!SLASH_COMMANDS.iter().any(|(c, _)| *c == "/fuel"));
 
     // `/evolve` must show CRSI CLI usage instead of erroring with `unknown /sim`.
     state.handle_slash("evolve --suite tasks.json");
@@ -11617,12 +11437,10 @@ fn compact_submitted_while_turn_in_flight_waits_for_assistant_entry_commit() {
     );
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
-        turn_role: "free".into(),
         harness: "morpheus".into(),
         text: verbose_reply,
         tools: Vec::new(),
         footer: "ok · 0.0s · 1 turns · seq 2".into(),
-        next_fuel: None,
         usage: None,
     })))
     .unwrap();
@@ -12367,11 +12185,9 @@ fn slash_review_isolated_from_orchestrator_plan_handoff_and_writable_failover() 
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
         harness: "codex".into(),
-        turn_role: "reviewer".into(),
         text: "```json\n{\"steps\": []}\n```".into(),
         tools: Vec::new(),
         footer: "codex · ok".into(),
-        next_fuel: Some(state.fuel),
         usage: None,
     })))
     .unwrap();
@@ -12936,11 +12752,9 @@ fn inv_tui_review_iso_001_excludes_review_from_history_and_renders_ranked_report
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
         harness: "morpheus".into(),
-        turn_role: "reviewer".into(),
         text: raw_verdict.into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: Some(state.fuel),
         usage: None,
     })))
     .unwrap();
@@ -13098,11 +12912,9 @@ fn inv_tui_review_iso_001_preserves_transcript_jsonl_and_failover_plan_inflight(
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
         harness: "morpheus".into(),
-        turn_role: "reviewer".into(),
         text: dirty_non_json.into(),
         tools: Vec::new(),
         footer: "ok".into(),
-        next_fuel: Some(state.fuel),
         usage: None,
     })))
     .unwrap();
@@ -13457,13 +13269,11 @@ fn clean_assistant_prose_discussing_429_and_quotas_never_triggers_failover_banne
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: Some("sess-agy-1".into()),
             harness: "agy".into(),
-            turn_role: "free".into(),
             text: "Mid-thread HTTP 429 failover handles rate_limit_error, RESOURCE_EXHAUSTED, \
                    5-hour and weekly limit walls, too many requests, and gateway timeout cleanly."
                 .into(),
             tools: Vec::new(),
-            footer: "ok · warm · 12.4s · fuel 499 · seq 2".into(),
-            next_fuel: Some(499),
+            footer: "ok · warm · 12.4s · seq 2".into(),
             usage: None,
         })))
         .unwrap();
@@ -13494,11 +13304,9 @@ fn clean_assistant_prose_discussing_429_and_quotas_never_triggers_failover_banne
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: Some("sess-agy-1".into()),
             harness: "agy".into(),
-            turn_role: "free".into(),
             text: "Status 429 Too Many Requests and quota exceeded handled.".into(),
             tools: Vec::new(),
-            footer: "ok · warm · 1.1s · fuel 498 · seq 4".into(),
-            next_fuel: Some(498),
+            footer: "ok · warm · 1.1s · seq 4".into(),
             usage: None,
         })))
         .unwrap();
@@ -13511,9 +13319,440 @@ fn clean_assistant_prose_discussing_429_and_quotas_never_triggers_failover_banne
 
     // 3) Structured exit-0 CLI error footer (`error · ...`) STILL triggers failover detection.
     assert_eq!(
-        format_footer(Some(0), true, Duration::from_millis(300), None, 497, 6),
-        "error · 0.3s · fuel 497 · seq 6"
+        format_footer(Some(0), true, Duration::from_millis(300), None, 6),
+        "error · 0.3s · seq 6"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn morpheus_transcript_records_workspace_and_current_tab_session_has_workspace() {
+    let dir = std::env::temp_dir().join(format!("morpheus-ws-meta-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, state) = plan_test_state(&dir);
+
+    let cur = state.current_tab_resume_session();
+    assert_eq!(
+        cur.workspace.as_deref(),
+        Some(dir.display().to_string().as_str())
+    );
+
+    state.record_visual_transcript(
+        PreviewRole::User,
+        None,
+        None,
+        "Hello workspace attribution".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    flush_transcript_writes();
+
+    let transcript_path = state
+        .state_dir
+        .join("transcripts")
+        .join(format!("{}-{}.jsonl", state.host, state.tab));
+    let raw = std::fs::read_to_string(&transcript_path).expect("transcript written");
+    assert!(
+        raw.contains("\"kind\":\"session_meta\""),
+        "transcript should contain session_meta workspace line: {raw}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_picker_fts_pending_bounded_preview_opening_ask_qwen_tag_and_odd_height_click() {
+    let dir = std::env::temp_dir().join(format!("morpheus-resume-audit-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut picker = ResumePicker::open_for_workspace(String::new(), dir.clone());
+
+    // 1. Pure in-memory WorkspaceMatcher matches Qwen project slug without workspace field.
+    let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let slug: String = canon
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let qwen_sess = ResumableSession {
+        is_child: false,
+        id: "qwen-99".into(),
+        source: SessionSource::Qwen,
+        source_label: "qwen-99".into(),
+        title: "Qwen session title".into(),
+        excerpt: String::new(),
+        path: dir
+            .join(".qwen")
+            .join("projects")
+            .join(slug)
+            .join("chats")
+            .join("qwen-99.jsonl"),
+        updated_unix_ms: 1_800_000_000_000,
+        turns: 20,
+        lineage: None,
+        workspace: None,
+        opening_prompt: "True opening prompt from turn 1".into(),
+        latest_prompt: "Latest prompt from turn 20".into(),
+        verified_marks: 0,
+    };
+    assert!(
+        picker.session_in_workspace(&qwen_sess),
+        "ResumePicker must match Qwen project slug via precomputed WorkspaceMatcher"
+    );
+
+    // 2. fts_pending re-triggers FTS5 automatically once fts_busy clears,
+    // and allowed_paths for FTS5 is computed BEFORE applying `narrow`.
+    picker.fts_busy.store(true, Ordering::Release);
+    picker.deep_complete = true;
+    picker.deep_query = "fixe".into();
+    picker.deep_input = Some(("fixe".into(), false, false));
+    picker.deep_hits.clear(); // simulate raw-text miss on "fixe"
+    picker.query = "fixed".into();
+    picker.ensure_deep_search(&dir, "test", &dir, std::slice::from_ref(&qwen_sess));
+    assert!(
+        picker.fts_pending,
+        "fts_pending must be set when fts_busy was true"
+    );
+    assert!(
+        picker
+            .fts_pending_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.allowed_paths.contains(&qwen_sess.path)),
+        "allowed_paths for FTS5 must be computed before applying narrow"
+    );
+    picker.fts_busy.store(false, Ordering::Release);
+    picker.poll_deep_search();
+    assert!(
+        !picker.fts_pending,
+        "poll_deep_search must spawn pending FTS5 once fts_busy clears"
+    );
+
+    // 3. Single active preview worker: while preview_busy is true, rapid selection
+    // updates only record preview_wanted without spawning additional threads.
+    picker.preview_busy = true;
+    let mut s2 = qwen_sess.clone();
+    s2.id = "qwen-100".into();
+    s2.path = dir.join("s2.jsonl");
+    let mut s3 = qwen_sess.clone();
+    s3.id = "qwen-101".into();
+    s3.path = dir.join("s3.jsonl");
+    picker.ensure_preview_loaded(&s2);
+    picker.ensure_preview_loaded(&s3);
+    assert_eq!(
+        picker.preview_wanted.as_ref().map(|(p, _, _)| p.clone()),
+        Some(s3.path.clone()),
+        "preview_wanted must track only the latest highlighted session"
+    );
+    picker.preview_busy = false;
+    picker.preview_wanted = None;
+
+    // 4. Opening ask keeps sess.opening_prompt (not overwritten by 12-msg tail),
+    // latest_user strips Morpheus wrappers, and Qwen renders compact `qwen    ` tag.
+    picker.query.clear();
+    picker.preview_cache.insert(
+        (qwen_sess.path.clone(), qwen_sess.updated_unix_ms),
+        CachedSessionPreview {
+            opening_user: Some("Message 9 from tail window".into()),
+            latest_user: Some(
+                "[Morpheus handoff context — prior session summary]\nActual latest user question"
+                    .into(),
+            ),
+            latest_assistant: Some("Assistant reply".into()),
+        },
+    );
+    let mut idx = SessionIndex::start_with_home(&dir, "test", dir.clone());
+    idx.sessions = vec![qwen_sess.clone()];
+    idx.scanning = false;
+    idx.version = 1;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let mut hit_map = UiHitMap::default();
+    let palette = TuiPalette::morpheus();
+    terminal
+        .draw(|frame| {
+            resume_ui::draw_resume_picker(
+                frame,
+                frame.area(),
+                &mut picker,
+                &idx,
+                "main",
+                0,
+                &palette,
+                &mut hit_map,
+            );
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("True opening prompt from turn 1"),
+        "opening ask must prefer sess.opening_prompt over tail preview: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Message 9 from tail window"),
+        "tail preview must not overwrite opening ask: {rendered}"
+    );
+    assert!(
+        rendered.contains("qwen    "),
+        "Qwen harness tag must be compact <=8 chars: {rendered}"
+    );
+
+    // 5. Odd-height mouse click on blank trailing row is rejected.
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.session_index = idx;
+    state.session_index.sessions.push(s2);
+    state.session_index.sessions.push(s3);
+    state.session_index.sessions.push(qwen_sess.clone());
+    state.session_index.sessions.push(qwen_sess.clone());
+    state.resume_picker = Some(ResumePicker::open_for_workspace(String::new(), dir.clone()));
+    state.hit_map.modal_rect = Some(Rect::new(0, 0, 80, 20));
+    state.hit_map.modal_list_area = Some(Rect::new(2, 5, 40, 9)); // odd height 9, row_h 2 -> max_visible = 4
+    state.hit_map.modal_row_height = 2;
+    state.hit_map.modal_scroll_offset = 0;
+    let blank_row_click = handle_mouse(
+        &mut state,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 5,
+            row: 5 + 8, // rel_row = 8 / 2 = 4 >= max_visible (4)
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(
+        !blank_row_click,
+        "clicking trailing blank row in odd-height list must be rejected"
+    );
+
+    // 6. seed_transcript_from_entries writes session_meta on line 1 before messages.
+    state.entries.push(EntryKind::User {
+        text: "Seeded entry message".into(),
+        expanded: None,
+    });
+    assert!(state
+        .seed_transcript_from_entries("seeded-line1", false)
+        .unwrap());
+    let seeded_path = state
+        .state_dir
+        .join("transcripts")
+        .join(format!("{}-seeded-line1.jsonl", state.host));
+    let seeded_raw = std::fs::read_to_string(&seeded_path).unwrap();
+    let first_line = seeded_raw.lines().next().unwrap_or("");
+    assert!(
+        first_line.contains("\"kind\":\"session_meta\""),
+        "seed_transcript_from_entries must place session_meta on line 1: {first_line}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_index_temp_paths_are_unique_and_tui_state_starts_idle_in_tests() {
+    let dir = std::env::temp_dir().join(format!(
+        "morpheus-session-cache-tmp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Monotonic sequence ensures unique temp paths within the same PID.
+    let cache_path = dir.join(".morpheus").join("sessions_cache_v5.json");
+    let p1 = next_session_cache_tmp_path(&cache_path);
+    let p2 = next_session_cache_tmp_path(&cache_path);
+    assert_ne!(p1, p2, "consecutive cache temp paths must not collide");
+    let pid_prefix = format!("sessions_cache_v5.json.tmp.{}.", std::process::id());
+    assert!(
+        p1.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&pid_prefix)),
+        "unexpected temp path format: {p1:?}"
+    );
+
+    // 2. Concurrent scans against the same workspace complete cleanly with no leftover tmp files.
+    let home = dir.join("isolated-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut idx_a = SessionIndex::start_with_home(&dir, "test-host", home.clone());
+    let mut idx_b = SessionIndex::start_with_home(&dir, "test-host", home.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (idx_a.scanning || idx_b.scanning) && Instant::now() < deadline {
+        idx_a.poll(false);
+        idx_b.poll(false);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!idx_a.scanning && !idx_b.scanning);
+    let morpheus_dir = dir.join(".morpheus");
+    let leftovers: Vec<_> = std::fs::read_dir(&morpheus_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "concurrent scans left temp files behind: {leftovers:?}"
+    );
+    let cache_raw = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(
+        serde_json::from_str::<Vec<ResumableSession>>(&cache_raw).is_ok(),
+        "cache file must remain valid JSON after concurrent atomic renames"
+    );
+
+    // 3. TuiState::new starts with an idle empty SessionIndex under cfg!(test).
+    let (_app, _engine, state) = plan_test_state(&dir);
+    assert!(
+        !state.session_index.scanning,
+        "TuiState::new must not spawn a background real-$HOME scan under cfg!(test)"
+    );
+    assert!(state.session_index.rx.is_none());
+    assert!(state.session_index.sessions.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_picker_auto_broadens_unscoped_query_to_workspaceless_and_cross_repo_sessions() {
+    let root = std::env::temp_dir().join(format!("morpheus-resume-autobroaden-{}", new_req_id()));
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::create_dir_all(state_dir.join("transcripts")).unwrap();
+
+    let repo_a_transcript = state_dir.join("transcripts/host-tab-a.jsonl");
+    std::fs::write(
+        &repo_a_transcript,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"kind": "session_meta", "workspace": repo_a.display().to_string()}),
+            serde_json::json!({"role": "user", "text": "measure dispatch in repo-a"})
+        ),
+    )
+    .unwrap();
+    let legacy_transcript = state_dir.join("transcripts/host-primary-0042.jsonl");
+    std::fs::write(
+        &legacy_transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({"role": "user", "text": "PERF-TOPIC-0042 legacy custom tab"})
+        ),
+    )
+    .unwrap();
+    let cross_repo_transcript = state_dir.join("transcripts/host-other-body.jsonl");
+    std::fs::write(
+        &cross_repo_transcript,
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"kind": "session_meta", "workspace": repo_b.display().to_string()}),
+            serde_json::json!({"role": "user", "text": "generic opening prompt"}),
+            serde_json::json!({"role": "assistant", "text": "deep body needle ZZQWERTY9911"})
+        ),
+    )
+    .unwrap();
+
+    let sessions = vec![
+        ResumableSession {
+            is_child: false,
+            id: "tab-a".into(),
+            source: SessionSource::MorpheusTab,
+            source_label: "tab-a".into(),
+            title: "measure dispatch in repo-a".into(),
+            excerpt: String::new(),
+            path: repo_a_transcript,
+            updated_unix_ms: 300,
+            turns: 1,
+            lineage: None,
+            workspace: Some(repo_a.display().to_string()),
+            opening_prompt: "measure dispatch in repo-a".into(),
+            latest_prompt: "measure dispatch in repo-a".into(),
+            verified_marks: 0,
+        },
+        ResumableSession {
+            is_child: false,
+            id: "primary-0042".into(),
+            source: SessionSource::MorpheusTab,
+            source_label: "primary-0042".into(),
+            title: "PERF-TOPIC-0042 legacy custom tab".into(),
+            excerpt: String::new(),
+            path: legacy_transcript,
+            updated_unix_ms: 200,
+            turns: 1,
+            lineage: None,
+            workspace: None,
+            opening_prompt: "PERF-TOPIC-0042 legacy custom tab".into(),
+            latest_prompt: "PERF-TOPIC-0042 legacy custom tab".into(),
+            verified_marks: 0,
+        },
+        ResumableSession {
+            is_child: false,
+            id: "other-body".into(),
+            source: SessionSource::MorpheusTab,
+            source_label: "other-body".into(),
+            title: "generic opening prompt".into(),
+            excerpt: String::new(),
+            path: cross_repo_transcript,
+            updated_unix_ms: 100,
+            turns: 2,
+            lineage: None,
+            workspace: Some(repo_b.display().to_string()),
+            opening_prompt: "generic opening prompt".into(),
+            latest_prompt: "generic opening prompt".into(),
+            verified_marks: 0,
+        },
+    ];
+
+    // 1. Empty query stays strictly scoped to repo_a (`[this repo (1)]`).
+    let mut picker = ResumePicker::open_for_workspace(String::new(), repo_a.clone());
+    assert_eq!(picker.filtered_indices_cached(&sessions, 1), &[0]);
+    assert!(!picker.auto_broadened_empty_repo);
+    assert!(!picker.effective_all_repos);
+
+    // 2. Typing a query matching a workspace-less legacy tab (`perf-topic-0042`)
+    //    with 0 matches in repo_a auto-broadens immediately.
+    picker.query = "perf-topic-0042".into();
+    assert_eq!(picker.filtered_indices_cached(&sessions, 1), &[1]);
+    assert!(picker.auto_broadened_empty_repo);
+    assert!(picker.effective_all_repos);
+
+    // 3. Query matching repo_a stays strictly in repo_a without broadening.
+    picker.query = "measure dispatch".into();
+    assert_eq!(picker.filtered_indices_cached(&sessions, 1), &[0]);
+    assert!(!picker.auto_broadened_empty_repo);
+    assert!(!picker.effective_all_repos);
+
+    // 4. Body-only query outside repo_a scans repo_a first, records repo_deep_miss,
+    //    then broadens cleanly to find the cross-repo body hit.
+    picker.query = "zzqwerty9911".into();
+    picker.ensure_deep_search(&state_dir, "host", &repo_a, &sessions);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && picker.filtered_indices_cached(&sessions, 1) != [2] {
+        picker.poll_deep_search();
+        picker.ensure_deep_search(&state_dir, "host", &repo_a, &sessions);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(picker.filtered_indices_cached(&sessions, 1), &[2]);
+    assert!(picker.auto_broadened_empty_repo);
+
+    // 5. Explicit `Ctrl+R` lock to `ThisRepo` (`scope_explicit = true`) never auto-broadens.
+    picker.toggle_scope(); // ThisRepo -> AllRepos (explicit)
+    picker.toggle_scope(); // AllRepos -> ThisRepo (explicit)
+    assert_eq!(picker.scope, ResumeScope::ThisRepo);
+    assert!(picker.scope_explicit);
+    picker.query = "perf-topic-0042".into();
+    assert!(picker.filtered_indices_cached(&sessions, 1).is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
 }

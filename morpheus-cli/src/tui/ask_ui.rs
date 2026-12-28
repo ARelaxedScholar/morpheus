@@ -1787,7 +1787,6 @@ fn run_ask_worker_thread(
         ctx.permission = PermissionPosture::Reject;
         ctx.read_only_planner = true;
         ctx.thinking_effort = config.thinking_level.clone();
-        ctx.remaining_fuel = profile.max_fuel;
         ctx.input_prefix_tokens = ((prompt.len() as u64).saturating_add(3)) / 4;
 
         let declaration = match profile.declaration_grant(engine.policy_epoch()) {
@@ -1895,7 +1894,6 @@ fn run_ask_worker_thread(
         ctx.permission = PermissionPosture::Reject;
         ctx.read_only_planner = true;
         ctx.thinking_effort = config.thinking_level.clone();
-        ctx.remaining_fuel = profile.max_fuel;
         ctx.input_prefix_tokens = ((prompt.len() as u64).saturating_add(3)) / 4;
         ctx.relaxed_axes = resolved.relaxed;
 
@@ -2143,7 +2141,6 @@ fn run_ask_worker_thread(
     ctx.permission = PermissionPosture::Reject;
     ctx.read_only_planner = true;
     ctx.thinking_effort = config.thinking_level.clone();
-    ctx.remaining_fuel = profile.max_fuel;
     ctx.input_prefix_tokens = ((prompt.len() as u64).saturating_add(3)) / 4;
 
     let declaration = match profile.declaration_grant(engine.policy_epoch()) {
@@ -2334,7 +2331,6 @@ pub(super) fn build_read_only_ask_profile(
         allow_handle_receipts: false,
         allow_edg: false,
         allow_budget_meter: false,
-        max_fuel: 200_000,
         max_output_tokens: Some(4_096),
         policy: PolicyConfig {
             freehand: FreehandCfg::Off,
@@ -2383,7 +2379,6 @@ fn looks_morpheus_related(question: &str, snapshot: &AskSessionSnapshot) -> bool
         "voice",
         "plan",
         "bug",
-        "fuel",
         "grant",
         "sight",
         "mark",
@@ -3788,9 +3783,9 @@ mod tests {
     }
 
     #[test]
-    fn looks_morpheus_related_matches_core_concepts_like_fuel_and_marks() {
+    fn looks_morpheus_related_matches_core_concepts_like_grants_and_marks() {
         let snap = AskSessionSnapshot::default();
-        assert!(looks_morpheus_related("what's fuel?", &snap));
+        assert!(looks_morpheus_related("what's a sight gate?", &snap));
         assert!(looks_morpheus_related(
             "how do marks and grants work?",
             &snap
@@ -3960,7 +3955,7 @@ for raw in sys.stdin:
         let mut overlay = AskOverlay::open(sample_config());
         let (tx, rx) = mpsc::channel::<AskWorkerMsg>();
         overlay.worker_rx = Some(rx);
-        overlay.in_flight_question = Some("what does the fuel system do?".into());
+        overlay.in_flight_question = Some("what does the sight gate do?".into());
 
         tx.send(AskWorkerMsg::ToolStart {
             name: "read_file".into(),
@@ -3985,7 +3980,7 @@ for raw in sys.stdin:
         assert!(post_tool.contains("sight.rs"), "{post_tool}");
 
         tx.send(AskWorkerMsg::ThoughtChunk(
-            "Checking SightPolicy remaining_fuel decrement and BudgetExhausted refusal.".into(),
+            "Checking SightPolicy refusal priority and StalePolicy refusal.".into(),
         ))
         .unwrap();
         assert!(overlay.poll());
@@ -4008,7 +4003,7 @@ for raw in sys.stdin:
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            screen.contains("Checking SightPolicy remaining_fuel"),
+            screen.contains("Checking SightPolicy refusal priority"),
             "thought preview missing:\n{screen}"
         );
         assert!(

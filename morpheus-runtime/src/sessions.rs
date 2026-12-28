@@ -97,6 +97,19 @@ impl SessionSource {
         }
     }
 
+    /// Return `true` when `filter` matches this session source (case-insensitive),
+    /// accepting both `"qwen"` and `"qwen-code"` for [`Self::Qwen`].
+    pub fn matches_harness_filter(&self, filter: &str) -> bool {
+        let normalized = filter.trim();
+        if normalized.is_empty() {
+            return true;
+        }
+        if self.prefix().eq_ignore_ascii_case(normalized) {
+            return true;
+        }
+        matches!(self, Self::Qwen) && normalized.eq_ignore_ascii_case("qwen")
+    }
+
     /// Resolve the searchable file on the scanning thread. Morpheus keeps
     /// the ledger as its stable ID even when the transcript is available.
     pub fn search_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
@@ -189,6 +202,92 @@ pub fn morpheus_transcript_path(state_dir: &Path, host: &str, tab: &str) -> Path
 /// Stable path for a Morpheus tab's sight ledger log.
 pub fn morpheus_ledger_path(state_dir: &Path, host: &str, tab: &str) -> PathBuf {
     state_dir.join("logs").join(format!("{host}-{tab}.jsonl"))
+}
+
+/// Keep host/tab/file names printable and path-safe. Matches
+/// `morpheus-cli/src/main.rs::sanitize_segment` byte-for-byte.
+fn sanitize_tab_segment(input: &str, fallback: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-');
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Canonicalize the part of a path that exists, then re-attach the rest.
+/// Matches `morpheus-cli/src/main.rs::canonical_workspace` byte-for-byte.
+pub(crate) fn canonical_workspace_path(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        return canonical;
+    }
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = absolute.clone();
+    loop {
+        if let Ok(base) = std::fs::canonicalize(&current) {
+            let mut out = base.clone();
+            for part in tail.iter().rev() {
+                if part.as_os_str() == std::ffi::OsStr::new(".") {
+                    continue;
+                }
+                if part.as_os_str() == std::ffi::OsStr::new("..") {
+                    out.pop();
+                    continue;
+                }
+                out.push(part);
+            }
+            return out;
+        }
+        let step = current
+            .components()
+            .next_back()
+            .map(|component| match component {
+                std::path::Component::Normal(name) => (true, Some(name.to_os_string())),
+                std::path::Component::ParentDir => (true, Some(std::ffi::OsString::from(".."))),
+                std::path::Component::CurDir => (true, None),
+                _ => (false, None),
+            });
+        match step {
+            Some((true, Some(part))) => {
+                tail.push(part);
+                current.pop();
+            }
+            Some((true, None)) => {
+                current.pop();
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// A stable, workspace-scoped default tab name matching `morpheus-cli`'s
+/// `default_tab_for` byte-for-byte.
+pub fn default_tab_for_workspace(workspace: &Path) -> String {
+    let canonical = canonical_workspace_path(workspace);
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+    let slug = sanitize_tab_segment(name, "session");
+    let digest = crate::sha256_hex(canonical.to_string_lossy().as_bytes());
+    format!("{slug}-{}", &digest[..8])
 }
 
 /// Outcome of migrating a Morpheus tab's persisted transcript and sight ledger.
@@ -438,18 +537,33 @@ fn normalize_preview_message(mut record: PreviewMessage) -> Option<PreviewMessag
     Some(record)
 }
 
-fn write_transcript_lines_create_new(path: &Path, messages: &[PreviewMessage]) -> Result<bool> {
-    let mut payload = Vec::new();
+fn write_transcript_lines_create_new_with_meta(
+    path: &Path,
+    meta_lines: &[String],
+    messages: &[PreviewMessage],
+) -> Result<bool> {
+    let mut msg_payload = Vec::new();
     for msg in messages {
         let Some(clean) = normalize_preview_message(msg.clone()) else {
             continue;
         };
-        serde_json::to_writer(&mut payload, &clean)?;
-        payload.push(b'\n');
+        serde_json::to_writer(&mut msg_payload, &clean)?;
+        msg_payload.push(b'\n');
     }
-    if payload.is_empty() {
+    if msg_payload.is_empty() {
         return Ok(false);
     }
+    let mut payload = Vec::with_capacity(
+        msg_payload.len() + meta_lines.iter().map(|l| l.len() + 1).sum::<usize>(),
+    );
+    for meta in meta_lines {
+        let trimmed = meta.trim();
+        if !trimmed.is_empty() {
+            payload.extend_from_slice(trimmed.as_bytes());
+            payload.push(b'\n');
+        }
+    }
+    payload.extend_from_slice(&msg_payload);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -475,6 +589,19 @@ pub fn seed_morpheus_transcript(
     tab: &str,
     messages: &[PreviewMessage],
 ) -> Result<bool> {
+    seed_morpheus_transcript_with_workspace(state_dir, host, tab, messages, None)
+}
+
+/// Write a brand-new visual transcript file for `(host, tab)` with an optional
+/// leading `session_meta` workspace record placed on line 1 (before any
+/// messages, so it always sits within `HEAD_PREVIEW_BYTES`).
+pub fn seed_morpheus_transcript_with_workspace(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    messages: &[PreviewMessage],
+    workspace: Option<&Path>,
+) -> Result<bool> {
     validate_tab_segment("host", host)?;
     validate_tab_segment("tab", tab)?;
     let path = morpheus_transcript_path(state_dir, host, tab);
@@ -484,7 +611,24 @@ pub fn seed_morpheus_transcript(
             format!("target transcript already exists: {}", path.display()),
         )));
     }
-    write_transcript_lines_create_new(&path, messages)
+    let meta_lines = match workspace {
+        Some(ws) => {
+            let canonical = canonical_workspace_path(ws);
+            let workspace_str = canonical.to_string_lossy().into_owned();
+            #[derive(Serialize)]
+            struct SessionMeta<'a> {
+                kind: &'static str,
+                workspace: &'a str,
+            }
+            let line = serde_json::to_string(&SessionMeta {
+                kind: "session_meta",
+                workspace: &workspace_str,
+            })?;
+            vec![line]
+        }
+        None => Vec::new(),
+    };
+    write_transcript_lines_create_new_with_meta(&path, &meta_lines, messages)
 }
 
 /// Copy conversation `PreviewMessage` rows from `old_tab` into a brand-new fork
@@ -540,6 +684,7 @@ pub fn copy_morpheus_transcript_for_fork(
     file.lock_shared()?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut raw = Vec::with_capacity(4096);
+    let mut meta_lines: Vec<String> = Vec::new();
     let mut messages: Vec<PreviewMessage> = Vec::new();
     loop {
         raw.clear();
@@ -552,10 +697,17 @@ pub fn copy_morpheus_transcript_for_fork(
         if trimmed.is_empty() {
             continue;
         }
-        if bytes_contain(trimmed.as_bytes(), b"\"session_lineage\"") {
+        if bytes_contain(trimmed.as_bytes(), b"\"session_lineage\"")
+            || bytes_contain(trimmed.as_bytes(), b"\"session_meta\"")
+        {
             if let Ok(row) = serde_json::from_str::<Value>(trimmed) {
-                if row["kind"] == "session_lineage" {
-                    continue;
+                match row.get("kind").and_then(Value::as_str) {
+                    Some("session_lineage") => continue,
+                    Some("session_meta") => {
+                        meta_lines.push(trimmed.to_string());
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -565,7 +717,7 @@ pub fn copy_morpheus_transcript_for_fork(
         msg.acp_session_id = None;
         messages.push(msg);
     }
-    write_transcript_lines_create_new(&new_transcript, &messages)
+    write_transcript_lines_create_new_with_meta(&new_transcript, &meta_lines, &messages)
 }
 
 /// Append one user or assistant message to a Morpheus tab's visual transcript.
@@ -855,6 +1007,71 @@ fn write_lineage_record(
     Ok(())
 }
 
+fn session_meta_workspace(bytes: &[u8]) -> Option<String> {
+    bytes.split(|&b| b == b'\n').find_map(|line| {
+        if !bytes_contain(line, b"\"session_meta\"") {
+            return None;
+        }
+        let row: Value = serde_json::from_slice(line).ok()?;
+        if row.get("kind").and_then(Value::as_str) != Some("session_meta") {
+            return None;
+        }
+        row.get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|ws| !ws.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Record durable workspace attribution in a Morpheus tab's transcript as one
+/// idempotent `{"kind":"session_meta","workspace":"<canonical>"}` line.
+pub fn record_morpheus_session_workspace(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    workspace: &Path,
+) -> Result<()> {
+    validate_tab_segment("host", host)?;
+    validate_tab_segment("tab", tab)?;
+    let canonical = canonical_workspace_path(workspace);
+    let workspace_str = canonical.to_string_lossy().into_owned();
+    let path = morpheus_transcript_path(state_dir, host, tab);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[derive(Serialize)]
+    struct SessionMeta<'a> {
+        kind: &'static str,
+        workspace: &'a str,
+    }
+    let mut line = serde_json::to_vec(&SessionMeta {
+        kind: "session_meta",
+        workspace: &workspace_str,
+    })?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)?;
+    file.lock()?;
+    let len = file.metadata()?.len();
+    if len != 0 {
+        let mut head = vec![0u8; (len as usize).min(64 * 1024)];
+        let n = file.read(&mut head)?;
+        head.truncate(n);
+        if head.starts_with(&line)
+            || session_meta_workspace(&head).as_deref() == Some(workspace_str.as_str())
+        {
+            return Ok(());
+        }
+    }
+    file.write_all(&line)?;
+    file.flush()?;
+    Ok(())
+}
+
 /// Structured query parsed from `/resume` or `morpheus sessions search`.
 ///
 /// Supports `harness:<name>`, `project:<substr>`, `role:<name>`,
@@ -872,13 +1089,27 @@ pub struct ParsedSessionQuery {
 }
 
 fn parse_ymd_unix_ms(raw: &str, end_of_day: bool) -> Option<u64> {
+    let raw = raw.trim();
     let mut parts = raw.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some()
+        || y_str.len() != 4
+        || !(1..=2).contains(&m_str.len())
+        || !(1..=2).contains(&d_str.len())
+        || !y_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !d_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let y: i64 = y_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    let d: u32 = d_str.parse().ok()?;
     // Keep malformed dates as ordinary search terms. Bound the year before
     // converting to Unix milliseconds so pasted integers cannot overflow.
-    if parts.next().is_some() || !(1970..=9999).contains(&y) {
+    if !(1970..=9999).contains(&y) {
         return None;
     }
     let month_days = match m {
@@ -901,8 +1132,50 @@ fn parse_ymd_unix_ms(raw: &str, end_of_day: bool) -> Option<u64> {
     if days < 0 {
         return None;
     }
-    let secs = (days as u64) * 86_400 + if end_of_day { 86_399 } else { 0 };
-    Some(secs * 1_000 + if end_of_day { 999 } else { 0 })
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(if end_of_day { 86_399 } else { 0 })?;
+    secs.checked_mul(1_000)?
+        .checked_add(if end_of_day { 999 } else { 0 })
+}
+
+/// Parse a `since` filter value into a Unix millisecond cutoff: either an
+/// absolute date (`YYYY-MM-DD`) or a relative duration (`60s`, `30m`, `24h`,
+/// `7d`, `2w`) subtracted from `now_ms`.
+///
+/// UTF-8 safe: inspects `raw.chars().next_back()` and requires an ASCII unit
+/// suffix before slicing, rejecting invalid dates, zero/overflowing counts,
+/// and non-ASCII suffixes with `None` without ever panicking.
+pub fn parse_since_unix_ms(raw: &str, now_ms: u64) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(ms) = parse_ymd_unix_ms(raw, false) {
+        return Some(ms);
+    }
+    let unit = raw.chars().next_back()?;
+    if !unit.is_ascii_alphabetic() {
+        return None;
+    }
+    let digits = &raw[..raw.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count: u64 = digits.parse().ok()?;
+    if count == 0 {
+        return None;
+    }
+    let unit_ms: u64 = match unit.to_ascii_lowercase() {
+        's' => 1_000,
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => 86_400_000,
+        'w' => 7 * 86_400_000,
+        _ => return None,
+    };
+    let delta = count.checked_mul(unit_ms)?;
+    Some(now_ms.saturating_sub(delta))
 }
 
 impl ParsedSessionQuery {
@@ -918,7 +1191,7 @@ impl ParsedSessionQuery {
                             parsed.harness = Some(value.to_ascii_lowercase());
                             continue;
                         }
-                        "project" | "workspace" => {
+                        "project" | "workspace" | "repo" => {
                             parsed.project = Some(value.to_ascii_lowercase());
                             continue;
                         }
@@ -939,8 +1212,14 @@ impl ParsedSessionQuery {
                                 _ => {}
                             }
                         }
-                        "after" | "since" => {
+                        "after" => {
                             if let Some(ms) = parse_ymd_unix_ms(value, false) {
+                                parsed.after_unix_ms = Some(ms);
+                                continue;
+                            }
+                        }
+                        "since" => {
+                            if let Some(ms) = parse_since_unix_ms(value, crate::now_unix_ms()) {
                                 parsed.after_unix_ms = Some(ms);
                                 continue;
                             }
@@ -968,7 +1247,7 @@ impl ParsedSessionQuery {
 
     pub fn matches_filters(&self, session: &ResumableSession) -> bool {
         if let Some(ref harness) = self.harness {
-            if !session.source.prefix().eq_ignore_ascii_case(harness) {
+            if !session.source.matches_harness_filter(harness) {
                 return false;
             }
         }
@@ -985,7 +1264,11 @@ impl ParsedSessionQuery {
         if let Some(ref project) = self.project {
             let path_lower = session.path.to_string_lossy().to_ascii_lowercase();
             let label_lower = session.source_label.to_ascii_lowercase();
-            if !path_lower.contains(project) && !label_lower.contains(project) {
+            let ws_matches = session
+                .workspace
+                .as_deref()
+                .is_some_and(|ws| ws.to_ascii_lowercase().contains(project));
+            if !path_lower.contains(project) && !label_lower.contains(project) && !ws_matches {
                 return false;
             }
         }
@@ -1022,6 +1305,19 @@ pub struct ResumableSession {
     /// inline `Option<String>`s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<Box<SessionLineageRecord>>,
+    /// Canonical or recorded workspace path attributed to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Cleaned first user prompt (wrappers stripped).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub opening_prompt: String,
+    /// Cleaned most recent user prompt (wrappers stripped).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub latest_prompt: String,
+    /// Count of verified Marks (`MarkRecorded` with `mark_state == "Marked"`)
+    /// recorded in the companion Morpheus sight ledger.
+    #[serde(default)]
+    pub verified_marks: u32,
 }
 
 fn transcript_for_log(path: &Path) -> Option<PathBuf> {
@@ -1227,7 +1523,7 @@ fn search_resumable_sessions_in(
         }
         report.scanned += 1;
         if let Some(ref harness) = harness_filter {
-            if !candidate.source.prefix().eq_ignore_ascii_case(harness) {
+            if !candidate.source.matches_harness_filter(harness) {
                 continue;
             }
         }
@@ -1238,13 +1534,6 @@ fn search_resumable_sessions_in(
         }
         if let Some(before) = parsed.before_unix_ms {
             if candidate.updated_unix_ms > before {
-                continue;
-            }
-        }
-        if let Some(ref project) = parsed.project {
-            let path_lower = candidate.path.to_string_lossy().to_ascii_lowercase();
-            let label_lower = candidate.label.to_ascii_lowercase();
-            if !path_lower.contains(project) && !label_lower.contains(project) {
                 continue;
             }
         }
@@ -1429,7 +1718,7 @@ fn line_might_have_user_text(line: &[u8], source: &SessionSource) -> bool {
 }
 
 /// True when a JSONL line could affect [`scan_session_head`] (child lineage,
-/// user title/turn count, or Morpheus ledger preview).
+/// workspace attribution, user title/turn count, or Morpheus ledger preview).
 fn line_might_be_relevant_head(line: &[u8], source: &SessionSource) -> bool {
     match source {
         // Morpheus logs are small and need `morpheus_preview` for non-user rows.
@@ -1438,9 +1727,21 @@ fn line_might_be_relevant_head(line: &[u8], source: &SessionSource) -> bool {
             line_might_have_user_text(line, source) || bytes_contain(line, b"\"session_meta\"")
         }
         SessionSource::Claude => {
-            line_might_have_user_text(line, source) || bytes_contain(line, b"\"isSidechain\"")
+            line_might_have_user_text(line, source)
+                || bytes_contain(line, b"\"isSidechain\"")
+                || bytes_contain(line, b"\"cwd\"")
         }
-        _ => line_might_have_user_text(line, source),
+        SessionSource::Pi | SessionSource::Omp => {
+            line_might_have_user_text(line, source)
+                || bytes_contain(line, b"\"session\"")
+                || bytes_contain(line, b"\"cwd\"")
+        }
+        SessionSource::Reasonix | SessionSource::Qwen => {
+            line_might_have_user_text(line, source)
+                || bytes_contain(line, b"\"cwd\"")
+                || bytes_contain(line, b"\"workspace\"")
+        }
+        SessionSource::Agy => line_might_have_user_text(line, source),
     }
 }
 
@@ -1741,41 +2042,144 @@ impl SessionCandidate {
         // tabs get the ledger first, but discovery must still find a tab whose
         // only durable artifact is its transcript (for example after a ledger
         // rotation or a crash between the two writes).
-        let scan_path = if self.path.is_file() {
-            self.path.clone()
-        } else if self.source == SessionSource::MorpheusTab {
-            transcript_for_log(&self.path).filter(|path| path.is_file())?
-        } else {
-            return None;
-        };
-        let mut scan = scan_session_head(&scan_path, &self.source)?;
-        let (title, turns, excerpt) = match self.source {
+        let (
+            title,
+            turns,
+            excerpt,
+            opening_prompt,
+            latest_prompt,
+            workspace,
+            verified_marks,
+            is_child,
+            lineage,
+        ) = match self.source {
             SessionSource::MorpheusTab => {
-                let excerpt = transcript_for_log(&self.path)
-                    .and_then(|path| scan_tail(&path, &self.source, Some(&mut scan.lineage)))
-                    .unwrap_or_default();
-                let title = if excerpt.is_empty() {
-                    scan.morpheus_preview
-                        .unwrap_or_else(|| "no ledger rows yet".to_string())
+                let transcript = transcript_for_log(&self.path).filter(|p| p.is_file());
+                let ledger_exists = self.path.is_file();
+                if transcript.is_none() && !ledger_exists {
+                    return None;
+                }
+                let verified_marks = if ledger_exists {
+                    count_verified_marks_in_ledger(&self.path)
                 } else {
-                    truncate_chars(&excerpt, MAX_TITLE_CHARS)
+                    0
                 };
-                (title, scan.rows, excerpt)
+                if let Some(transcript_path) = transcript {
+                    let mut t_scan = scan_session_head(&transcript_path, &self.source)?;
+                    let tail =
+                        scan_tail_detail(&transcript_path, &self.source, Some(&mut t_scan.lineage));
+                    let excerpt = tail.excerpt;
+                    let opening_raw = t_scan.first_user.as_deref();
+                    let latest_raw = tail.latest_user.as_deref().or(t_scan.last_user.as_deref());
+                    let opening_clean = opening_raw
+                        .map(clean_prompt_for_metadata)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let latest_clean = latest_raw
+                        .map(clean_prompt_for_metadata)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let title = if !opening_clean.is_empty() || !latest_clean.is_empty() {
+                        build_clean_title(
+                            (!opening_clean.is_empty()).then_some(opening_clean.as_str()),
+                            (!latest_clean.is_empty()).then_some(latest_clean.as_str()),
+                        )
+                    } else if !excerpt.is_empty() {
+                        truncate_chars(&excerpt, MAX_TITLE_CHARS)
+                    } else if ledger_exists {
+                        scan_session_head(&self.path, &self.source)
+                            .and_then(|l| l.morpheus_preview)
+                            .unwrap_or_else(|| "no ledger rows yet".to_string())
+                    } else {
+                        "no ledger rows yet".to_string()
+                    };
+                    let turns = if t_scan.rows > 0 {
+                        t_scan.rows
+                    } else if ledger_exists {
+                        scan_session_head(&self.path, &self.source)
+                            .map(|l| l.rows)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let is_child =
+                        t_scan.lineage.is_some() || t_scan.child || self.is_definitely_child();
+                    (
+                        title,
+                        turns,
+                        excerpt,
+                        opening_clean,
+                        latest_clean,
+                        t_scan.workspace,
+                        verified_marks,
+                        is_child,
+                        t_scan.lineage,
+                    )
+                } else {
+                    let scan = scan_session_head(&self.path, &self.source)?;
+                    let title = scan
+                        .morpheus_preview
+                        .unwrap_or_else(|| "no ledger rows yet".to_string());
+                    let is_child =
+                        scan.lineage.is_some() || scan.child || self.is_definitely_child();
+                    (
+                        title,
+                        scan.rows,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        scan.workspace,
+                        verified_marks.max(scan.verified_marks),
+                        is_child,
+                        scan.lineage,
+                    )
+                }
             }
             _ => {
-                let excerpt = scan_session_tail(&self.path, &self.source).unwrap_or_default();
+                if !self.path.is_file() {
+                    return None;
+                }
+                let scan = scan_session_head(&self.path, &self.source)?;
+                let tail = scan_tail_detail(&self.path, &self.source, None);
+                let excerpt = tail.excerpt;
+                let opening_clean = scan
+                    .first_user
+                    .as_deref()
+                    .map(clean_prompt_for_metadata)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let latest_clean = tail
+                    .latest_user
+                    .as_deref()
+                    .or(scan.last_user.as_deref())
+                    .map(clean_prompt_for_metadata)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
                 let title = if scan.first_user.is_none() && scan.last_user.is_none() {
                     match excerpt.is_empty() {
                         true => format!("{} (no user messages)", self.label),
                         false => excerpt.clone(),
                     }
                 } else {
-                    preview_title(scan.first_user.as_deref(), scan.last_user.as_deref())
+                    build_clean_title(
+                        (!opening_clean.is_empty()).then_some(opening_clean.as_str()),
+                        (!latest_clean.is_empty()).then_some(latest_clean.as_str()),
+                    )
                 };
-                (title, scan.user_turns, excerpt)
+                let is_child = scan.lineage.is_some() || scan.child || self.is_definitely_child();
+                (
+                    title,
+                    scan.user_turns,
+                    excerpt,
+                    opening_clean,
+                    latest_clean,
+                    scan.workspace,
+                    0,
+                    is_child,
+                    scan.lineage,
+                )
             }
         };
-        let is_child = scan.lineage.is_some() || scan.child || self.is_definitely_child();
         Some(ResumableSession {
             is_child,
             id: self.label.clone(),
@@ -1786,7 +2190,11 @@ impl SessionCandidate {
             path: self.path,
             updated_unix_ms: self.updated_unix_ms,
             turns,
-            lineage: scan.lineage.map(Box::new),
+            lineage: lineage.map(Box::new),
+            workspace,
+            opening_prompt,
+            latest_prompt,
+            verified_marks,
         })
     }
 }
@@ -2183,6 +2591,111 @@ struct HeadScan {
     last_user: Option<String>,
     morpheus_preview: Option<String>,
     lineage: Option<SessionLineageRecord>,
+    workspace: Option<String>,
+    verified_marks: u32,
+}
+
+fn extract_agy_workspace(raw: &str) -> Option<String> {
+    // Look for `Command Working Directory: /path/...` first (most specific),
+    // then `Active Workspaces:` followed by `- /path/...`.
+    let mut in_active_workspaces = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Command Working Directory:") {
+            let dir = rest.trim();
+            if !dir.is_empty() {
+                return Some(dir.to_string());
+            }
+        }
+        if trimmed == "Active Workspaces:" {
+            in_active_workspaces = true;
+            continue;
+        }
+        if in_active_workspaces {
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                let dir = rest.trim();
+                if !dir.is_empty() {
+                    return Some(dir.to_string());
+                }
+            } else if !trimmed.is_empty() {
+                in_active_workspaces = false;
+            }
+        }
+    }
+    None
+}
+
+fn extract_workspace_from_row(value: &Value, source: &SessionSource) -> Option<String> {
+    let raw = match source {
+        SessionSource::MorpheusTab => {
+            if value.get("kind").and_then(Value::as_str) == Some("session_meta") {
+                value.get("workspace").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        SessionSource::Codex => {
+            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+                value.pointer("/payload/cwd").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        SessionSource::Claude => value.get("cwd").and_then(Value::as_str),
+        SessionSource::Pi | SessionSource::Omp => {
+            if value.get("type").and_then(Value::as_str) == Some("session") {
+                value.get("cwd").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        SessionSource::Agy => {
+            if value.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+                return value
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .and_then(extract_agy_workspace);
+            }
+            None
+        }
+        SessionSource::Reasonix | SessionSource::Qwen => value
+            .get("cwd")
+            .or_else(|| value.get("workspace"))
+            .or_else(|| value.pointer("/payload/cwd"))
+            .and_then(Value::as_str),
+    };
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn count_verified_marks_in_ledger(path: &Path) -> u32 {
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut raw = Vec::with_capacity(1024);
+    let mut count = 0u32;
+    loop {
+        raw.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if !bytes_contain(&raw, b"\"MarkRecorded\"") || !bytes_contain(&raw, b"\"Marked\"") {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
+            if value.get("kind").and_then(Value::as_str) == Some("MarkRecorded")
+                && value.get("mark_state").and_then(Value::as_str) == Some("Marked")
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
 }
 
 /// Read the head of a session file to build the picker row: parse up to
@@ -2218,6 +2731,20 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
                     && value
                         .pointer("/payload/source/subagent")
                         .is_some_and(|v| !v.is_null());
+                if scan.workspace.is_none() {
+                    scan.workspace = extract_workspace_from_row(&value, source);
+                }
+            }
+        }
+        // Antigravity USER_INPUT lines may exceed HEAD_MAX_RECORD_BYTES when
+        // carrying system metadata; still extract workspace if not yet found.
+        if scan.workspace.is_none()
+            && *source == SessionSource::Agy
+            && raw_line.len() as u64 > HEAD_MAX_RECORD_BYTES
+            && bytes_contain(raw_line, b"\"USER_INPUT\"")
+        {
+            if let Ok(value) = serde_json::from_slice::<Value>(raw_line) {
+                scan.workspace = extract_workspace_from_row(&value, source);
             }
         }
         if raw_line.is_empty() {
@@ -2241,6 +2768,9 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if scan.workspace.is_none() {
+            scan.workspace = extract_workspace_from_row(&value, source);
+        }
         scan.rows += 1;
         // Sidechain/subagent flags can appear after the opening row in some
         // dialects, so inspect every row inside the bounded head window.
@@ -2256,7 +2786,8 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
         }
         match source {
             SessionSource::MorpheusTab => {
-                if value.get("kind").and_then(Value::as_str) == Some("session_lineage") {
+                let kind = value.get("kind").and_then(Value::as_str);
+                if kind == Some("session_lineage") {
                     if let Ok(lineage) = serde_json::from_value::<SessionLineageRecord>(value) {
                         if lineage.has_parent() {
                             scan.lineage = Some(lineage);
@@ -2266,14 +2797,31 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
                     scan.rows = scan.rows.saturating_sub(1);
                     continue;
                 }
+                if kind == Some("session_meta") {
+                    // Metadata header, not a user/assistant turn.
+                    scan.rows = scan.rows.saturating_sub(1);
+                    continue;
+                }
+                if kind == Some("MarkRecorded")
+                    && value.get("mark_state").and_then(Value::as_str) == Some("Marked")
+                {
+                    scan.verified_marks = scan.verified_marks.saturating_add(1);
+                }
                 if value["role"] == "user" {
                     if let Some(text) = value["text"].as_str() {
-                        // Only the first user turn can be a delegated preamble;
-                        // later turns are ordinary conversation.
-                        if scan.user_turns == 0 {
-                            scan.child |= is_delegated_preamble(text);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            // Only the first user turn can be a delegated preamble;
+                            // later turns are ordinary conversation.
+                            if scan.user_turns == 0 {
+                                scan.child |= is_delegated_preamble(trimmed);
+                            }
+                            scan.user_turns += 1;
+                            if scan.first_user.is_none() {
+                                scan.first_user = Some(trimmed.to_string());
+                            }
+                            scan.last_user = Some(trimmed.to_string());
                         }
-                        scan.user_turns += 1;
                     }
                 }
                 let preview = preview_morpheus_row(&value);
@@ -2514,22 +3062,28 @@ fn for_each_line_reverse<F>(
     }
 }
 
-/// Read complete records backwards from the end of a session file and return
-/// the user text they contain, newest turn last and collapsed to one line.
-///
-/// The excerpt budget applies to the *oldest* context, never the latest
-/// message: a newest message larger than the excerpt budget contributes its
-/// tail, and older turns are prepended only while room remains.
+#[cfg(test)]
 fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
-    scan_tail(path, source, None)
+    let detail = scan_tail_detail(path, source, None);
+    (!detail.excerpt.is_empty()).then_some(detail.excerpt)
 }
 
-fn scan_tail(
+#[derive(Default)]
+struct TailScan {
+    excerpt: String,
+    latest_user: Option<String>,
+}
+
+/// Read complete records backwards from the end of a session file and return
+/// both the bounded excerpt (newest turn last, collapsed to one line) and the
+/// raw text of the most recent user turn.
+fn scan_tail_detail(
     path: &Path,
     source: &SessionSource,
     lineage: Option<&mut Option<SessionLineageRecord>>,
-) -> Option<String> {
+) -> TailScan {
     let mut selected: VecDeque<String> = VecDeque::new();
+    let mut latest_user: Option<String> = None;
     let mut used = 0usize;
     let mut found = false;
     for_each_line_reverse(path, lineage, |line| {
@@ -2539,10 +3093,17 @@ fn scan_tail(
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return true;
         };
-        let Some(text) = user_text(&value, source) else {
+        let Some(raw_text) = user_text(&value, source) else {
             return true;
         };
-        let text = collapse_whitespace(&text);
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if latest_user.is_none() {
+            latest_user = Some(trimmed.to_string());
+        }
+        let text = collapse_whitespace(trimmed);
         if text.is_empty() {
             return true;
         }
@@ -2569,10 +3130,14 @@ fn scan_tail(
             false
         }
     });
-    if !found {
-        return None;
+    TailScan {
+        excerpt: if found {
+            selected.into_iter().collect::<Vec<_>>().join(" ")
+        } else {
+            String::new()
+        },
+        latest_user,
     }
-    Some(selected.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 /// Pull verbatim user text out of each harness's JSONL dialect.
@@ -3798,6 +4363,18 @@ fn extract_morpheus_transcript_replay(path: &Path) -> Result<ConversationReplay>
         if trimmed.is_empty() {
             continue;
         }
+        if bytes_contain(trimmed.as_bytes(), b"\"session_lineage\"")
+            || bytes_contain(trimmed.as_bytes(), b"\"session_meta\"")
+        {
+            if let Ok(row) = serde_json::from_str::<Value>(trimmed) {
+                if matches!(
+                    row.get("kind").and_then(Value::as_str),
+                    Some("session_lineage" | "session_meta")
+                ) {
+                    continue;
+                }
+            }
+        }
         let Ok(msg) = serde_json::from_str::<PreviewMessage>(trimmed) else {
             continue;
         };
@@ -3963,7 +4540,101 @@ fn clamp_intent(text: String) -> String {
     format!("{head}{marker}{tail}")
 }
 
-fn preview_title(first: Option<&str>, last: Option<&str>) -> String {
+/// Strip leading `[MORPHEUS PLAN PROTOCOL]...---` and `[MORPHEUS HANDOFF ...]...---`
+/// wrapper blocks when deriving clean metadata (`opening_prompt`, `latest_prompt`,
+/// `title`). Verbatim replay is unaffected.
+pub fn strip_morpheus_wrappers(text: &str) -> String {
+    let mut rest = text.trim();
+    loop {
+        let starts_wrapper =
+            rest.starts_with("[MORPHEUS PLAN PROTOCOL]") || rest.starts_with("[MORPHEUS HANDOFF");
+        if !starts_wrapper {
+            break;
+        }
+        if let Some(sep) = find_wrapper_separator(rest) {
+            let after = rest[sep..].trim();
+            if !after.is_empty() {
+                rest = after;
+                continue;
+            }
+        }
+        break;
+    }
+    rest.to_string()
+}
+
+/// Find the byte offset immediately after a `---` separator line inside a
+/// Morpheus wrapper block.
+fn find_wrapper_separator(text: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "---" {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn clean_prompt_for_metadata(raw: &str) -> String {
+    let stripped = strip_morpheus_wrappers(raw);
+    let collapsed = collapse_whitespace(&stripped);
+    truncate_chars(&collapsed, MAX_EXCERPT_CHARS)
+}
+
+fn is_short_confirmation(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches(['!', '.', ',', '?']).trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "yes"
+            | "ok"
+            | "okay"
+            | "bet"
+            | "sure"
+            | "thanks"
+            | "thank you"
+            | "done"
+            | "go"
+            | "lgtm"
+            | "looks good"
+            | "proceed"
+            | "continue"
+            | "sounds good"
+            | "ship it"
+    ) {
+        return true;
+    }
+    let has_code_symbol = trimmed.chars().any(|ch| {
+        matches!(
+            ch,
+            '`' | '/'
+                | '\\'
+                | ':'
+                | '('
+                | ')'
+                | '_'
+                | '-'
+                | '='
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '#'
+                | '@'
+                | '$'
+                | '.'
+        )
+    });
+    trimmed.chars().count() <= 12 && !has_code_symbol
+}
+
+fn build_clean_title(first: Option<&str>, last: Option<&str>) -> String {
     let first = first
         .map(collapse_whitespace)
         .filter(|text| !text.is_empty());
@@ -3971,12 +4642,284 @@ fn preview_title(first: Option<&str>, last: Option<&str>) -> String {
         .map(collapse_whitespace)
         .filter(|text| !text.is_empty());
     let title = match (first, last) {
-        (Some(first), Some(last)) if first != last => format!("{first} … {last}"),
+        (Some(first), Some(last)) if first != last => {
+            if is_short_confirmation(&last) && !is_short_confirmation(&first) {
+                first
+            } else {
+                format!("{first} … {last}")
+            }
+        }
         (Some(first), _) => first,
         (None, Some(last)) => last,
         (None, None) => "untitled session".to_string(),
     };
     truncate_chars(&title, MAX_TITLE_CHARS)
+}
+
+fn encode_claude_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn encode_claude_project_dir_slashes(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|ch| if ch == '/' || ch == '\\' { '-' } else { ch })
+        .collect()
+}
+
+fn claude_project_dir_name(session_path: &Path) -> Option<&str> {
+    let mut parent = session_path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("subagents") {
+        parent = parent.parent()?;
+    }
+    let projects = parent.parent()?;
+    if projects.file_name().and_then(|n| n.to_str()) != Some("projects") {
+        return None;
+    }
+    parent.file_name()?.to_str()
+}
+
+fn qwen_project_dir_name(session_path: &Path) -> Option<&str> {
+    let mut parent = session_path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("chats") {
+        parent = parent.parent()?;
+    }
+    let projects = parent.parent()?;
+    if projects.file_name().and_then(|n| n.to_str()) != Some("projects") {
+        return None;
+    }
+    parent.file_name()?.to_str()
+}
+
+fn normalize_lexical_workspace(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return PathBuf::from("/");
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        PathBuf::from(trimmed)
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+fn find_git_root_in_process(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Precomputed workspace matcher for fast, zero-subprocess per-session checks
+/// across thousands of sessions (e.g. TUI `/resume` rendering and `session_recall`),
+/// enforcing nested independent git-repo boundaries with cached O(1) lookups.
+#[derive(Debug)]
+pub struct WorkspaceMatcher {
+    target_raw: PathBuf,
+    target_raw_str: String,
+    target_canon: PathBuf,
+    target_canon_str: String,
+    target_git_root: Option<PathBuf>,
+    target_git_root_str: Option<String>,
+    default_tabs: Vec<String>,
+    default_tab_prefixes: Vec<String>,
+    encoded_project_dirs: Vec<String>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+}
+
+impl Clone for WorkspaceMatcher {
+    fn clone(&self) -> Self {
+        Self {
+            target_raw: self.target_raw.clone(),
+            target_raw_str: self.target_raw_str.clone(),
+            target_canon: self.target_canon.clone(),
+            target_canon_str: self.target_canon_str.clone(),
+            target_git_root: self.target_git_root.clone(),
+            target_git_root_str: self.target_git_root_str.clone(),
+            default_tabs: self.default_tabs.clone(),
+            default_tab_prefixes: self.default_tab_prefixes.clone(),
+            encoded_project_dirs: self.encoded_project_dirs.clone(),
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl WorkspaceMatcher {
+    /// Precompute canonical workspace, canonical git root (in-process, zero
+    /// git subprocesses), default Morpheus tab names/prefixes, and Claude/Qwen
+    /// encoded project dir slugs once.
+    pub fn new(workspace: &Path) -> Self {
+        let target_raw = normalize_lexical_workspace(&workspace.to_string_lossy());
+        let target_raw_str = target_raw.to_string_lossy().into_owned();
+        let target_canon = canonical_workspace_path(workspace);
+        let target_canon_str = target_canon.to_string_lossy().into_owned();
+        let target_git_root =
+            find_git_root_in_process(&target_canon).map(|p| canonical_workspace_path(&p));
+        let target_git_root_str = target_git_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let mut default_tabs = Vec::new();
+        let mut push_tab = |tab: String| {
+            if !default_tabs.contains(&tab) {
+                default_tabs.push(tab);
+            }
+        };
+        push_tab(default_tab_for_workspace(&target_canon));
+        if let Some(ref root) = target_git_root {
+            push_tab(default_tab_for_workspace(root));
+        }
+        let default_tab_prefixes = default_tabs.iter().map(|tab| format!("{tab}-")).collect();
+
+        let mut encoded_project_dirs = Vec::new();
+        let mut push_encoded = |p: &Path| {
+            for slug in [
+                encode_claude_project_dir(p),
+                encode_claude_project_dir_slashes(p),
+            ] {
+                if !encoded_project_dirs.contains(&slug) {
+                    encoded_project_dirs.push(slug);
+                }
+            }
+        };
+        push_encoded(&target_canon);
+        if target_raw != target_canon {
+            push_encoded(&target_raw);
+        }
+        if let Some(ref root) = target_git_root {
+            push_encoded(root);
+        }
+
+        Self {
+            target_raw,
+            target_raw_str,
+            target_canon,
+            target_canon_str,
+            target_git_root,
+            target_git_root_str,
+            default_tabs,
+            default_tab_prefixes,
+            encoded_project_dirs,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn matches_fallback_without_workspace(&self, session: &ResumableSession) -> bool {
+        match session.source {
+            SessionSource::MorpheusTab => {
+                let matches_tab = |id: &str| {
+                    self.default_tabs.iter().any(|t| id == t)
+                        || self
+                            .default_tab_prefixes
+                            .iter()
+                            .any(|prefix| id.starts_with(prefix))
+                };
+                if matches_tab(&session.id) {
+                    return true;
+                }
+                if let Some(root_id) = session
+                    .lineage
+                    .as_deref()
+                    .and_then(|l| l.root_conversation_id.as_deref())
+                {
+                    if matches_tab(root_id) {
+                        return true;
+                    }
+                }
+                false
+            }
+            SessionSource::Claude => claude_project_dir_name(&session.path)
+                .is_some_and(|dir| self.encoded_project_dirs.iter().any(|s| s == dir)),
+            SessionSource::Qwen => qwen_project_dir_name(&session.path)
+                .is_some_and(|dir| self.encoded_project_dirs.iter().any(|s| s == dir)),
+            _ => false,
+        }
+    }
+
+    /// Workspace match enforcing nested independent git-repo boundaries with
+    /// zero git subprocesses and cached O(1) lookups per distinct workspace.
+    ///
+    /// Never matches subdirectories when the target workspace is not inside a
+    /// Git repository (e.g. `$HOME` or `~/Documents`).
+    pub fn matches(&self, session: &ResumableSession) -> bool {
+        if let Some(ws) = session
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if ws == self.target_canon_str
+                || ws == self.target_raw_str
+                || self.target_git_root_str.as_deref() == Some(ws)
+            {
+                return true;
+            }
+            if let Ok(cache) = self.cache.lock() {
+                if let Some(&hit) = cache.get(ws) {
+                    return hit;
+                }
+            }
+
+            let ws_path = normalize_lexical_workspace(ws);
+            let resolved_ws = canonical_workspace_path(&ws_path);
+            let matched = if let Some(ref target_root) = self.target_git_root {
+                if resolved_ws == *target_root {
+                    true
+                } else if !resolved_ws.starts_with(target_root) {
+                    false
+                } else {
+                    let mut crossed_nested_repo = false;
+                    for ancestor in resolved_ws.ancestors() {
+                        if ancestor == target_root {
+                            break;
+                        }
+                        if ancestor.join(".git").exists() {
+                            crossed_nested_repo = true;
+                            break;
+                        }
+                    }
+                    !crossed_nested_repo
+                }
+            } else {
+                resolved_ws == self.target_canon
+            };
+
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.insert(ws.to_string(), matched);
+            }
+            return matched;
+        }
+        self.matches_fallback_without_workspace(session)
+    }
+}
+
+/// Return `true` when `session` belongs to `workspace`:
+///
+/// 1. Explicit `session.workspace` matches `workspace` (exact canonical match,
+///    or same git repository root when `workspace` is inside a git repo —
+///    never crossing into nested independent git repos or leaking from `$HOME`).
+/// 2. Legacy `MorpheusTab` (without `session.workspace`) whose `id` matches
+///    `default_tab_for_workspace(workspace)` exactly or as a `"-"` prefix.
+/// 3. `Claude` or `Qwen` session (without `session.workspace`) stored under
+///    `~/.claude/projects/<encoded-cwd>/` or `~/.qwen/projects/<encoded-cwd>/chats/`
+///    matching `workspace` or its git root.
+pub fn session_matches_workspace(session: &ResumableSession, workspace: &Path) -> bool {
+    WorkspaceMatcher::new(workspace).matches(session)
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -5850,6 +6793,416 @@ mod tests {
         assert_eq!(replay.messages.len(), 2);
         assert_eq!(replay.messages[0].text, "Inspect omp session");
         assert_eq!(replay.messages[1].text, "Inspected cleanly.");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_attribution_clean_titles_verified_marks_and_query_filters() {
+        let root = crate::test_support::temp_dir("sessions-workspace-meta");
+        let repo_a = root.join("repo-alpha");
+        let repo_a_sub = repo_a.join("crates/core");
+        let repo_b = root.join("repo-beta");
+        let state = root.join("state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&repo_a_sub).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_a)
+            .status()
+            .expect("git init repo_a")
+            .success());
+
+        let repo_a_canon = canonical_workspace_path(&repo_a);
+        let repo_b_canon = canonical_workspace_path(&repo_b);
+
+        // 1. MorpheusTab with idempotent session_meta, handoff wrapper, short confirmation, and verified marks.
+        record_morpheus_session_workspace(&state, "host", "tab-a", &repo_a).unwrap();
+        record_morpheus_session_workspace(&state, "host", "tab-a", &repo_a).unwrap();
+        let transcript_path = morpheus_transcript_path(&state, "host", "tab-a");
+        let meta_lines: Vec<String> = std::fs::read_to_string(&transcript_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            meta_lines.len(),
+            1,
+            "record_morpheus_session_workspace must be idempotent"
+        );
+
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "tab-a",
+            PreviewRole::User,
+            None,
+            "[MORPHEUS HANDOFF from=claude]\nPrevious context\n---\nFix the SQLite WAL checkpoint deadlock",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "tab-a",
+            PreviewRole::Assistant,
+            Some("morpheus"),
+            "Fixed WAL checkpoint.",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(&state, "host", "tab-a", PreviewRole::User, None, "lgtm!")
+            .unwrap();
+
+        // Companion ledger with 2 Marked + 1 Unmarked rows.
+        let ledger_path = morpheus_ledger_path(&state, "host", "tab-a");
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ledger_path,
+            concat!(
+                "{\"seq\":1,\"kind\":\"MarkRecorded\",\"mark_state\":\"Marked\",\"mark\":{\"claim\":\"c1\"}}\n",
+                "{\"seq\":2,\"kind\":\"MarkRecorded\",\"mark_state\":\"Unmarked\",\"mark\":{\"claim\":\"c2\"}}\n",
+                "{\"seq\":3,\"kind\":\"MarkRecorded\",\"mark_state\":\"Marked\",\"mark\":{\"claim\":\"c3\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        // 2. Legacy MorpheusTab without session_meta, matched by default_tab_for_workspace.
+        let legacy_tab = default_tab_for_workspace(&repo_a);
+        let legacy_fork = format!("{legacy_tab}-fork1");
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            &legacy_fork,
+            PreviewRole::User,
+            None,
+            "Legacy tab prompt",
+        )
+        .unwrap();
+
+        // 3. Codex session (oversized session_meta > 8KB) for repo_a.
+        let codex_file = home.join(".codex/sessions/2026/12/codex-a.jsonl");
+        std::fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        let big_instructions = "x".repeat(10 * 1024);
+        std::fs::write(
+            &codex_file,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{},\"instructions\":\"{big_instructions}\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Refactor parser\"}}]}}}}\n",
+                serde_json::to_string(&repo_a_canon.to_string_lossy().as_ref()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // 4. Claude session for repo_b (no cwd field, matched by encoded project dir).
+        let encoded_b = encode_claude_project_dir(&repo_b_canon);
+        let claude_b = home
+            .join(".claude/projects")
+            .join(&encoded_b)
+            .join("claude-b.jsonl");
+        std::fs::create_dir_all(claude_b.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_b,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Beta repo secret work\"}}\n",
+        )
+        .unwrap();
+
+        // 5. Agy session with Command Working Directory metadata for repo_a_sub.
+        let agy_file = home
+            .join(".gemini/antigravity-cli/brain/agy-ws-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(agy_file.parent().unwrap()).unwrap();
+        let agy_content = format!(
+            "<USER_REQUEST>\nAudit FTS5 ranking\n</USER_REQUEST>\nCommand Working Directory: {}\n",
+            repo_a_sub.display()
+        );
+        std::fs::write(
+            &agy_file,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":{}}}\n",
+                serde_json::to_string(&agy_content).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let sessions = discover_resumable_sessions_in(&state, "host", &home);
+
+        let tab_a = sessions.iter().find(|s| s.id == "tab-a").unwrap();
+        assert_eq!(
+            tab_a.workspace.as_deref(),
+            Some(repo_a_canon.to_string_lossy().as_ref())
+        );
+        assert_eq!(tab_a.verified_marks, 2);
+        assert_eq!(
+            tab_a.opening_prompt,
+            "Fix the SQLite WAL checkpoint deadlock"
+        );
+        assert_eq!(tab_a.latest_prompt, "lgtm!");
+        assert_eq!(
+            tab_a.title, "Fix the SQLite WAL checkpoint deadlock",
+            "short confirmation 'lgtm!' must not overwrite richer opening_prompt"
+        );
+        assert!(session_matches_workspace(tab_a, &repo_a));
+        assert!(!session_matches_workspace(tab_a, &repo_b));
+        // Replay remains verbatim and skips session_meta.
+        let replay = extract_conversation_replay(&tab_a.path, SessionSource::MorpheusTab).unwrap();
+        assert_eq!(replay.messages.len(), 3);
+        assert!(replay.messages[0].text.contains("[MORPHEUS HANDOFF"));
+
+        let legacy = sessions.iter().find(|s| s.id == legacy_fork).unwrap();
+        assert!(session_matches_workspace(legacy, &repo_a));
+        assert!(!session_matches_workspace(legacy, &repo_b));
+
+        let codex = sessions.iter().find(|s| s.id == "codex-a").unwrap();
+        assert!(session_matches_workspace(codex, &repo_a));
+        assert!(!session_matches_workspace(codex, &repo_b));
+
+        let claude = sessions.iter().find(|s| s.id == "claude-b").unwrap();
+        assert!(session_matches_workspace(claude, &repo_b));
+        assert!(!session_matches_workspace(claude, &repo_a));
+
+        let agy = sessions.iter().find(|s| s.id == "agy-ws-1").unwrap();
+        assert!(session_matches_workspace(agy, &repo_a));
+        assert!(!session_matches_workspace(agy, &repo_b));
+
+        // ParsedSessionQuery supports repo:, workspace:, and since:<dur>.
+        let q_repo = ParsedSessionQuery::parse("repo:repo-alpha since:7d");
+        assert_eq!(q_repo.project.as_deref(), Some("repo-alpha"));
+        assert!(q_repo.after_unix_ms.is_some());
+        assert!(q_repo.matches_filters(tab_a));
+        assert!(!q_repo.matches_filters(claude));
+
+        assert!(ParsedSessionQuery::parse("since:30m")
+            .after_unix_ms
+            .is_some());
+        assert!(ParsedSessionQuery::parse("since:2w")
+            .after_unix_ms
+            .is_some());
+        assert!(ParsedSessionQuery::parse("since:24h")
+            .after_unix_ms
+            .is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_since_unix_ms_is_utf8_safe_and_rejects_invalid_or_overflow() {
+        let now_ms = 1_800_000_000_000u64;
+        assert_eq!(parse_since_unix_ms("60s", now_ms), Some(now_ms - 60_000));
+        assert_eq!(parse_since_unix_ms("30m", now_ms), Some(now_ms - 1_800_000));
+        assert_eq!(
+            parse_since_unix_ms("24h", now_ms),
+            Some(now_ms - 86_400_000)
+        );
+        assert_eq!(
+            parse_since_unix_ms("7d", now_ms),
+            Some(now_ms - 7 * 86_400_000)
+        );
+        assert_eq!(
+            parse_since_unix_ms("2w", now_ms),
+            Some(now_ms - 14 * 86_400_000)
+        );
+        assert!(parse_since_unix_ms("2026-03-15", now_ms).is_some());
+        assert!(parse_since_unix_ms("2024-02-29", now_ms).is_some());
+
+        // Multi-byte UTF-8 suffixes must return None without ever panicking.
+        assert_eq!(parse_since_unix_ms("7天", now_ms), None);
+        assert_eq!(parse_since_unix_ms("é", now_ms), None);
+        assert_eq!(parse_since_unix_ms("1🔥", now_ms), None);
+        // Zero, overflow, and invalid calendar dates must return None.
+        assert_eq!(parse_since_unix_ms("0d", now_ms), None);
+        assert_eq!(parse_since_unix_ms("99999999999999999999w", now_ms), None);
+        assert_eq!(parse_since_unix_ms("2025-02-29", now_ms), None);
+        assert_eq!(parse_since_unix_ms("2026-13-01", now_ms), None);
+        assert_eq!(parse_since_unix_ms("", now_ms), None);
+
+        // ParsedSessionQuery must not panic on UTF-8 since: values.
+        let parsed = ParsedSessionQuery::parse("since:7天 hello");
+        assert!(parsed.after_unix_ms.is_none());
+        assert_eq!(parsed.text.as_deref(), Some("since:7天 hello"));
+    }
+
+    #[test]
+    fn workspace_matcher_enforces_git_boundary_and_qwen_project_slug() {
+        let root = crate::test_support::temp_dir("ws-git-boundary");
+        let non_git_parent = root.join("documents");
+        let outer_repo = non_git_parent.join("outer-repo");
+        let outer_sub = outer_repo.join("packages").join("app");
+        let nested_repo = outer_repo.join("nested-repo");
+        std::fs::create_dir_all(&outer_sub).unwrap();
+        std::fs::create_dir_all(&nested_repo).unwrap();
+
+        let init_git = |dir: &Path| {
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status()
+                .expect("git init");
+            assert!(status.success());
+        };
+        init_git(&outer_repo);
+        init_git(&nested_repo);
+
+        let make_session =
+            |ws: Option<&Path>, source: SessionSource, path: PathBuf| ResumableSession {
+                is_child: false,
+                id: "s1".into(),
+                source,
+                source_label: "s1".into(),
+                title: "t".into(),
+                excerpt: String::new(),
+                path,
+                updated_unix_ms: 1,
+                turns: 1,
+                lineage: None,
+                workspace: ws.map(|p| p.display().to_string()),
+                opening_prompt: String::new(),
+                latest_prompt: String::new(),
+                verified_marks: 0,
+            };
+
+        let outer_session = make_session(
+            Some(&outer_repo),
+            SessionSource::MorpheusTab,
+            root.join("a"),
+        );
+        let outer_sub_session =
+            make_session(Some(&outer_sub), SessionSource::MorpheusTab, root.join("b"));
+        let nested_session = make_session(
+            Some(&nested_repo),
+            SessionSource::MorpheusTab,
+            root.join("c"),
+        );
+
+        // Running from a non-git parent (like $HOME or ~/Documents) must NEVER leak nested repos.
+        assert!(!session_matches_workspace(&outer_session, &non_git_parent));
+        assert!(!session_matches_workspace(&nested_session, &non_git_parent));
+        let non_git_matcher = WorkspaceMatcher::new(&non_git_parent);
+        assert!(!non_git_matcher.matches(&outer_session));
+        assert!(!non_git_matcher.matches(&nested_session));
+
+        // Outer repo matches its own non-repo subdirectory, but NEVER leaks nested independent git repo.
+        assert!(session_matches_workspace(&outer_sub_session, &outer_repo));
+        assert!(!session_matches_workspace(&nested_session, &outer_repo));
+
+        let outer_matcher = WorkspaceMatcher::new(&outer_repo);
+        assert!(outer_matcher.matches(&outer_session));
+        assert!(outer_matcher.matches(&outer_sub_session));
+        assert!(!outer_matcher.matches(&nested_session));
+        // Repeated check hits the cache and returns the same boundary decision.
+        assert!(!outer_matcher.matches(&nested_session));
+
+        // Nested repo deep subdirectory also stays isolated from outer repo.
+        let nested_sub = nested_repo.join("deep/sub");
+        std::fs::create_dir_all(&nested_sub).unwrap();
+        let nested_sub_session = make_session(
+            Some(&nested_sub),
+            SessionSource::MorpheusTab,
+            root.join("c2"),
+        );
+        assert!(!outer_matcher.matches(&nested_sub_session));
+        assert!(!session_matches_workspace(&nested_sub_session, &outer_repo));
+
+        // Deleted subdirectory session `outer_repo/old_subdir` still matches `outer_repo`.
+        let deleted_sub = outer_repo.join("old_subdir");
+        let deleted_sub_session = make_session(
+            Some(&deleted_sub),
+            SessionSource::MorpheusTab,
+            root.join("d"),
+        );
+        assert!(outer_matcher.matches(&deleted_sub_session));
+        assert!(session_matches_workspace(&deleted_sub_session, &outer_repo));
+
+        // Sibling / unrelated repo matches false (zero git subprocesses).
+        let sibling_repo = non_git_parent.join("sibling-repo");
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        init_git(&sibling_repo);
+        let sibling_session = make_session(
+            Some(&sibling_repo),
+            SessionSource::MorpheusTab,
+            root.join("e"),
+        );
+        assert!(!outer_matcher.matches(&sibling_session));
+        assert!(!session_matches_workspace(&sibling_session, &outer_repo));
+
+        // Qwen session without explicit workspace matches via encoded project dir slug.
+        let outer_canon = canonical_workspace_path(&outer_repo);
+        let qwen_slug = encode_claude_project_dir(&outer_canon);
+        let qwen_path = root
+            .join(".qwen")
+            .join("projects")
+            .join(qwen_slug)
+            .join("chats")
+            .join("qwen-1.jsonl");
+        let qwen_session = make_session(None, SessionSource::Qwen, qwen_path);
+        assert!(session_matches_workspace(&qwen_session, &outer_repo));
+        assert!(outer_matcher.matches(&qwen_session));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen_harness_filter_alias_and_fork_preserves_session_meta_at_line_one() {
+        assert!(SessionSource::Qwen.matches_harness_filter("qwen"));
+        assert!(SessionSource::Qwen.matches_harness_filter("qwen-code"));
+        assert!(SessionSource::Qwen.matches_harness_filter("QWEN"));
+        assert!(!SessionSource::Qwen.matches_harness_filter("claude"));
+
+        let root = crate::test_support::temp_dir("qwen-and-fork-meta");
+        let state = root.join("state");
+        let home = root.join("home");
+        let repo = root.join("my-repo");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Seed a large (>70KB) transcript with workspace: session_meta MUST be on line 1.
+        let big_body = "x".repeat(70 * 1024);
+        let msgs = vec![PreviewMessage {
+            role: PreviewRole::User,
+            label: None,
+            acp_session_id: None,
+            text: big_body,
+            tools: Vec::new(),
+            model: None,
+            footer: None,
+            thought: None,
+        }];
+        assert!(seed_morpheus_transcript_with_workspace(
+            &state,
+            "host",
+            "seeded-tab",
+            &msgs,
+            Some(&repo)
+        )
+        .unwrap());
+        let seeded_raw =
+            std::fs::read_to_string(morpheus_transcript_path(&state, "host", "seeded-tab"))
+                .unwrap();
+        let first_line = seeded_raw.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("\"kind\":\"session_meta\""),
+            "session_meta must be line 1 before messages, got: {first_line}"
+        );
+
+        // Forking preserves session_meta on line 1 while stripping session_lineage.
+        assert!(
+            copy_morpheus_transcript_for_fork(&state, "host", "seeded-tab", "forked-tab").unwrap()
+        );
+        let forked_raw =
+            std::fs::read_to_string(morpheus_transcript_path(&state, "host", "forked-tab"))
+                .unwrap();
+        let fork_first = forked_raw.lines().next().unwrap_or("");
+        assert!(
+            fork_first.contains("\"kind\":\"session_meta\""),
+            "forked transcript must preserve session_meta on line 1, got: {fork_first}"
+        );
+        let discovered = discover_resumable_sessions_in(&state, "host", &home);
+        let fork_sess = discovered
+            .iter()
+            .find(|s| s.id == "forked-tab")
+            .expect("forked tab discovered");
+        assert!(session_matches_workspace(fork_sess, &repo));
 
         let _ = std::fs::remove_dir_all(&root);
     }

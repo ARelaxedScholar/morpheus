@@ -30,9 +30,9 @@ fn elided_token_count_exec(req: SightRequest) -> (n: u64)
 }
 
 /// Executable shaping arithmetic, matching the frozen pure function.
-fn compute_shaped_metrics_exec(req: SightRequest, remaining_fuel: u64) -> (m: ShapedMetrics)
+fn compute_shaped_metrics_exec(req: SightRequest) -> (m: ShapedMetrics)
     ensures
-        m == crate::spec::compute_shaped_metrics(req, remaining_fuel),
+        m == crate::spec::compute_shaped_metrics(req),
 {
     let elided = elided_token_count_exec(req);
     let step1 = sat_sub_exec(req.input_prefix_tokens, req.tool_strip_tokens);
@@ -40,7 +40,6 @@ fn compute_shaped_metrics_exec(req: SightRequest, remaining_fuel: u64) -> (m: Sh
     let step3 = sat_sub_exec(step2, elided);
     ShapedMetrics {
         output_prefix_tokens: step3,
-        next_fuel: sat_sub_exec(remaining_fuel, 1u64),
         elided_tokens: elided,
     }
 }
@@ -176,13 +175,9 @@ impl crate::spec::SightPolicy for DefaultSightPolicy {
         grant: Grant,
         adapter: AdapterCapabilities,
         current_epoch: u64,
-        remaining_fuel: u64,
     ) -> (res: SightDecision) {
         proof {
-            crate::spec::lemma_shaped_prefix_never_grows(req, remaining_fuel);
-            if remaining_fuel > 0 {
-                crate::spec::lemma_sat_sub_one(remaining_fuel);
-            }
+            crate::spec::lemma_shaped_prefix_never_grows(req);
         }
         // Lazy, priority-ordered gate: each predicate is evaluated only after
         // every higher-priority gate has passed. Metrics are computed only on
@@ -191,8 +186,6 @@ impl crate::spec::SightPolicy for DefaultSightPolicy {
             SightDecision::Refused(RefusalReason::UnknownHarness)
         } else if req.policy_epoch != current_epoch || grant.policy_epoch != current_epoch {
             SightDecision::Refused(RefusalReason::StalePolicy)
-        } else if remaining_fuel == 0u64 || remaining_fuel > grant.max_fuel {
-            SightDecision::Refused(RefusalReason::BudgetExhausted)
         } else if freehand_on(req.policy.freehand) && tier_is_lower(req.tier) {
             SightDecision::Refused(RefusalReason::BelowTierCrossover)
         } else if !adapter_axis_available_exec(grant, adapter, req.policy) {
@@ -208,7 +201,7 @@ impl crate::spec::SightPolicy for DefaultSightPolicy {
         {
             SightDecision::Refused(RefusalReason::UnboundReceipt)
         } else {
-            SightDecision::Allowed(compute_shaped_metrics_exec(req, remaining_fuel))
+            SightDecision::Allowed(compute_shaped_metrics_exec(req))
         }
     }
 }

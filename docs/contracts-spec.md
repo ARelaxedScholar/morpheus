@@ -158,7 +158,7 @@ Properties that are non-negotiable:
    the request leaves, never by instructing the model to decline.
 4. **Typed refusals, closed vocabulary:**
    `below_tier_crossover`, `toolset_not_granted`, `prompt_section_not_granted`,
-   `unbound_receipt`, `stale_policy`, `unknown_harness`, `budget_exhausted`,
+   `unbound_receipt`, `stale_policy`, `unknown_harness`,
    `unsupported_adapter_axis`, `malformed_barricade_artifact`.
 
 ## 3. Mark contract — what counts as done

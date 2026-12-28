@@ -85,7 +85,6 @@ fn bash_tool_strips_host_secrets_and_herdr_env() {
         allow_edg: true,
         allow_budget_meter: true,
         policy_epoch: 0,
-        max_fuel: 10,
     };
     let policy = PolicyAxes {
         freehand: FreehandMode::Off,

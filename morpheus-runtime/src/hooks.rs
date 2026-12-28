@@ -1621,7 +1621,6 @@ impl HookRegistry {
             "role": input.role,
             "request_id": input.request_id,
             "turn": input.turn,
-            "remaining_fuel": input.remaining_fuel,
             "message_count": input.message_count,
         });
         let mut out = PreInvocationOutcome::default();
@@ -1680,7 +1679,6 @@ impl HookRegistry {
             "role": input.role,
             "request_id": input.request_id,
             "turn": input.turn,
-            "remaining_fuel": input.remaining_fuel,
             "assistant_text": input.assistant_text,
             "tool_call_count": input.tool_call_count,
         });
@@ -1744,7 +1742,6 @@ impl HookRegistry {
             "role": input.role,
             "request_id": input.request_id,
             "turn": input.turn,
-            "remaining_fuel": input.remaining_fuel,
             "final_text": input.final_text,
             "goal": input.goal,
         });
@@ -1865,7 +1862,6 @@ pub struct PreInvocationInput {
     pub role: String,
     pub request_id: String,
     pub turn: u64,
-    pub remaining_fuel: u64,
     pub message_count: usize,
 }
 
@@ -1882,7 +1878,6 @@ pub struct PostInvocationInput {
     pub role: String,
     pub request_id: String,
     pub turn: u64,
-    pub remaining_fuel: u64,
     pub assistant_text: String,
     pub tool_call_count: usize,
 }
@@ -1900,7 +1895,6 @@ pub struct StopInput {
     pub role: String,
     pub request_id: String,
     pub turn: u64,
-    pub remaining_fuel: u64,
     pub final_text: String,
     pub goal: Option<String>,
 }

@@ -1704,7 +1704,6 @@ pub struct CallContext {
     pub tier: ModelTier,
     pub policy: PolicyAxes,
     pub policy_epoch: u64,
-    pub remaining_fuel: u64,
     pub input_prefix_tokens: u64,
     pub elide_receipt_requested: bool,
     pub receipt_handle_bound: bool,
@@ -1746,7 +1745,6 @@ impl CallContext {
             tier,
             policy,
             policy_epoch: 0,
-            remaining_fuel: 1,
             input_prefix_tokens: 0,
             elide_receipt_requested: false,
             receipt_handle_bound: false,
@@ -1796,13 +1794,7 @@ fn evaluate(
     current_epoch: u64,
 ) -> Result<std::result::Result<ShapedMetrics, RefusalReason>> {
     let sight = ctx.sight_request(spec);
-    match DefaultSightPolicy::evaluate_sight(
-        sight,
-        grant,
-        spec.capabilities,
-        current_epoch,
-        ctx.remaining_fuel,
-    ) {
+    match DefaultSightPolicy::evaluate_sight(sight, grant, spec.capabilities, current_epoch) {
         morpheus_core::SightDecision::Allowed(metrics) => Ok(Ok(metrics)),
         morpheus_core::SightDecision::Refused(reason) => Ok(Err(reason)),
     }
@@ -1970,9 +1962,6 @@ impl<'a> WireOverlay<'a> {
             tier: shaped.tier,
             policy: shaped.policy,
             policy_epoch: shaped.sight.policy_epoch,
-            // Delivery re-checks the same gates; the shaped call already spent
-            // its fuel unit, so delivery must not be refused for fuel=0.
-            remaining_fuel: shaped.metrics.next_fuel.max(1),
             input_prefix_tokens: shaped.sight.input_prefix_tokens,
             elide_receipt_requested: shaped.sight.elide_receipt_requested,
             receipt_handle_bound: shaped.sight.receipt_handle_bound,
@@ -4089,11 +4078,10 @@ mod tests {
             allow_edg: true,
             allow_budget_meter: true,
             policy_epoch: epoch,
-            max_fuel: 100,
         }
     }
 
-    fn context(policy: PolicyAxes, fuel: u64) -> CallContext {
+    fn context(policy: PolicyAxes) -> CallContext {
         let mut ctx = CallContext::new(
             "req_test",
             "reasonix",
@@ -4103,7 +4091,6 @@ mod tests {
             policy,
         );
         ctx.policy_epoch = 7;
-        ctx.remaining_fuel = fuel;
         ctx.input_prefix_tokens = 1000;
         ctx
     }
@@ -4534,7 +4521,7 @@ program = "wire"
         let overlay = WireOverlay::new(&ledger, &memory);
         let spec = harness_spec("reasonix").unwrap();
 
-        let mut ctx = context(axes(FreehandMode::On, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::On, 0, 0));
         ctx.tier = ModelTier::Lower;
         ctx.harness = "reasonix".into();
         ctx.model = "deepseek-v4.1-flash".into();
@@ -4559,7 +4546,7 @@ program = "wire"
         let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
         let cli = NativeCli::new(&ledger);
         let spec = harness_spec("claude").unwrap();
-        let mut ctx = context(axes(FreehandMode::On, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::On, 0, 0));
         ctx.harness = "claude".into();
         ctx.model = "claude-opus".into();
         let err = cli
@@ -4587,7 +4574,7 @@ program = "wire"
         let cli = NativeCli::new(&ledger);
         let spec = harness_spec("agy").unwrap();
         // terminal = bit 0; identity = bit 0.
-        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b001), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b001));
         ctx.harness = "agy".into();
 
         let err = cli
@@ -4618,7 +4605,7 @@ program = "wire"
             ]
         });
 
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.elide_receipt_requested = true;
         ctx.receipt_handle_bound = false;
         let err = overlay
@@ -4651,7 +4638,7 @@ program = "wire"
         let overlay = WireOverlay::new(&ledger, &memory);
         let spec = harness_spec("reasonix").unwrap();
         // terminal = bit 0, file = bit 1; identity = bit 0, safety = bit 2.
-        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b011), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b011));
         ctx.harness = "reasonix".into();
 
         let shaped = overlay
@@ -5155,7 +5142,7 @@ program = "wire"
 
         let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "fake".into();
 
         let mut lines: Vec<String> = Vec::new();
@@ -5877,7 +5864,7 @@ allow = ["--auto"]
 
         let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "claude".into();
 
         let mut saw_line = false;
@@ -6049,7 +6036,7 @@ allow = ["--auto"]
 
         let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "claude".into();
 
         // Test both cancellable (sync_channel) and non-cancellable paths.
@@ -6162,7 +6149,7 @@ allow = ["--auto"]
 
         let ledger = SightLedger::open(dir.join("logs"), "agy", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "agy".into();
 
         let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -6259,7 +6246,7 @@ allow = ["--auto"]
         }));
         let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "claude".into();
 
         let result = cli
@@ -6590,7 +6577,7 @@ allow = ["--auto"]
                     thinking_flag: None,
                 }),
             }));
-            let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+            let mut ctx = context(axes(FreehandMode::Off, 0, 0));
             ctx.harness = name.into();
 
             let res = cli
@@ -6669,7 +6656,6 @@ allow = ["--auto"]
 
         let metrics = ShapedMetrics {
             output_prefix_tokens: 10,
-            next_fuel: 9,
             elided_tokens: 0,
         };
 
@@ -6764,7 +6750,7 @@ allow = ["--auto"]
 
         let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
         let cli = NativeCli::new(&ledger);
-        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0));
         ctx.harness = "test-bg-cli".into();
 
         let started = Instant::now();
