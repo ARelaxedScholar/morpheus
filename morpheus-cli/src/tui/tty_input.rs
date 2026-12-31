@@ -130,23 +130,19 @@ mod unix {
         /// arrives during startup stays queued in `self.pending_events`.
         pub(super) fn query_keyboard_enhancement(&mut self, timeout: Duration) -> bool {
             const QUERY: &[u8] = b"\x1B[?u\x1B[c";
-            let wrote = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .and_then(|mut f| {
-                    f.write_all(QUERY)?;
-                    f.flush()
-                });
-            if wrote.is_err() {
+            let wrote = if self.close_tty_on_drop {
+                write_all_fd(self.tty_fd, QUERY)
+            } else if self.tty_fd == libc::STDIN_FILENO
+                // SAFETY: `isatty` is a pure descriptor check on `STDOUT_FILENO`.
+                && unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+            {
                 let mut stdout = io::stdout();
-                if stdout
-                    .write_all(QUERY)
-                    .and_then(|_| stdout.flush())
-                    .is_err()
-                {
-                    return false;
-                }
+                stdout.write_all(QUERY).and_then(|_| stdout.flush())
+            } else {
+                write_all_fd(self.tty_fd, QUERY)
+            };
+            if wrote.is_err() {
+                return false;
             }
 
             let deadline = Instant::now() + timeout;
@@ -502,6 +498,28 @@ mod unix {
             }
             return Ok(rc as usize);
         }
+    }
+
+    fn write_all_fd(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            // SAFETY: `bytes` is a valid readable slice for the duration of `libc::write`.
+            let rc = unsafe { libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write bytes to tty fd",
+                ));
+            }
+            bytes = &bytes[rc as usize..];
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1427,6 +1445,170 @@ mod unix {
 
             assert_eq!(reconstructed, msg);
             assert!(submitted, "PTY trailing Enter must never stay stranded");
+        }
+
+        fn open_raw_pty() -> (libc::c_int, libc::c_int) {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            // SAFETY: `openpty` initializes `master` and `slave` descriptors.
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0, "openpty failed");
+            // Put slave into raw mode just like `TerminalGuard::enter`.
+            unsafe {
+                let mut tio: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(slave, &mut tio), 0);
+                libc::cfmakeraw(&mut tio);
+                assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &tio), 0);
+            }
+            (master, slave)
+        }
+
+        fn read_exact_with_timeout(fd: RawFd, expected_len: usize, timeout: Duration) -> Vec<u8> {
+            let deadline = Instant::now() + timeout;
+            let mut out = Vec::with_capacity(expected_len);
+            let mut buf = [0u8; 64];
+            while out.len() < expected_len {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(i32::MAX as u128)
+                    .max(1) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid single `pollfd`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll on PTY master failed: {err}");
+                }
+                if rc == 0 {
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    let want = (expected_len - out.len()).min(buf.len());
+                    let n = read_once(fd, &mut buf[..want]).expect("read PTY master");
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                } else {
+                    break;
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn openpty_query_keyboard_enhancement_writes_to_pty_and_drains_kitty_and_da1_replies() {
+            const EXPECTED_QUERY: &[u8] = b"\x1B[?u\x1B[c";
+            let (master, slave) = open_raw_pty();
+
+            let peer = std::thread::spawn(move || {
+                let received =
+                    read_exact_with_timeout(master, EXPECTED_QUERY.len(), Duration::from_secs(2));
+                if received == EXPECTED_QUERY {
+                    write_all_fd(master, b"\x1B[?0u\x1B[?62;22c").expect("write kitty + DA1 reply");
+                }
+                received
+            });
+
+            let mut reader = UnixTtyEventReader::from_raw_fd_for_test(slave).expect("pty reader");
+            let supported = reader.query_keyboard_enhancement(Duration::from_millis(250));
+            let received = peer.join().expect("peer thread");
+
+            assert_eq!(
+                received, EXPECTED_QUERY,
+                "query_keyboard_enhancement must write CSI ? u + CSI c to the bound PTY, never /dev/tty"
+            );
+            assert!(
+                supported,
+                "Kitty CSI ? 0 u + DA1 reply must report keyboard enhancement support"
+            );
+            assert!(
+                reader.pending_events.is_empty(),
+                "both Kitty and DA1 replies must be drained without leaking into pending_events"
+            );
+            assert!(
+                !reader
+                    .poll(Duration::from_millis(20))
+                    .expect("post-query poll"),
+                "no leftover reply bytes should remain readable on the PTY"
+            );
+
+            drop(reader);
+            // SAFETY: closing test PTY descriptors after reader and peer thread finish.
+            unsafe {
+                let _ = libc::close(master);
+                let _ = libc::close(slave);
+            }
+        }
+
+        #[test]
+        fn openpty_query_keyboard_enhancement_da1_only_returns_false_and_preserves_keypress() {
+            const EXPECTED_QUERY: &[u8] = b"\x1B[?u\x1B[c";
+            let (master, slave) = open_raw_pty();
+
+            let peer = std::thread::spawn(move || {
+                let received =
+                    read_exact_with_timeout(master, EXPECTED_QUERY.len(), Duration::from_secs(2));
+                if received == EXPECTED_QUERY {
+                    write_all_fd(master, b"\x1B[?62;22cq")
+                        .expect("write DA1-only reply plus user keypress");
+                }
+                received
+            });
+
+            let mut reader = UnixTtyEventReader::from_raw_fd_for_test(slave).expect("pty reader");
+            let supported = reader.query_keyboard_enhancement(Duration::from_millis(250));
+            let received = peer.join().expect("peer thread");
+
+            assert_eq!(
+                received, EXPECTED_QUERY,
+                "query_keyboard_enhancement must write CSI ? u + CSI c to the bound PTY"
+            );
+            assert!(
+                !supported,
+                "DA1-only reply without CSI ? flags u must report unsupported"
+            );
+            assert!(
+                reader
+                    .poll(Duration::from_millis(50))
+                    .expect("poll trailing keypress"),
+                "real user keypress sent right after DA1 reply must be preserved"
+            );
+            assert_eq!(
+                reader.read().expect("read trailing keypress"),
+                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()))
+            );
+            assert!(
+                !reader.poll(Duration::ZERO).expect("zero poll"),
+                "no extra events should follow the preserved keypress"
+            );
+
+            drop(reader);
+            // SAFETY: closing test PTY descriptors after reader and peer thread finish.
+            unsafe {
+                let _ = libc::close(master);
+                let _ = libc::close(slave);
+            }
         }
     }
 }
