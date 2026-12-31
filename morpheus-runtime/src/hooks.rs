@@ -2541,7 +2541,7 @@ pub fn spawn_in_own_process_group(_command: &mut Command) {}
 /// group `pid` after the leader exits, escalating from `SIGTERM` to `SIGKILL`
 /// only when processes remain in the group.
 #[cfg(unix)]
-pub(crate) fn terminate_process_group(pid: u32) {
+pub fn terminate_process_group(pid: u32) {
     let pgid = pid as libc::pid_t;
     if pgid <= 0 {
         return;
@@ -2564,7 +2564,7 @@ pub(crate) fn terminate_process_group(pid: u32) {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn terminate_process_group(_pid: u32) {}
+pub fn terminate_process_group(_pid: u32) {}
 
 /// Terminate the child and every process in its dedicated process group
 /// (`SIGTERM`, brief grace window, then `SIGKILL`) and reap the direct child.

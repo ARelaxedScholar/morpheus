@@ -5572,7 +5572,7 @@ fn incremental_supervisor_repairs_and_rechecks_without_a_second_user_turn() {
             r#"#!/bin/sh
 case "$*" in
   *"MORPHEUS PLAN PROTOCOL"*) echo '{}' ;;
-  *"action limit reached"*) echo '{}' ;;
+  *"verdict=PASS"*) echo '{}' ;;
   *"corrected-output"*) echo '{}' ;;
   *"NEEDS_FIX"*'read-only reviewer requested repair'*) echo '{}' ;;
   *"initial-output"*) echo '{}' ;;

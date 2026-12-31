@@ -6,6 +6,7 @@
 pub mod barricade;
 pub mod grant;
 pub mod mark;
+pub mod memory;
 pub mod sight;
 pub mod sim;
 pub mod spec;
@@ -13,6 +14,13 @@ pub mod spec;
 pub use barricade::DefaultBarricadePolicy;
 pub use grant::DefaultGrantPolicy;
 pub use mark::DefaultMarkPolicy;
+pub use memory::{
+    admit_claim, apply_forget, apply_supersede_or_contest, authority_at_least, authority_rank,
+    can_mutate_store, check_authority_relabel, claim_is_live, evaluate_store_compat, is_valid_at,
+    min_authority, supersession_outcome_record, synthesized_authority, valid_claim_record,
+    ClaimAdmissionRequest, ClaimKernelRecord, ClaimMutationOp, ClaimStatus, MemoryAuthority,
+    MemoryRefusal, StoreAccessMode, StoreVersionHeader, SupersessionOutcome,
+};
 pub use sight::DefaultSightPolicy;
 pub use sim::{
     append_accepted_attempt, apply_crsi_round, clone_entry_record, clone_entry_records,

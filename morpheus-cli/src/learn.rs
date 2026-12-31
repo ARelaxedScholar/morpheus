@@ -174,7 +174,7 @@ type Distiller = (String, Box<dyn Provider>);
 
 /// Resolve the model route and, when there is none, why — so `learn` can name
 /// the missing key instead of reporting a vague absence.
-fn distiller(
+pub(crate) fn distiller(
     engine: &MorpheusEngine,
     choice: &ModelChoice,
     provider_override: Option<&str>,

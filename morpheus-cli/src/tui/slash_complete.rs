@@ -55,6 +55,8 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/review", "[uncommitted|branch [base]|<rev>]  read-only ranked P0-P3 code review sweep"),
     ("/annotate", "[list|clear|send|<path:line> <note>]  manage line-pinned diff review notes"),
     ("/gitview", "open interactive Git review drawer: stage, commit, log, $EDITOR (Alt+G)"),
+    ("/atlas", "[impact <target>|file <path>|symbol <query>]  ranked Repo Atlas symbol & dependency map"),
+    ("/autocheck", "[on|off|status|<cmd>]  opt-in post-edit build/test auto-verification loop (max 2 retries)"),
     ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (pairs the transcript when it can)"),
     ("/rewind", "[list|<id|n>]  atomic: restore files AND drop that turn onward (refuses if unpaired)"),
     ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
@@ -90,7 +92,8 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
-    ("/learn", "<text>  remember a note · mark=REF [model=auto|ID]  card a Mark"),
+    ("/learn", "<note>  save cross-harness memory note · mark=REF [model=auto|ID]  distill a Mark"),
+    ("/dream", "[model=auto|ID] [compact]  consolidate memory claims & recompile peer cards"),
     ("/unlearn", "[slug|last]  forget a card; the ledger Mark stays"),
     ("/marks", "recent Mark and verification rows"),
     ("/clear", "clear viewport transcript"),
@@ -256,6 +259,15 @@ pub(super) fn parse_harness_passthrough_command(cmd: &str) -> Option<(&'static s
     Some((spec.name, native))
 }
 
+pub(super) fn has_native_harness_command(harness: &str, name: &str) -> bool {
+    let canonical = adapter_for(harness)
+        .map(|spec| spec.name)
+        .unwrap_or(harness);
+    native_harness_commands(canonical)
+        .iter()
+        .any(|(cmd, _)| *cmd == name)
+}
+
 pub(super) fn native_harness_commands(harness: &str) -> &'static [(&'static str, &'static str)] {
     match harness {
         "agy" => &[
@@ -405,13 +417,28 @@ pub(super) fn matching_slash_commands_with_ctx(
         return Vec::new();
     }
 
+    let active_canonical = adapter_for(harness)
+        .map(|spec| spec.name)
+        .unwrap_or(harness);
     let mut out: Vec<SlashMatch> = SLASH_COMMANDS
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(input))
-        .map(|(cmd, desc)| SlashMatch {
-            cmd: (*cmd).to_string(),
-            desc: (*desc).to_string(),
-            harness: None,
+        .map(|(cmd, desc)| {
+            let desc = if !is_builtin_harness(active_canonical)
+                && cmd
+                    .strip_prefix('/')
+                    .is_some_and(|name| has_native_harness_command(active_canonical, name))
+            {
+                let name = cmd.trim_start_matches('/');
+                format!("{desc} · /{active_canonical}:{name} for native {active_canonical}")
+            } else {
+                (*desc).to_string()
+            };
+            SlashMatch {
+                cmd: (*cmd).to_string(),
+                desc,
+                harness: None,
+            }
         })
         .collect();
     for command in custom_commands {

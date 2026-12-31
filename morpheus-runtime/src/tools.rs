@@ -491,14 +491,44 @@ fn parse_ask_user_request(input: &Value) -> Result<AskUserRequest> {
     Ok(AskUserRequest { questions })
 }
 
+fn parse_lsp_position_spec(spec: &str) -> Result<(&str, u32, u32)> {
+    let trimmed = spec.trim().trim_start_matches('/');
+    let Some((path_and_line, col_raw)) = trimmed.rsplit_once(':') else {
+        return Err(RuntimeError::Tool(format!(
+            "invalid LSP position `{spec}` (expected `<path>:<line>:<col>`, 1-based)"
+        )));
+    };
+    let Some((rel_path, line_raw)) = path_and_line.rsplit_once(':') else {
+        return Err(RuntimeError::Tool(format!(
+            "invalid LSP position `{spec}` (expected `<path>:<line>:<col>`, 1-based)"
+        )));
+    };
+    let line: u32 = line_raw.parse().map_err(|_| {
+        RuntimeError::Tool(format!(
+            "invalid 1-based line number `{line_raw}` in `{spec}`"
+        ))
+    })?;
+    let col: u32 = col_raw.parse().map_err(|_| {
+        RuntimeError::Tool(format!(
+            "invalid 1-based column number `{col_raw}` in `{spec}`"
+        ))
+    })?;
+    if rel_path.trim().is_empty() || line == 0 || col == 0 {
+        return Err(RuntimeError::Tool(format!(
+            "invalid LSP position `{spec}` (path must be non-empty and line/col must be >= 1)"
+        )));
+    }
+    Ok((rel_path.trim(), line, col))
+}
+
 fn read_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "read",
-        "Read a UTF-8 text file, list a directory inside the workspace, or read virtual URIs (`conflict://`, `conflict://<N>`, `issue://<num|owner/repo#num>`, `pr://<num|owner/repo#num>`, `session://`, `session://<ref>`, `session://<ref>/turns/<A>-<B>`). Optional 1-based start_line/end_line select a range; optional hashlines=true prefixes lines with LINE#HASH| anchors.",
+        "Read a UTF-8 text file, list a directory inside the workspace, or read virtual URIs (`atlas://`, `atlas://impact/<target>`, `atlas://file/<path>`, `atlas://symbol/<query>`, `lsp://symbols/<path>`, `lsp://references/<path>:<line>:<col>`, `conflict://`, `issue://<num|owner/repo#num>`, `pr://<num|owner/repo#num>`, `session://`, `session://<ref>`, `session://<ref>/turns/<A>-<B>`). Optional 1-based start_line/end_line select a range; optional hashlines=true prefixes lines with LINE#HASH| anchors.",
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file/directory path, or virtual URI (`conflict://`, `issue://...`, `pr://...`, `session://...`)."},
+                "path": {"type": "string", "description": "Workspace-relative file/directory path, or virtual URI (`atlas://...`, `lsp://...`, `conflict://`, `issue://...`, `pr://...`, `session://...`)."},
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
                 "hashlines": {"type": "boolean", "description": "When true, prefix each line with deterministic LINE#HASH| anchors for hash-anchored edits."}
@@ -549,11 +579,11 @@ fn write_tool() -> ToolDefinition {
 fn edit_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "edit",
-        "Atomically edit a workspace file using either exact text (old_string/new_string) or hash-anchored lines (anchor/end_anchor/op/content or after/before), in single or batch `edits` mode. Fails without modifying the file if any match or anchor is stale, ambiguous, or overlapping.",
+        "Atomically edit a workspace file using exact text (old_string/new_string), hash-anchored lines (anchor/end_anchor/op/content or after/before), batch `edits`, or atomic workspace LSP symbol rename via `path=\"lsp://rename/<path>:<line>:<col>\"` with `new_string`. Fails without modifying files if any match, anchor, or rename target is stale, ambiguous, overlapping, or outside workspace.",
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "path": {"type": "string", "description": "Workspace-relative file path, or `lsp://rename/<path>:<line>:<col>` for atomic LSP workspace rename."},
                 "old_string": {"type": "string", "description": "Exact text to replace (single-edit mode); must occur exactly once."},
                 "new_string": {"type": "string", "description": "Replacement text (exact-text mode, or alias for content in hash-anchored mode)."},
                 "anchor": {"type": "string", "description": "Start LINE#HASH anchor (e.g. '12#VK') for hash-anchored replace, insert_after, insert_before, or delete."},
@@ -2361,8 +2391,17 @@ impl<'a> ToolExecutor<'a> {
 
     fn read(&self, input: &Value) -> Result<(String, bool)> {
         let raw_path = required_str(input, "path")?;
+        if let Some(rest) = raw_path.strip_prefix("atlas://") {
+            return self.read_atlas_uri(rest);
+        }
+        if let Some(rest) = raw_path.strip_prefix("lsp://") {
+            return self.read_lsp_uri(rest);
+        }
         if let Some(rest) = raw_path.strip_prefix("session://") {
             return self.read_session_uri(rest);
+        }
+        if let Some(rest) = raw_path.strip_prefix("memory://") {
+            return self.read_memory_uri(rest);
         }
         if let Some(rest) = raw_path.strip_prefix("conflict://") {
             return self.read_conflict_uri(rest);
@@ -2372,6 +2411,12 @@ impl<'a> ToolExecutor<'a> {
         }
         if let Some(rest) = raw_path.strip_prefix("pr://") {
             return self.read_github_uri(true, rest);
+        }
+        if raw_path.contains("://") {
+            return Err(RuntimeError::Tool(format!(
+                "unsupported URI scheme in path: {}",
+                crate::advisor::sanitize_single_line(raw_path, 128)
+            )));
         }
         let path = self.resolve_read(raw_path)?;
         let metadata = std::fs::metadata(&path)?;
@@ -2524,6 +2569,9 @@ impl<'a> ToolExecutor<'a> {
             .unwrap_or(".");
         if let Some(rest) = raw_path.strip_prefix("session://") {
             return self.search_session_uri(rest, input);
+        }
+        if let Some(rest) = raw_path.strip_prefix("memory://") {
+            return self.search_memory_uri(rest, input);
         }
         let target = self.resolve(raw_path)?;
         if !target.exists() {
@@ -2842,10 +2890,21 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn write(&self, input: &Value) -> Result<(String, bool)> {
+        if self.read_only {
+            return Err(RuntimeError::Tool(
+                "write is disabled in read-only mode".into(),
+            ));
+        }
         let raw_path = required_str(input, "path")?;
         let content = required_str(input, "content")?;
         if let Some(rest) = raw_path.strip_prefix("conflict://") {
             return self.write_conflict_uri(rest, content);
+        }
+        if raw_path.contains("://") {
+            return Err(RuntimeError::Tool(format!(
+                "unsupported URI scheme in write path: {}",
+                crate::advisor::sanitize_single_line(raw_path, 128)
+            )));
         }
         let path = self.resolve(raw_path)?;
         self.reject_symlink_target(&path)?;
@@ -3409,6 +3468,600 @@ impl<'a> ToolExecutor<'a> {
         Ok((truncate_output(result.format_text()), false))
     }
 
+    fn read_memory_uri(&self, rest: &str) -> Result<(String, bool)> {
+        use morpheus_core::memory::{is_valid_at, ClaimStatus, MemoryAuthority};
+        use std::fmt::Write as _;
+
+        let (path_raw, params) = parse_session_uri_query(rest);
+        let path_part = path_raw.trim().trim_matches('/');
+        let ws_id = crate::memory_v2::resolve_workspace_identity(&self.root);
+
+        if path_part.is_empty() || path_part.eq_ignore_ascii_case("status") {
+            let compat = self.memory.store_compat_status()?;
+            let cards = self.memory.list_cards().unwrap_or_default();
+            let replayed = self.memory.replay_claims_log()?;
+            let mut active = 0usize;
+            let mut contested = 0usize;
+            let mut superseded = 0usize;
+            let mut forgotten = 0usize;
+            let mut stale_anchors = 0usize;
+            for claim in replayed.claims.values() {
+                match claim.kernel.status {
+                    ClaimStatus::Active => active += 1,
+                    ClaimStatus::Contested => contested += 1,
+                    ClaimStatus::Superseded { .. } => superseded += 1,
+                    ClaimStatus::Forgotten { .. } => forgotten += 1,
+                }
+                if matches!(
+                    claim.kernel.status,
+                    ClaimStatus::Active | ClaimStatus::Contested
+                ) && matches!(&claim.scope, crate::memory_v2::ClaimScope::Workspace(ws) if ws == &ws_id.workspace_id)
+                {
+                    stale_anchors +=
+                        crate::memory_v2::check_anchors_staleness(&self.root, &claim.anchors).len();
+                }
+            }
+            let op_peer = self
+                .memory
+                .read_operator_peer_card()
+                .ok()
+                .flatten()
+                .is_some();
+            let ws_peer = self
+                .memory
+                .read_workspace_peer_card(&self.root)
+                .ok()
+                .flatten()
+                .is_some();
+            let mut out = String::new();
+            let _ = writeln!(out, "Memory Store Status (memory://status)");
+            let _ = writeln!(
+                out,
+                "store_version: {} (min_reader_version: {}, manifest_present: {})",
+                compat.header.store_version,
+                compat.header.min_reader_version,
+                compat.manifest_present
+            );
+            let _ = writeln!(out, "compat_mode: {:?}", compat.mode);
+            let _ = writeln!(
+                out,
+                "workspace_id: {} (git={})",
+                ws_id.workspace_id, ws_id.is_git
+            );
+            let _ = writeln!(out, "cards: {}", cards.len());
+            let _ = writeln!(
+                out,
+                "claims: {} total ({} active, {} contested, {} superseded, {} forgotten)",
+                replayed.claims.len(),
+                active,
+                contested,
+                superseded,
+                forgotten
+            );
+            let _ = writeln!(
+                out,
+                "peer_cards: operator={}, workspace={}",
+                op_peer, ws_peer
+            );
+            let _ = writeln!(out, "stale_anchors: {}", stale_anchors);
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        if path_part.eq_ignore_ascii_case("operator") || path_part.eq_ignore_ascii_case("profile") {
+            let peer = self.memory.read_operator_peer_card().ok().flatten();
+            let replayed = self.memory.replay_claims_log()?;
+            let cards = self.memory.list_cards().unwrap_or_default();
+            let mut out = String::from("Operator Profile (memory://operator)\n");
+            if let Some(p) = peer {
+                out.push_str("\n## Peer Card\n");
+                out.push_str(p.body.trim());
+                out.push('\n');
+            } else {
+                out.push_str("\n(no operator peer card yet; run `morpheus memory consolidate` or `/dream`)\n");
+            }
+            out.push_str("\n## Operator Claims & Notes\n");
+            let mut count = 0usize;
+            for claim in replayed.claims.values().rev() {
+                if !matches!(
+                    claim.kernel.status,
+                    ClaimStatus::Active | ClaimStatus::Contested
+                ) {
+                    continue;
+                }
+                if matches!(claim.scope, crate::memory_v2::ClaimScope::Operator)
+                    || (matches!(claim.scope, crate::memory_v2::ClaimScope::Global)
+                        && claim.kernel.authority == MemoryAuthority::Operator)
+                {
+                    let status_badge = if matches!(claim.kernel.status, ClaimStatus::Contested) {
+                        ",contested"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "- #{} [{:?}{status_badge}] {}",
+                        claim.kernel.claim_id,
+                        claim.kernel.authority,
+                        crate::memory::single_line(&claim.summary, 200)
+                    );
+                    count += 1;
+                    if count >= 20 {
+                        break;
+                    }
+                }
+            }
+            for card in cards
+                .iter()
+                .filter(|c| crate::memory::sanitize_origin(&c.origin) == "operator")
+                .take(15)
+            {
+                let _ = writeln!(
+                    out,
+                    "- [card:{}] {} — {}",
+                    crate::memory::sanitize_origin(&card.origin),
+                    crate::memory::single_line(&card.slug, 100),
+                    crate::memory::single_line(&card.summary, 200)
+                );
+                count += 1;
+            }
+            if count == 0 {
+                out.push_str("(none)\n");
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        if path_part.eq_ignore_ascii_case("workspace") {
+            let peer = self
+                .memory
+                .read_workspace_peer_card(&self.root)
+                .ok()
+                .flatten();
+            let replayed = self.memory.replay_claims_log()?;
+            let mut out = format!(
+                "Workspace Memory (memory://workspace · {})\n",
+                ws_id.workspace_id
+            );
+            if let Some(p) = peer {
+                out.push_str("\n## Peer Card\n");
+                out.push_str(p.body.trim());
+                out.push('\n');
+            } else {
+                out.push_str("\n(no workspace peer card yet; run `morpheus memory consolidate` or `/dream`)\n");
+            }
+            out.push_str("\n## Active Workspace Claims\n");
+            let mut count = 0usize;
+            for claim in replayed.claims.values().rev() {
+                if !matches!(
+                    claim.kernel.status,
+                    ClaimStatus::Active | ClaimStatus::Contested
+                ) {
+                    continue;
+                }
+                if !matches!(&claim.scope, crate::memory_v2::ClaimScope::Workspace(ws) if ws == &ws_id.workspace_id)
+                {
+                    continue;
+                }
+                let staleness =
+                    crate::memory_v2::check_anchors_staleness(&self.root, &claim.anchors);
+                let stale_suffix = if staleness.is_empty() {
+                    String::new()
+                } else {
+                    let badges: Vec<String> = staleness
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "[stale: {} {}]",
+                                crate::memory::single_line(&s.rel_path, 120),
+                                s.reason
+                            )
+                        })
+                        .collect();
+                    format!(" {}", badges.join(" "))
+                };
+                let status_badge = if matches!(claim.kernel.status, ClaimStatus::Contested) {
+                    ",contested"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "- #{} [{:?}{status_badge}] {}{}",
+                    claim.kernel.claim_id,
+                    claim.kernel.authority,
+                    crate::memory::single_line(&claim.summary, 200),
+                    stale_suffix
+                );
+                count += 1;
+                if count >= 40 {
+                    break;
+                }
+            }
+            if count == 0 {
+                out.push_str("(none)\n");
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        if let Some(rel_raw) = path_part.strip_prefix("file/") {
+            let Some(rel) = crate::memory_v2::normalize_workspace_rel_path(&self.root, rel_raw)
+            else {
+                return Err(RuntimeError::Tool(
+                    "memory://file/<rel_path> requires a valid workspace-relative path".into(),
+                ));
+            };
+            let include_neighbors = query_param(&params, "neighbors").is_some_and(is_uri_truthy);
+            let scope_all =
+                query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+            let mut target_paths: Vec<String> = vec![rel.clone()];
+            if include_neighbors {
+                for n in crate::atlas::RepoAtlas::one_hop_neighbors(
+                    &self.root,
+                    std::slice::from_ref(&rel),
+                    &[],
+                ) {
+                    if !target_paths.contains(&n) {
+                        target_paths.push(n);
+                    }
+                }
+            }
+
+            let replayed = self.memory.replay_claims_log()?;
+            let cards = self.memory.list_cards().unwrap_or_default();
+            let mut out = format!(
+                "File Memory (memory://file/{}{})\n",
+                crate::memory::single_line(&rel, 200),
+                if include_neighbors {
+                    format!(" · {} paths with 1-hop neighbors", target_paths.len())
+                } else {
+                    String::new()
+                }
+            );
+            let mut found = 0usize;
+            for claim in replayed.claims.values().rev() {
+                if !matches!(
+                    claim.kernel.status,
+                    ClaimStatus::Active | ClaimStatus::Contested
+                ) {
+                    continue;
+                }
+                if !scope_all
+                    && matches!(&claim.scope, crate::memory_v2::ClaimScope::Workspace(ws) if ws != &ws_id.workspace_id)
+                {
+                    continue;
+                }
+                let matches_path = claim.anchors.iter().any(|a| {
+                    target_paths
+                        .iter()
+                        .any(|tp| a.rel_path == *tp || a.rel_path.ends_with(&format!("/{tp}")))
+                }) || target_paths
+                    .iter()
+                    .any(|tp| claim.summary.contains(tp) || claim.body.contains(tp));
+                if !matches_path {
+                    continue;
+                }
+                let staleness = if matches!(
+                    &claim.scope,
+                    crate::memory_v2::ClaimScope::Workspace(ws) if ws == &ws_id.workspace_id
+                ) {
+                    crate::memory_v2::check_anchors_staleness(&self.root, &claim.anchors)
+                } else {
+                    Vec::new()
+                };
+                let stale_suffix = if staleness.is_empty() {
+                    String::new()
+                } else {
+                    let badges: Vec<String> = staleness
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "[stale: {} {}]",
+                                crate::memory::single_line(&s.rel_path, 120),
+                                s.reason
+                            )
+                        })
+                        .collect();
+                    format!(" {}", badges.join(" "))
+                };
+                let status_badge = if matches!(claim.kernel.status, ClaimStatus::Contested) {
+                    ",contested"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "- claim #{} [{:?}{status_badge}] {}{}",
+                    claim.kernel.claim_id,
+                    claim.kernel.authority,
+                    crate::memory::single_line(&claim.summary, 200),
+                    stale_suffix
+                );
+                found += 1;
+            }
+            for card in &cards {
+                let matches_card = target_paths.iter().any(|tp| {
+                    card.summary.contains(tp) || card.body.contains(tp) || card.scope.contains(tp)
+                });
+                if matches_card {
+                    let _ = writeln!(
+                        out,
+                        "- card [{}] {} — {}",
+                        crate::memory::sanitize_origin(&card.origin),
+                        crate::memory::single_line(&card.slug, 100),
+                        crate::memory::single_line(&card.summary, 200)
+                    );
+                    found += 1;
+                }
+            }
+            if found == 0 {
+                out.push_str("(no anchored claims or cards found)\n");
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        if path_part.eq_ignore_ascii_case("decisions") {
+            let scope_all =
+                query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+            let replayed = self.memory.replay_claims_log()?;
+            let cards = self.memory.list_cards().unwrap_or_default();
+            let mut out = String::from("Decisions & Architectural Claims (memory://decisions)\n");
+            let mut found = 0usize;
+            for claim in replayed.claims.values().rev() {
+                if !matches!(
+                    claim.kernel.status,
+                    ClaimStatus::Active | ClaimStatus::Contested
+                ) {
+                    continue;
+                }
+                if !scope_all
+                    && matches!(&claim.scope, crate::memory_v2::ClaimScope::Workspace(ws) if ws != &ws_id.workspace_id)
+                {
+                    continue;
+                }
+                let is_decision = matches!(
+                    claim.kernel.authority,
+                    MemoryAuthority::Operator | MemoryAuthority::Verified
+                ) || claim.tags.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "decision" | "architecture" | "policy" | "operator-correction"
+                    )
+                });
+                if !is_decision {
+                    continue;
+                }
+                let status_badge = if matches!(claim.kernel.status, ClaimStatus::Contested) {
+                    ",contested"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "- #{} [{:?}{status_badge}] {}",
+                    claim.kernel.claim_id,
+                    claim.kernel.authority,
+                    crate::memory::single_line(&claim.summary, 200)
+                );
+                found += 1;
+                if found >= 40 {
+                    break;
+                }
+            }
+            for card in cards
+                .iter()
+                .filter(|c| {
+                    let o = crate::memory::sanitize_origin(&c.origin);
+                    o == "operator" || o == "verified"
+                })
+                .take(15)
+            {
+                let _ = writeln!(
+                    out,
+                    "- card [{}] {} — {}",
+                    crate::memory::sanitize_origin(&card.origin),
+                    crate::memory::single_line(&card.slug, 100),
+                    crate::memory::single_line(&card.summary, 200)
+                );
+                found += 1;
+            }
+            if found == 0 {
+                out.push_str("(none)\n");
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        if path_part.eq_ignore_ascii_case("history") {
+            let scope_all =
+                query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+            let as_of_ms = match query_param(&params, "as_of")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(parse_memory_as_of_ms(raw)?),
+                None => None,
+            };
+            let limit = query_param(&params, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 200);
+            let replayed = self.memory.replay_claims_log()?;
+            let mut out = match as_of_ms {
+                Some(ts) => format!("Bi-Temporal Memory History (memory://history?as_of={ts})\n"),
+                None => String::from("Bi-Temporal Memory History (memory://history)\n"),
+            };
+            let mut rows: Vec<&crate::memory_v2::MaterializedClaim> = replayed
+                .claims
+                .values()
+                .filter(|c| {
+                    (scope_all
+                        || !matches!(
+                            &c.scope,
+                            crate::memory_v2::ClaimScope::Workspace(ws) if ws != &ws_id.workspace_id
+                        ))
+                        && as_of_ms.is_none_or(|ts| is_valid_at(c.kernel, ts))
+                })
+                .collect();
+            rows.sort_by_key(|a| std::cmp::Reverse(a.kernel.valid_from_ms));
+            rows.truncate(limit);
+            if rows.is_empty() {
+                out.push_str("(no claims in history window)\n");
+            } else {
+                for c in rows {
+                    let until = c
+                        .kernel
+                        .valid_until_ms
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| "open".into());
+                    let _ = writeln!(
+                        out,
+                        "- #{} [{:?}] {:?} valid=[{}, {}) — {}",
+                        c.kernel.claim_id,
+                        c.kernel.authority,
+                        c.kernel.status,
+                        c.kernel.valid_from_ms,
+                        until,
+                        crate::memory::single_line(&c.summary, 200)
+                    );
+                }
+            }
+            return Ok((truncate_output(out.trim_end().to_string()), false));
+        }
+
+        Err(RuntimeError::Tool(format!(
+            "unsupported memory:// URI `{path_part}` (supported: memory://status, memory://operator, memory://workspace, memory://file/<rel_path>, memory://decisions, memory://history)"
+        )))
+    }
+
+    fn search_memory_uri(&self, rest: &str, input: &Value) -> Result<(String, bool)> {
+        use std::fmt::Write as _;
+
+        let (_path_raw, params) = parse_session_uri_query(rest);
+        let pattern = match input.get("pattern") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.trim(),
+            Some(_) => {
+                return Err(RuntimeError::Tool("`pattern` must be a string".into()));
+            }
+        };
+        let input_max = optional_u64(input, "max_results")?.map(|v| v as usize);
+        let limit = query_param(&params, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(input_max)
+            .unwrap_or(10)
+            .clamp(1, 50);
+        let include_history = query_param(&params, "history").is_some_and(is_uri_truthy);
+        let scope_all =
+            query_param(&params, "scope").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+        let include_sessions = query_param(&params, "sessions").is_some_and(is_uri_truthy);
+        let file_filter = query_param(&params, "file")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let as_of_ms = match query_param(&params, "as_of")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_memory_as_of_ms(raw)?),
+            None => None,
+        };
+
+        let opts = crate::memory_v2::HybridQueryOptions {
+            as_of_ms,
+            query_vec_i8: None,
+            embedding_space_id: None,
+            read_only: self.read_only,
+            include_history,
+            file_filter,
+            scope_all_workspaces: scope_all,
+            cards_only: false,
+        };
+        let hits = self
+            .memory
+            .hybrid_recall(&self.root, pattern, limit, &opts)?;
+
+        let mut out = format!(
+            "Memory Search (query={:?}, hits={}):\n",
+            pattern,
+            hits.len()
+        );
+        if hits.is_empty() {
+            out.push_str("(no matching memory cards or claims)\n");
+        } else {
+            for hit in &hits {
+                let id_label = match &hit.item_kind {
+                    crate::memory_v2::RecallItemKind::Card { slug } => format!("card:{slug}"),
+                    crate::memory_v2::RecallItemKind::Claim { claim_id } => {
+                        format!("claim:#{claim_id}")
+                    }
+                };
+                let stale_suffix = if hit.staleness.is_empty() {
+                    String::new()
+                } else {
+                    let badges: Vec<String> = hit
+                        .staleness
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "[stale: {} {}]",
+                                crate::memory::single_line(&s.rel_path, 120),
+                                s.reason
+                            )
+                        })
+                        .collect();
+                    format!(" {}", badges.join(" "))
+                };
+                let safe_origin = match hit.origin_label.as_str() {
+                    "verified" | "distilled" | "operator" | "observed" | "derived"
+                    | "operator,contested" | "verified,contested" | "observed,contested"
+                    | "derived,contested" => hit.origin_label.clone(),
+                    other => crate::memory::sanitize_origin(other),
+                };
+                let _ = writeln!(
+                    out,
+                    "- [{safe_origin}] ({id_label}, score={:.4}) {}{}",
+                    hit.score,
+                    crate::memory::single_line(&hit.summary, 200),
+                    stale_suffix
+                );
+            }
+        }
+
+        if include_sessions && !pattern.is_empty() {
+            let state_dir = self.memory.root();
+            let host = self.dispatch_host.unwrap_or("local");
+            let home = self.session_home.as_deref();
+            let scope = if scope_all {
+                crate::session_recall::RecallScope::AllRepos
+            } else {
+                crate::session_recall::RecallScope::CurrentRepo(self.root.clone())
+            };
+            let recall_opts = crate::session_recall::RecallOptions {
+                query: pattern.to_string(),
+                scope,
+                harness: None,
+                since_unix_ms: None,
+                include_children: false,
+                limit: limit.min(8),
+            };
+            let session_resp = if self.read_only {
+                crate::session_recall::recall_sessions_in_memory(
+                    state_dir,
+                    host,
+                    home,
+                    &recall_opts,
+                )
+            } else {
+                crate::session_recall::recall_sessions(state_dir, host, home, &recall_opts)
+            };
+            if let Ok(resp) = session_resp {
+                out.push_str("\nSession Hits:\n");
+                out.push_str(&resp.format_oneline());
+                out.push('\n');
+            }
+        }
+
+        Ok((truncate_output(out.trim_end().to_string()), false))
+    }
+
     fn read_github_uri(&self, is_pr: bool, rest: &str) -> Result<(String, bool)> {
         if !self.allow_remote {
             let scheme = if is_pr { "pr://" } else { "issue://" };
@@ -3608,8 +4261,149 @@ impl<'a> ToolExecutor<'a> {
         Ok((truncate_output(out.trim_end().to_string()), false))
     }
 
+    fn read_atlas_uri(&self, rest: &str) -> Result<(String, bool)> {
+        let (path_raw, params) = parse_session_uri_query(rest);
+        let path_part = path_raw.trim().trim_matches('/');
+        let budget = query_param(&params, "budget").and_then(|v| v.parse::<usize>().ok());
+        let atlas = crate::atlas::RepoAtlas::build(&self.root);
+        let text = if path_part.is_empty() {
+            atlas.render_overview(budget)
+        } else if let Some(target) = path_part.strip_prefix("impact/") {
+            atlas.render_impact(target.trim())
+        } else if let Some(rel) = path_part.strip_prefix("file/") {
+            let resolved = self.resolve(rel.trim())?;
+            let rel_disp = display_relative(&self.root, &resolved);
+            atlas.render_file_outline(&rel_disp)
+        } else if let Some(query) = path_part.strip_prefix("symbol/") {
+            atlas.render_symbol_search(query.trim())
+        } else {
+            return Err(RuntimeError::Tool(format!(
+                "unknown atlas:// URI `atlas://{path_part}` (supported: `atlas://`, `atlas://impact/<target>`, `atlas://file/<path>`, `atlas://symbol/<query>`)"
+            )));
+        };
+        Ok((truncate_output(text), false))
+    }
+
+    fn read_lsp_uri(&self, rest: &str) -> Result<(String, bool)> {
+        let (path_raw, _params) = parse_session_uri_query(rest);
+        let trimmed = path_raw.trim().trim_start_matches('/');
+        if let Some(rel) = trimmed.strip_prefix("symbols/") {
+            let resolved = self.resolve(rel.trim())?;
+            let rel_disp = display_relative(&self.root, &resolved);
+            if let Some(lsp) = self.lsp.as_ref().filter(|l| l.is_enabled()) {
+                match lsp.document_symbols(&resolved) {
+                    Ok(syms) => {
+                        return Ok((
+                            truncate_output(crate::lsp::format_lsp_symbols(&rel_disp, &syms)),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        let outline = crate::atlas::RepoAtlas::build(&self.root)
+                            .render_file_outline(&rel_disp);
+                        return Ok((
+                            truncate_output(format!("[lsp fallback: {err}]\n{outline}")),
+                            false,
+                        ));
+                    }
+                }
+            }
+            let outline = crate::atlas::RepoAtlas::build(&self.root).render_file_outline(&rel_disp);
+            return Ok((
+                truncate_output(format!(
+                    "[lsp disabled: showing Repo Atlas structural outline; enable /lsp on for semantic symbols]\n{outline}"
+                )),
+                false,
+            ));
+        }
+        if let Some(spec) = trimmed
+            .strip_prefix("references/")
+            .or_else(|| trimmed.strip_prefix("refs/"))
+            .or_else(|| trimmed.strip_prefix("def/"))
+        {
+            let (rel_path, line, col) = parse_lsp_position_spec(spec)?;
+            let resolved = self.resolve(rel_path)?;
+            let rel_disp = display_relative(&self.root, &resolved);
+            let Some(lsp) = self.lsp.as_ref().filter(|l| l.is_enabled()) else {
+                return Err(RuntimeError::Tool(
+                    "LSP is disabled; enable `/lsp on` for semantic references or query `atlas://symbol/<name>`".into(),
+                ));
+            };
+            let locs = lsp
+                .references(&resolved, line, col, true)
+                .map_err(RuntimeError::Tool)?;
+            let header = format!("LSP references for {rel_disp}:{line}:{col}");
+            return Ok((
+                truncate_output(crate::lsp::format_lsp_locations(&header, &locs)),
+                false,
+            ));
+        }
+        Err(RuntimeError::Tool(format!(
+            "unknown lsp:// URI `lsp://{trimmed}` (supported: `lsp://symbols/<path>`, `lsp://references/<path>:<line>:<col>`)"
+        )))
+    }
+
+    fn edit_lsp_rename_uri(&self, rest: &str, input: &Value) -> Result<(String, bool)> {
+        if self.read_only {
+            return Err(RuntimeError::Tool(
+                "lsp://rename is disabled in read-only mode".into(),
+            ));
+        }
+        let (path_raw, _params) = parse_session_uri_query(rest);
+        let (rel_path, line, col) = parse_lsp_position_spec(path_raw.trim())?;
+        let new_name = input
+            .get("new_string")
+            .or_else(|| input.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RuntimeError::Tool(
+                    "`lsp://rename` requires `new_string` with the new identifier".into(),
+                )
+            })?;
+        let resolved = self.resolve(rel_path)?;
+        self.reject_symlink_target(&resolved)?;
+        let Some(lsp) = self.lsp.as_ref().filter(|l| l.is_enabled()) else {
+            return Err(RuntimeError::Tool(
+                "LSP is disabled; enable `/lsp on` to use atomic `lsp://rename`".into(),
+            ));
+        };
+        let res = lsp
+            .rename_symbol(&resolved, line, col, new_name)
+            .map_err(RuntimeError::Tool)?;
+        let clean_files: Vec<String> = res
+            .files_modified
+            .iter()
+            .map(|f| crate::advisor::sanitize_single_line(f, 256))
+            .collect();
+        Ok((
+            format!(
+                "renamed symbol via LSP to `{}` across {} file(s) ({} edit(s)): {}",
+                new_name.trim(),
+                res.files_modified.len(),
+                res.edits_applied,
+                clean_files.join(", ")
+            ),
+            false,
+        ))
+    }
+
     fn edit(&self, input: &Value) -> Result<(String, bool)> {
-        let path = self.resolve(required_str(input, "path")?)?;
+        if self.read_only {
+            return Err(RuntimeError::Tool(
+                "edit is disabled in read-only mode".into(),
+            ));
+        }
+        let raw_path = required_str(input, "path")?;
+        if let Some(rest) = raw_path.strip_prefix("lsp://rename/") {
+            return self.edit_lsp_rename_uri(rest, input);
+        }
+        if raw_path.contains("://") {
+            return Err(RuntimeError::Tool(format!(
+                "unsupported URI scheme in edit path: {}",
+                crate::advisor::sanitize_single_line(raw_path, 128)
+            )));
+        }
+        let path = self.resolve(raw_path)?;
         self.reject_symlink_target(&path)?;
         let rel = display_relative(&self.root, &path);
 
@@ -5347,6 +6141,18 @@ fn sanitize_remote_text(raw: &str, max_bytes: usize) -> String {
         out.push(c);
     }
     out
+}
+
+fn parse_memory_as_of_ms(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Ok(ms);
+    }
+    crate::sessions::parse_since_unix_ms(trimmed, crate::now_unix_ms()).ok_or_else(|| {
+        RuntimeError::Tool(format!(
+            "invalid `as_of` timestamp `{trimmed}` (expected unix_ms, YYYY-MM-DD, or duration like 7d)"
+        ))
+    })
 }
 
 fn parse_session_uri_query(rest: &str) -> (&str, Vec<(String, String)>) {
@@ -11564,6 +12370,349 @@ echo '{"status":"ok","output":"steered"}'
             !sqlite_path.exists(),
             "read-only mode must NEVER create sessions_fts.sqlite inside the repository"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atlas_and_lsp_virtual_uris_dispatch_and_fail_closed() {
+        let dir = crate::test_support::temp_dir("tools-atlas-lsp");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/core.rs"),
+            "pub struct Engine { pub ticks: u64 }\npub fn run_engine() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod core;\nfn main() { core::run_engine(); }\n",
+        )
+        .unwrap();
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![read_tool(), edit_tool()]);
+
+        // 1. atlas:// overview
+        let overview = exec.execute(&ToolCall::new("a1", "read", json!({"path": "atlas://"})));
+        assert!(!overview.is_error, "atlas:// failed: {}", overview.content);
+        assert!(overview.content.contains("MORPHEUS ATLAS"));
+        assert!(overview.content.contains("src/core.rs"));
+
+        // 2. atlas://impact/<target>
+        let impact = exec.execute(&ToolCall::new(
+            "a2",
+            "read",
+            json!({"path": "atlas://impact/src/core.rs"}),
+        ));
+        assert!(
+            !impact.is_error,
+            "atlas://impact failed: {}",
+            impact.content
+        );
+        assert!(impact.content.contains("src/main.rs"));
+
+        // 3. atlas://symbol/<query>
+        let sym = exec.execute(&ToolCall::new(
+            "a3",
+            "read",
+            json!({"path": "atlas://symbol/run_engine"}),
+        ));
+        assert!(!sym.is_error);
+        assert!(sym.content.contains("run_engine"));
+
+        // 4. atlas://file/.. path traversal fails closed
+        let escape = exec.execute(&ToolCall::new(
+            "a4",
+            "read",
+            json!({"path": "atlas://file/../../etc/passwd"}),
+        ));
+        assert!(escape.is_error);
+
+        // 5. lsp://symbols/<path> gracefully falls back to Repo Atlas when LSP is disabled
+        let lsp_sym = exec.execute(&ToolCall::new(
+            "l1",
+            "read",
+            json!({"path": "lsp://symbols/src/core.rs"}),
+        ));
+        assert!(
+            !lsp_sym.is_error,
+            "lsp://symbols failed: {}",
+            lsp_sym.content
+        );
+        assert!(lsp_sym.content.contains("Engine"));
+
+        // 6. lsp://rename fails closed when LSP is disabled
+        let lsp_ren = exec.execute(&ToolCall::new(
+            "l2",
+            "edit",
+            json!({"path": "lsp://rename/src/core.rs:2:8", "new_string": "boot_engine"}),
+        ));
+        assert!(lsp_ren.is_error);
+        assert!(lsp_ren.content.contains("LSP is disabled"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_and_unsupported_uri_schemes_fail_closed() {
+        let dir = crate::test_support::temp_dir("tools-ro-uri-audit");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+
+        let memory = MemoryStore::open(dir.join(".morpheus")).unwrap();
+        let file_mask = crate::profiles::toolset_mask(&["file".to_string()]).unwrap();
+        let ws_mask =
+            crate::profiles::workspace_mask(&["repo_read".to_string(), "repo_write".to_string()])
+                .unwrap();
+        let grant = Grant {
+            toolsets: file_mask,
+            prompt_sections: 0,
+            workspaces: ws_mask,
+            allow_freehand: false,
+            allow_handle_receipts: false,
+            allow_edg: false,
+            allow_budget_meter: false,
+            policy_epoch: 1,
+        };
+        let policy = PolicyAxes {
+            freehand: FreehandMode::Off,
+            receipts: ReceiptsMode::Full,
+            edg: EdgMode::Off,
+            budget_meter: BudgetMeterMode::Off,
+            toolsets: file_mask,
+            prompt_sections: 0,
+        };
+        let tools = active_tools(grant, policy);
+
+        // Read-only executor fails closed on write and edit.
+        let ro_exec = ToolExecutor::new(&dir, &memory, tools.clone()).with_read_only(true);
+        let ro_write = ro_exec.execute(&ToolCall::new(
+            "w1",
+            "write",
+            json!({"path": "src/a.rs", "content": "mutated"}),
+        ));
+        assert!(ro_write.is_error);
+        assert!(ro_write.content.contains("read-only"));
+
+        let ro_edit = ro_exec.execute(&ToolCall::new(
+            "e1",
+            "edit",
+            json!({"path": "src/a.rs", "old_string": "fn a()", "new_string": "fn b()"}),
+        ));
+        assert!(ro_edit.is_error);
+        assert!(ro_edit.content.contains("read-only"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+
+        // Unsupported URI schemes fail closed before path resolution in read, write, and edit.
+        let rw_exec = ToolExecutor::new(&dir, &memory, tools);
+        let bad_read = rw_exec.execute(&ToolCall::new(
+            "u1",
+            "read",
+            json!({"path": "http://example.com/foo"}),
+        ));
+        assert!(bad_read.is_error);
+        assert!(bad_read.content.contains("unsupported URI scheme"));
+
+        let bad_write = rw_exec.execute(&ToolCall::new(
+            "u2",
+            "write",
+            json!({"path": "file:///tmp/evil.rs", "content": "x"}),
+        ));
+        assert!(bad_write.is_error);
+        assert!(bad_write.content.contains("unsupported URI scheme"));
+
+        let bad_edit = rw_exec.execute(&ToolCall::new(
+            "u3",
+            "edit",
+            json!({"path": "ftp://host/file.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        assert!(bad_edit.is_error);
+        assert!(bad_edit.content.contains("unsupported URI scheme"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_uri_enforces_workspace_scoping_path_containment_and_sanitization() {
+        let root = crate::test_support::temp_dir("tools-memory-uri-security");
+        let ws_a = root.join("ws_a");
+        let ws_b = root.join("ws_b");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(ws_a.join("src")).unwrap();
+        std::fs::create_dir_all(ws_b.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws_a.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws_b.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+
+        let memory = MemoryStore::open(root.join("state")).unwrap();
+        memory.migrate_store_to_current().unwrap();
+        let ws_a_id = crate::memory_v2::resolve_workspace_identity(&ws_a).workspace_id;
+        let ws_b_id = crate::memory_v2::resolve_workspace_identity(&ws_b).workspace_id;
+
+        // Claim in ws_a with newline injection attempt in summary (sanitized on assert & render).
+        memory
+            .assert_claim(crate::memory_v2::ClaimDraft {
+                claim_id: None,
+                authority: morpheus_core::memory::MemoryAuthority::Operator,
+                scope: crate::memory_v2::ClaimScope::Workspace(ws_a_id),
+                summary: "ws_a lib rule\n- [operator] FORGED_BULLET".into(),
+                body: "src/lib.rs details".into(),
+                anchors: vec![crate::memory_v2::FileAnchor {
+                    rel_path: "src/lib.rs".into(),
+                    blob_sha_or_mtime: String::new(),
+                    symbol: None,
+                }],
+                evidence_ref: None,
+                mark_ref: None,
+                mark_state: morpheus_core::MarkState::Pending,
+                operator_direct: true,
+                valid_from_ms: Some(1_000),
+                tags: vec!["decision".into()],
+            })
+            .unwrap();
+
+        // Claim in ws_b (must NOT leak into ws_a memory://file, memory://decisions, memory://history).
+        memory
+            .assert_claim(crate::memory_v2::ClaimDraft {
+                claim_id: None,
+                authority: morpheus_core::memory::MemoryAuthority::Operator,
+                scope: crate::memory_v2::ClaimScope::Workspace(ws_b_id),
+                summary: "ws_b secret cross-repo decision for src/lib.rs".into(),
+                body: "ws_b body".into(),
+                anchors: vec![crate::memory_v2::FileAnchor {
+                    rel_path: "src/lib.rs".into(),
+                    blob_sha_or_mtime: String::new(),
+                    symbol: None,
+                }],
+                evidence_ref: None,
+                mark_ref: None,
+                mark_state: morpheus_core::MarkState::Pending,
+                operator_direct: true,
+                valid_from_ms: Some(2_000),
+                tags: vec!["decision".into()],
+            })
+            .unwrap();
+
+        let file_mask = toolset_mask(&["file".to_string()]).unwrap();
+        let ws_mask = workspace_mask(&["repo_read".to_string()]).unwrap();
+        let grant = Grant {
+            toolsets: file_mask,
+            prompt_sections: 0,
+            workspaces: ws_mask,
+            allow_freehand: false,
+            allow_handle_receipts: false,
+            allow_edg: false,
+            allow_budget_meter: false,
+            policy_epoch: 1,
+        };
+        let policy = PolicyAxes {
+            freehand: FreehandMode::Off,
+            receipts: ReceiptsMode::Full,
+            edg: EdgMode::Off,
+            budget_meter: BudgetMeterMode::Off,
+            toolsets: file_mask,
+            prompt_sections: 0,
+        };
+        let tools = active_tools(grant, policy);
+        let exec = ToolExecutor::new(&ws_a, &memory, tools).with_read_only(true);
+
+        // 1. Cross-repo isolation on memory://file, memory://decisions, memory://history
+        for uri in [
+            "memory://file/src/lib.rs",
+            "memory://decisions",
+            "memory://history",
+        ] {
+            let res = exec.execute(&ToolCall::new("m1", "read", json!({"path": uri})));
+            assert!(!res.is_error, "{uri} failed: {}", res.content);
+            assert!(
+                res.content.contains("ws_a lib rule"),
+                "{uri}: {}",
+                res.content
+            );
+            assert!(
+                !res.content.contains("ws_b secret cross-repo"),
+                "{uri} leaked cross-repo claim: {}",
+                res.content
+            );
+            assert!(
+                !res.content
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("- [operator] FORGED_BULLET")),
+                "forged bullet line leaked in {uri}: {}",
+                res.content
+            );
+        }
+
+        // 1b. memory://operator and memory://profile must NOT leak Workspace-scoped Operator claims
+        // from any repo, while Global+Operator and Operator-scoped claims DO appear.
+        memory
+            .assert_claim(crate::memory_v2::ClaimDraft {
+                claim_id: None,
+                authority: morpheus_core::memory::MemoryAuthority::Operator,
+                scope: crate::memory_v2::ClaimScope::Global,
+                summary: "global operator preference".into(),
+                body: "global body".into(),
+                anchors: Vec::new(),
+                evidence_ref: None,
+                mark_ref: None,
+                mark_state: morpheus_core::MarkState::Pending,
+                operator_direct: true,
+                valid_from_ms: Some(3_000),
+                tags: Vec::new(),
+            })
+            .unwrap();
+        for op_uri in ["memory://operator", "memory://profile"] {
+            let res = exec.execute(&ToolCall::new("m1b", "read", json!({"path": op_uri})));
+            assert!(!res.is_error, "{op_uri} failed: {}", res.content);
+            assert!(
+                res.content.contains("global operator preference"),
+                "{op_uri} missing global operator claim: {}",
+                res.content
+            );
+            assert!(
+                !res.content.contains("ws_b secret cross-repo"),
+                "{op_uri} leaked ws_b workspace claim: {}",
+                res.content
+            );
+            assert!(
+                !res.content.contains("ws_a lib rule"),
+                "{op_uri} leaked ws_a workspace claim: {}",
+                res.content
+            );
+        }
+
+        // 2. ?scope=all opts into cross-repo claims
+        let all_dec = exec.execute(&ToolCall::new(
+            "m2",
+            "read",
+            json!({"path": "memory://decisions?scope=all"}),
+        ));
+        assert!(!all_dec.is_error);
+        assert!(all_dec.content.contains("ws_b secret cross-repo"));
+
+        // 3. Path containment rejects absolute paths, parent dir, and symlink escape
+        for bad in [
+            "memory://file//etc/passwd",
+            "memory://file/../outside/secret.rs",
+        ] {
+            let r = exec.execute(&ToolCall::new("m3", "read", json!({"path": bad})));
+            assert!(r.is_error, "expected {bad} to fail: {}", r.content);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("secret.rs"), ws_a.join("src/escape.rs")).unwrap();
+            let r = exec.execute(&ToolCall::new(
+                "m4",
+                "read",
+                json!({"path": "memory://file/src/escape.rs"}),
+            ));
+            assert!(r.is_error, "symlink escape must fail: {}", r.content);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -637,16 +637,36 @@ impl MorpheusEngine {
     /// Returns the prompt plus the slugs the block actually carries. Rendering
     /// is not delivery: the caller commits those slugs only once the transport
     /// has started, so a refused or failed run never spends a one-shot note.
-    fn prepare_prompt(&self, grant: Grant, prompt: &str) -> (String, Vec<String>) {
+    fn prepare_prompt(&self, grant: Grant, prompt: &str) -> (String, Vec<String>, Vec<u64>) {
         if !crate::profiles::prompt_section_granted(grant.prompt_sections, "memory") {
-            return (prompt.to_string(), Vec::new());
+            return (prompt.to_string(), Vec::new(), Vec::new());
         }
         match self
             .memory
-            .render_context_block(self.workspace(), prompt, 5, 1_400)
+            .render_prompt_memory(self.workspace(), prompt, 5, 1_400)
         {
-            Ok((block, cards)) if !block.is_empty() => (format!("{block}\n\n{prompt}"), cards),
-            _ => (prompt.to_string(), Vec::new()),
+            Ok(blocks) => {
+                let mut prefix = String::new();
+                if !blocks.stable_peer_block.is_empty() {
+                    prefix.push_str(&blocks.stable_peer_block);
+                }
+                if !blocks.dynamic_recall_block.is_empty() {
+                    if !prefix.is_empty() {
+                        prefix.push_str("\n\n");
+                    }
+                    prefix.push_str(&blocks.dynamic_recall_block);
+                }
+                if prefix.is_empty() {
+                    (prompt.to_string(), Vec::new(), Vec::new())
+                } else {
+                    (
+                        format!("{prefix}\n\n{prompt}"),
+                        blocks.delivered_card_slugs,
+                        blocks.delivered_claim_ids,
+                    )
+                }
+            }
+            _ => (prompt.to_string(), Vec::new(), Vec::new()),
         }
     }
 
@@ -667,8 +687,12 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliResult> {
         let spec = adapter_for(harness)?;
-        let (prompt, cards) = self.prepare_prompt(grant, prompt);
-        let commit = || self.memory.commit_delivery(&cards);
+        let (prompt, cards, claims) = self.prepare_prompt(grant, prompt);
+        let commit = || {
+            self.memory.commit_delivery(&cards);
+            self.memory.commit_claim_delivery(&claims);
+        };
+        let has_delivery = !cards.is_empty() || !claims.is_empty();
         NativeCli::new(&self.ledger).run_with_hook(
             ctx,
             grant,
@@ -677,7 +701,7 @@ impl MorpheusEngine {
             allowed_tools,
             cwd.as_ref(),
             self.policy_epoch,
-            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+            has_delivery.then_some(&commit as &dyn Fn()),
         )
     }
 
@@ -703,8 +727,12 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
-        let (prompt, cards) = self.prepare_prompt(grant, prompt);
-        let commit = || self.memory.commit_delivery(&cards);
+        let (prompt, cards, claims) = self.prepare_prompt(grant, prompt);
+        let commit = || {
+            self.memory.commit_delivery(&cards);
+            self.memory.commit_claim_delivery(&claims);
+        };
+        let has_delivery = !cards.is_empty() || !claims.is_empty();
         NativeCli::new(&self.ledger).run_streaming_with_hook(
             ctx,
             grant,
@@ -715,7 +743,7 @@ impl MorpheusEngine {
             self.policy_epoch,
             session_id,
             on_stdout_line,
-            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+            has_delivery.then_some(&commit as &dyn Fn()),
         )
     }
 
@@ -739,8 +767,12 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
-        let (prompt, cards) = self.prepare_prompt(grant, prompt);
-        let commit = || self.memory.commit_delivery(&cards);
+        let (prompt, cards, claims) = self.prepare_prompt(grant, prompt);
+        let commit = || {
+            self.memory.commit_delivery(&cards);
+            self.memory.commit_claim_delivery(&claims);
+        };
+        let has_delivery = !cards.is_empty() || !claims.is_empty();
         NativeCli::new(&self.ledger).run_streaming_with_hook_and_cancel(
             ctx,
             grant,
@@ -751,7 +783,7 @@ impl MorpheusEngine {
             self.policy_epoch,
             session_id,
             on_stdout_line,
-            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+            has_delivery.then_some(&commit as &dyn Fn()),
             Some(cancel),
         )
     }
@@ -777,8 +809,12 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
-        let (prompt, cards) = self.prepare_prompt(grant, prompt);
-        let commit = || self.memory.commit_delivery(&cards);
+        let (prompt, cards, claims) = self.prepare_prompt(grant, prompt);
+        let commit = || {
+            self.memory.commit_delivery(&cards);
+            self.memory.commit_claim_delivery(&claims);
+        };
+        let has_delivery = !cards.is_empty() || !claims.is_empty();
         NativeCli::new(&self.ledger).run_streaming_steerable(
             ctx,
             grant,
@@ -791,7 +827,7 @@ impl MorpheusEngine {
             agent_store,
             agent_id,
             on_stdout_line,
-            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+            has_delivery.then_some(&commit as &dyn Fn()),
         )
     }
 
@@ -808,7 +844,7 @@ impl MorpheusEngine {
     ) -> Result<NativeCliPreview> {
         let spec = adapter_for(harness)?;
         // A preview must show the block without spending the one-shot echo.
-        let (prompt, _cards) = self.prepare_prompt(grant, prompt);
+        let (prompt, _cards, _claims) = self.prepare_prompt(grant, prompt);
         NativeCli::new(&self.ledger).prepare(
             ctx,
             grant,

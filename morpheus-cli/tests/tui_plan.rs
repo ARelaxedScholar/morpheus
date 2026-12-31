@@ -220,7 +220,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":12,"
     tui.write_text("fix and verify fixture").unwrap();
     tui.enter().unwrap();
     let wait = Duration::from_secs(8);
-    tui.wait_for_text("allow up to 4", wait);
+    tui.wait_for_text("allow turn delegations", wait);
     assert!(!calls.exists());
     tui.write_text("u").unwrap();
     tui.wait_for_text("INCREMENTAL-COMPLETE", wait);

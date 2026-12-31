@@ -3,9 +3,9 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    AgentsCmd, ArtifactsCmd, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs,
-    McpCmd, ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, ReviewArgs, RunArgs, RunsCmd, SecretsCmd,
-    SwapArgs, TasksCmd, UnlearnArgs, UpdateArgs, VerifyCmd,
+    AgentsCmd, ArtifactsCmd, AtlasArgs, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd,
+    McpAddArgs, McpCmd, ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, ReviewArgs, RunArgs, RunsCmd,
+    SecretsCmd, SwapArgs, TasksCmd, UnlearnArgs, UpdateArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
@@ -83,6 +83,7 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "permission",
         "profile",
         "mem",
+        "dream",
         "team",
         "skills",
         "mcp",
@@ -155,6 +156,10 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "voice",
         "gitview",
         "git",
+        "atlas",
+        "map",
+        "genome",
+        "autocheck",
         "hooks",
         "goal",
         "sim",
@@ -238,6 +243,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Verify { action }) => cmd_verify(app, action),
         Some(Command::Learn(args)) => cmd_learn(app, args),
         Some(Command::Unlearn(args)) => cmd_unlearn(app, args),
+        Some(Command::Memory { action }) => crate::memory_cmd::cmd_memory(app, action),
         Some(Command::Ledger { action }) => cmd_ledger(app, action),
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
@@ -250,6 +256,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Stash { action }) => cmd_stash(app, action),
         Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
+        Some(Command::Atlas(args)) => cmd_atlas(app, args),
         Some(Command::Absorb) => crate::bench::cmd_absorb(app),
         Some(Command::Onboard(args)) => crate::onboard::cmd_onboard(app, args),
         Some(Command::Completions(args)) => crate::onboard::cmd_completions(app, args),
@@ -263,6 +270,61 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
     }
+}
+
+fn cmd_atlas(app: &App, args: AtlasArgs) -> Result<i32, CliError> {
+    let atlas = morpheus_runtime::RepoAtlas::build(&app.dir);
+    let (mode, output) = if let Some(target) = args.impact.as_deref() {
+        ("impact", atlas.render_impact(target))
+    } else if let Some(file) = args.file.as_deref() {
+        ("file", atlas.render_file_outline(file))
+    } else if let Some(symbol) = args.symbol.as_deref() {
+        ("symbol", atlas.render_symbol_search(symbol))
+    } else {
+        ("overview", atlas.render_overview(args.budget))
+    };
+
+    if app.json {
+        let top_files: Vec<Value> = atlas
+            .files
+            .iter()
+            .take(40)
+            .map(|f| {
+                json!({
+                    "path": morpheus_runtime::advisor::sanitize_single_line(&f.path, 256),
+                    "lang": f.lang,
+                    "lines": f.lines,
+                    "rank": f.rank,
+                    "churn": f.churn,
+                    "dirty": f.dirty,
+                    "symbols": f.symbols.len(),
+                    "imports": f.imports.len(),
+                    "dependents": f.dependents.len(),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "mode": mode,
+            "root": morpheus_runtime::advisor::sanitize_single_line(
+                &atlas.root.display().to_string(),
+                256
+            ),
+            "build_ms": atlas.build_ms,
+            "cached": atlas.cached,
+            "files_indexed": atlas.files.len(),
+            "total_symbols": atlas.total_symbols,
+            "total_edges": atlas.total_edges,
+            "output": output,
+            "top_files": top_files,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(0)
 }
 
 pub(crate) fn format_hooks_report(registry: &morpheus_runtime::HookRegistry) -> String {
@@ -8792,5 +8854,10 @@ api_key_env = "STOLEN_KEY"
             "OSC 52 payload leaked: {rendered:?}"
         );
         assert!(rendered.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn builtin_slash_names_include_dream() {
+        assert!(is_builtin_slash_name("dream"));
     }
 }

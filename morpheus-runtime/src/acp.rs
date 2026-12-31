@@ -32,7 +32,7 @@ use morpheus_core::ShapedMetrics;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -109,6 +109,10 @@ pub enum AcpEvent {
     /// Context-window accounting from the harness (`thread/tokenUsage/updated`
     /// on Codex; ACP harnesses that report usage can emit it too).
     Usage(ContextUsage),
+    /// Emitted before an internal retry (for example, re-sending a prompt on
+    /// a fresh session after a toolbox parameter-schema error) so streaming
+    /// UIs discard partial text/thought/tool state from the failed attempt.
+    ResetStream,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -433,106 +437,135 @@ pub(crate) fn run_acp_prompt_streaming_with_images(
     )?;
     let init_response = wire.expect_response(init_id, "initialize")?;
     let mcp_caps = extract_mcp_capabilities(&init_response);
-    let mcp_servers = discover_acp_mcp_servers(cwd, mcp_caps);
-
+    let target_harness = acp_target_harness_from_program(program);
     let abs_cwd = absolute(cwd)?;
-    let new_id = next_id;
-    next_id += 1;
-    wire.send_or_eof(
-        new_id,
-        "session/new",
-        &json!({
-            "jsonrpc": "2.0",
-            "id": new_id,
-            "method": "session/new",
-            "params": {
-                "cwd": abs_cwd,
-                "mcpServers": mcp_servers,
-            },
-        }),
-    )?;
-    let session_response = wire.expect_response(new_id, "session/new")?;
-    let session_id = extract_session_id(&session_response).ok_or_else(|| {
-        RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
-    })?;
-
-    for candidate in model_candidates {
-        let set_model_id = next_id;
-        next_id += 1;
-        if wire.try_set_model(set_model_id, &session_id, candidate)? {
-            break;
-        }
-    }
-
-    let prompt_id = next_id;
     let prompt_blocks = build_acp_prompt_blocks(prompt, images);
-    wire.send_or_eof(
-        prompt_id,
-        "session/prompt",
-        &json!({
-            "jsonrpc": "2.0",
-            "id": prompt_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": prompt_blocks,
-            },
-        }),
-    )?;
-    if let Some(hook) = on_turn_accepted {
-        hook();
-    }
-    // Forward updates while the one-shot child is alive. Keep the final
-    // assistant text separate from the transport events used by the monitor.
-    let mut active = HashMap::new();
-    let prompt_response = wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
-        if extract_session_update_error(params).is_some() {
-            return;
+    let mut excluded_servers: Vec<String> = Vec::new();
+    let mut retried_toolbox = false;
+    let mut hook_called = false;
+
+    let session_id = loop {
+        let (mcp_servers, forwarded_names) =
+            discover_acp_mcp_servers_filtered(cwd, mcp_caps, target_harness, &excluded_servers);
+        let new_id = next_id;
+        next_id += 1;
+        wire.send_or_eof(
+            new_id,
+            "session/new",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": {
+                    "cwd": abs_cwd,
+                    "mcpServers": mcp_servers,
+                },
+            }),
+        )?;
+        let session_response = wire.expect_response(new_id, "session/new")?;
+        let session_id = extract_session_id(&session_response).ok_or_else(|| {
+            RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
+        })?;
+
+        for candidate in model_candidates {
+            let set_model_id = next_id;
+            next_id += 1;
+            if wire.try_set_model(set_model_id, &session_id, candidate)? {
+                break;
+            }
         }
-        if let Some(update) = params.get("update") {
-            let kind = update["sessionUpdate"].as_str();
-            if matches!(kind, Some("tool_call" | "tool_call_update")) {
-                let id = tool_call_id(update, params);
-                let name = tool_field(update, params, "name").or_else(|| tool_field(update, params, "kind")).unwrap_or_else(|| "tool".into());
-                if kind == Some("tool_call") {
-                    if let Some(key) = &id { active.insert(key.clone(), name.clone()); }
-                    emit(&json!({"type":"tool_execution_start","name":name,"title":tool_field(update, params, "title")}).to_string());
-                }
-                if let Some(ok) = tool_terminal_status(update) {
-                    let name = id.and_then(|key| active.remove(&key)).unwrap_or(name);
-                    emit(&json!({"type":"tool_execution_end","name":name,"is_error":!ok}).to_string());
-                }
+
+        wire.text.clear();
+        wire.turn_error = None;
+        let prompt_id = next_id;
+        next_id += 1;
+        wire.send_or_eof(
+            prompt_id,
+            "session/prompt",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": prompt_blocks,
+                },
+            }),
+        )?;
+        if !hook_called {
+            hook_called = true;
+            if let Some(hook) = on_turn_accepted {
+                hook();
+            }
+        }
+        // Forward updates while the one-shot child is alive. Keep the final
+        // assistant text separate from the transport events used by the monitor.
+        let mut active = HashMap::new();
+        let prompt_response = wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
+            if extract_session_update_error(params).is_some() {
                 return;
             }
-        }
-        if let Some(text) = extract_update_text(params) {
-            if detect_acp_executor_error(&text).is_none() {
-                emit(&json!({"type":"delta","text":text}).to_string());
-            }
-        }
-    })?;
-
-    // Most ACP agents stream every token as `session/update`; a few return the
-    // final text only in the response. Prefer what was streamed, then fall
-    // back to the response.
-    if let Some(result) = prompt_response.get("result") {
-        if wire.text.is_empty() && wire.turn_error.is_none() {
-            if let Some(text) = extract_final_text(result) {
-                if let Some(exec_err) = detect_acp_executor_error(&text) {
-                    wire.turn_error = Some(exec_err);
-                } else {
-                    emit(&json!({"type":"delta","text":text}).to_string());
-                    wire.text = text;
+            if let Some(update) = params.get("update") {
+                let kind = update["sessionUpdate"].as_str();
+                if matches!(kind, Some("tool_call" | "tool_call_update")) {
+                    let id = tool_call_id(update, params);
+                    let name = tool_field(update, params, "name").or_else(|| tool_field(update, params, "kind")).unwrap_or_else(|| "tool".into());
+                    if kind == Some("tool_call") {
+                        if let Some(key) = &id { active.insert(key.clone(), name.clone()); }
+                        emit(&json!({"type":"tool_execution_start","name":name,"title":tool_field(update, params, "title")}).to_string());
+                    }
+                    if let Some(ok) = tool_terminal_status(update) {
+                        let name = id.and_then(|key| active.remove(&key)).unwrap_or(name);
+                        emit(&json!({"type":"tool_execution_end","name":name,"is_error":!ok}).to_string());
+                    }
+                    return;
                 }
+            }
+            if let Some(text) = extract_update_text(params) {
+                if detect_acp_executor_error(&text).is_none() {
+                    emit(&json!({"type":"delta","text":text}).to_string());
+                }
+            }
+        })?;
+
+        // Most ACP agents stream every token as `session/update`; a few return the
+        // final text only in the response. Prefer what was streamed, then fall
+        // back to the response.
+        if let Some(result) = prompt_response.get("result") {
+            if wire.text.is_empty() && wire.turn_error.is_none() {
+                if let Some(text) = extract_final_text(result) {
+                    if let Some(exec_err) = detect_acp_executor_error(&text) {
+                        wire.turn_error = Some(exec_err);
+                    } else {
+                        emit(&json!({"type":"delta","text":text}).to_string());
+                        wire.text = text;
+                    }
+                }
+            }
+            if wire.turn_error.is_none() {
+                wire.turn_error = extract_prompt_result_error(result);
             }
         }
         if wire.turn_error.is_none() {
-            wire.turn_error = extract_prompt_result_error(result);
+            wire.turn_error = detect_acp_executor_error(&wire.text);
         }
-    }
-    if wire.turn_error.is_none() {
-        wire.turn_error = detect_acp_executor_error(&wire.text);
-    }
+
+        if let Some(err) = wire.turn_error.as_deref() {
+            if let Some(parsed) = parse_acp_toolbox_schema_error(err) {
+                if !retried_toolbox {
+                    let offending = parsed.select_offending_servers(&forwarded_names);
+                    if !offending.is_empty() {
+                        excluded_servers.extend(offending);
+                        retried_toolbox = true;
+                        continue;
+                    }
+                }
+                wire.turn_error = Some(append_toolbox_schema_hint(err, &parsed));
+            }
+        }
+
+        break session_id;
+    };
 
     wire.close_stdin();
     let status = wire.wait()?;
@@ -601,7 +634,7 @@ pub fn run_acp_logout(program: &str, args: &[String], cwd: &Path) -> Result<()> 
 #[derive(Clone)]
 pub struct AcpCancelHandle {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    session_id: String,
+    session_id: Arc<Mutex<String>>,
     child_pid: u32,
     exited: Arc<AtomicBool>,
 }
@@ -610,7 +643,13 @@ impl AcpCancelHandle {
     /// Send an ACP `session/cancel` JSON-RPC notification so the agent aborts
     /// the current turn cleanly while keeping the warm session alive.
     pub fn cancel(&self) -> bool {
-        if self.session_id.is_empty() {
+        let session_id = {
+            let Ok(guard) = self.session_id.lock() else {
+                return false;
+            };
+            guard.clone()
+        };
+        if session_id.is_empty() {
             return false;
         }
         let Ok(mut guard) = self.stdin.lock() else {
@@ -625,7 +664,7 @@ impl AcpCancelHandle {
                 "jsonrpc": "2.0",
                 "method": "session/cancel",
                 "params": {
-                    "sessionId": self.session_id,
+                    "sessionId": session_id,
                 },
             }),
         )
@@ -680,12 +719,19 @@ pub struct AcpSession {
     exited: Arc<AtomicBool>,
     observed_exit: Option<(Option<ExitStatus>, bool)>,
     session_id: String,
+    shared_session_id: Arc<Mutex<String>>,
     next_id: u64,
     stderr: StderrDrain,
     permission_requests: usize,
     supports_images: bool,
     supports_load_session: bool,
     mcp_capabilities: AcpMcpCapabilities,
+    cwd: PathBuf,
+    target_harness: Option<&'static str>,
+    forwarded_mcp_servers: Vec<String>,
+    excluded_mcp_servers: Vec<String>,
+    loaded_via_session_load: bool,
+    active_model: Option<String>,
 }
 
 impl AcpSession {
@@ -693,7 +739,15 @@ impl AcpSession {
     /// then `session/new` with id 2. The first prompt uses id 3.
     pub fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
         let mut session = Self::initialize(program, args, cwd)?;
-        session.new_session(cwd)?;
+        session.new_session_with_mcp(cwd, false)?;
+        Ok(session)
+    }
+
+    /// Spawn an ACP agent with an explicit empty `mcpServers: []` list on
+    /// `session/new` (used when recovering from a toolbox schema failure).
+    pub fn spawn_without_mcp(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
+        let mut session = Self::initialize(program, args, cwd)?;
+        session.new_session_with_mcp(cwd, true)?;
         Ok(session)
     }
 
@@ -747,12 +801,19 @@ impl AcpSession {
             exited: Arc::new(AtomicBool::new(false)),
             observed_exit: None,
             session_id: String::new(),
+            shared_session_id: Arc::new(Mutex::new(String::new())),
             next_id: SESSION_NEW_ID,
             stderr: stderr_drain,
             permission_requests: 0,
             supports_images: false,
             supports_load_session: false,
             mcp_capabilities: AcpMcpCapabilities::default(),
+            cwd: cwd.to_path_buf(),
+            target_harness: acp_target_harness_from_program(program),
+            forwarded_mcp_servers: Vec::new(),
+            excluded_mcp_servers: Vec::new(),
+            loaded_via_session_load: false,
+            active_model: None,
         };
 
         session.send_or_eof(
@@ -780,8 +841,22 @@ impl AcpSession {
     }
 
     fn new_session(&mut self, cwd: &Path) -> Result<()> {
+        self.new_session_with_mcp(cwd, false)
+    }
+
+    fn new_session_with_mcp(&mut self, cwd: &Path, exclude_all_mcp: bool) -> Result<()> {
+        self.cwd = cwd.to_path_buf();
         let abs_cwd = absolute(cwd)?;
-        let mcp_servers = discover_acp_mcp_servers(cwd, self.mcp_capabilities);
+        let (mcp_servers, forwarded_names) = if exclude_all_mcp {
+            (Vec::new(), Vec::new())
+        } else {
+            discover_acp_mcp_servers_filtered(
+                cwd,
+                self.mcp_capabilities,
+                self.target_harness,
+                &self.excluded_mcp_servers,
+            )
+        };
         let id = self.next_id;
         self.next_id += 1;
         self.send_or_eof(
@@ -798,10 +873,44 @@ impl AcpSession {
             }),
         )?;
         let response = self.expect_response(id, "session/new")?;
-        self.session_id = extract_session_id(&response).ok_or_else(|| {
+        let new_session_id = extract_session_id(&response).ok_or_else(|| {
             RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
         })?;
+        self.set_session_id(new_session_id);
+        self.forwarded_mcp_servers = forwarded_names;
+        self.loaded_via_session_load = false;
         Ok(())
+    }
+
+    fn set_session_id(&mut self, session_id: String) {
+        self.session_id = session_id.clone();
+        if let Ok(mut guard) = self.shared_session_id.lock() {
+            *guard = session_id;
+        }
+    }
+
+    fn reapply_active_model(&mut self) -> Result<()> {
+        let Some(model) = self.active_model.clone() else {
+            return Ok(());
+        };
+        if !self.try_set_model(&model)? {
+            self.active_model = None;
+        }
+        Ok(())
+    }
+
+    /// Replace the active ACP session on this warm connection with a fresh
+    /// `session/new`. When `exclude_all_mcp` is true, sends `mcpServers: []`.
+    /// Re-applies any previously selected `active_model` on the new session.
+    pub fn reset_to_fresh_session(&mut self, cwd: &Path, exclude_all_mcp: bool) -> Result<()> {
+        self.new_session_with_mcp(cwd, exclude_all_mcp)?;
+        self.reapply_active_model()
+    }
+
+    /// True when this session was attached via `session/load` and has not yet
+    /// completed its first prompt turn.
+    pub fn was_loaded_via_session_load(&self) -> bool {
+        self.loaded_via_session_load
     }
 
     /// On a warm connection the current session may belong to another tab.
@@ -872,8 +981,14 @@ impl AcpSession {
         if !self.supports_load_session {
             return Ok(false);
         }
+        self.cwd = cwd.to_path_buf();
         let abs_cwd = absolute(cwd)?;
-        let mcp_servers = discover_acp_mcp_servers(cwd, self.mcp_capabilities);
+        let (mcp_servers, forwarded_names) = discover_acp_mcp_servers_filtered(
+            cwd,
+            self.mcp_capabilities,
+            self.target_harness,
+            &self.excluded_mcp_servers,
+        );
         let id = self.next_id;
         self.next_id += 1;
         self.send_or_eof(
@@ -905,7 +1020,9 @@ impl AcpSession {
                 "invalid ACP session/load result".into(),
             ));
         }
-        self.session_id = session_id.to_string();
+        self.set_session_id(session_id.to_string());
+        self.forwarded_mcp_servers = forwarded_names;
+        self.loaded_via_session_load = true;
         Ok(true)
     }
 
@@ -914,7 +1031,7 @@ impl AcpSession {
     pub fn cancel_handle(&self) -> AcpCancelHandle {
         AcpCancelHandle {
             stdin: Arc::clone(&self.stdin),
-            session_id: self.session_id.clone(),
+            session_id: Arc::clone(&self.shared_session_id),
             child_pid: self.child.id(),
             exited: Arc::clone(&self.exited),
         }
@@ -988,6 +1105,69 @@ impl AcpSession {
         F: FnMut(AcpEvent),
         A: FnMut(AcpPermissionRequest) -> AcpPermissionAnswer,
     {
+        match self.prompt_once_with_images_answering(
+            prompt,
+            images,
+            &mut on_event,
+            &mut answer_permission,
+        ) {
+            Ok(text) => {
+                self.loaded_via_session_load = false;
+                Ok(text)
+            }
+            Err(RuntimeError::Adapter(err)) => {
+                if let Some(parsed) = parse_acp_toolbox_schema_error(&err) {
+                    if !self.loaded_via_session_load {
+                        let offending =
+                            parsed.select_offending_servers(&self.forwarded_mcp_servers);
+                        if !offending.is_empty() {
+                            self.excluded_mcp_servers.extend(offending);
+                            let cwd = self.cwd.clone();
+                            on_event(AcpEvent::ResetStream);
+                            self.new_session_with_mcp(&cwd, false)?;
+                            self.reapply_active_model()?;
+                            return match self.prompt_once_with_images_answering(
+                                prompt,
+                                images,
+                                &mut on_event,
+                                &mut answer_permission,
+                            ) {
+                                Ok(text) => Ok(text),
+                                Err(RuntimeError::Adapter(retry_err)) => {
+                                    if let Some(retry_parsed) =
+                                        parse_acp_toolbox_schema_error(&retry_err)
+                                    {
+                                        return Err(RuntimeError::Adapter(
+                                            append_toolbox_schema_hint(&retry_err, &retry_parsed),
+                                        ));
+                                    }
+                                    Err(RuntimeError::Adapter(retry_err))
+                                }
+                                Err(other) => Err(other),
+                            };
+                        }
+                    }
+                    return Err(RuntimeError::Adapter(append_toolbox_schema_hint(
+                        &err, &parsed,
+                    )));
+                }
+                Err(RuntimeError::Adapter(err))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn prompt_once_with_images_answering<F, A>(
+        &mut self,
+        prompt: &str,
+        images: &[ImagePart],
+        on_event: &mut F,
+        answer_permission: &mut A,
+    ) -> Result<String>
+    where
+        F: FnMut(AcpEvent),
+        A: FnMut(AcpPermissionRequest) -> AcpPermissionAnswer,
+    {
         let id = self.next_id;
         self.next_id += 1;
         self.permission_requests = 0;
@@ -1052,7 +1232,7 @@ impl AcpSession {
                 continue;
             };
             if event.get("id").is_some() {
-                self.answer_server_request_with(&event, method_name, Some(&mut answer_permission))?;
+                self.answer_server_request_with(&event, method_name, Some(answer_permission))?;
             } else if method_name == "session/update" {
                 let Some(params) = event.get("params") else {
                     continue;
@@ -1161,7 +1341,7 @@ impl AcpSession {
                         }
                         continue;
                     }
-                    append_acp_text(&mut text, chunk, &mut on_event);
+                    append_acp_text(&mut text, chunk, on_event);
                 }
             }
         }
@@ -1201,7 +1381,11 @@ impl AcpSession {
                 return Err(self.eof_error(id, "session/set_model"));
             };
             if response_id(&event) == Some(id) {
-                return Ok(event.get("result").is_some() && event.get("error").is_none());
+                let ok = event.get("result").is_some() && event.get("error").is_none();
+                if ok {
+                    self.active_model = Some(model.to_string());
+                }
+                return Ok(ok);
             }
             // Answer any server-to-client request so the agent cannot
             // stall waiting on us.
@@ -1870,26 +2054,111 @@ pub fn acp_mcp_server_to_json(server: &crate::mcp::McpServer) -> Option<Value> {
     }
 }
 
+/// Identify which native harness owns the ACP executable being spawned, so
+/// Morpheus does not re-inject that harness's own ambient MCP servers back
+/// into `params.mcpServers` (which causes duplicate servers like
+/// `google-workspace_7a6b2cee` and busts prompt caches).
+pub fn acp_target_harness_from_program(program: &str) -> Option<&'static str> {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "agy" | "antigravity" => Some("agy"),
+        "reasonix" => Some("reasonix"),
+        _ => None,
+    }
+}
+
+fn server_owned_by_target_harness(
+    server: &crate::mcp::McpServer,
+    target_harness: Option<&str>,
+) -> bool {
+    let Some(harness) = target_harness else {
+        return false;
+    };
+    let workspace_source = match harness {
+        "agy" => "agy-workspace",
+        "reasonix" => "reasonix-workspace",
+        _ => return false,
+    };
+    let matches_source = |s: &str| s == harness || s == workspace_source;
+    matches_source(&server.source) || server.sources.iter().any(|s| matches_source(s))
+}
+
 /// Convert every enabled, reachable server in `registry` into ACP `mcpServers`
 /// entries.
 pub fn acp_mcp_servers_from_registry(registry: &crate::mcp::McpRegistry) -> Vec<Value> {
     acp_mcp_servers_from_registry_with_caps(registry, AcpMcpCapabilities::default())
 }
 
+/// Convert enabled, reachable servers in `registry` into ACP `mcpServers`
+/// entries for `target_harness`, deduplicating servers already owned by
+/// `target_harness`, skipping servers known from cache to have non-RE2 tool
+/// schemas, and skipping any explicitly excluded server names.
+pub fn acp_mcp_servers_from_registry_for_harness(
+    registry: &crate::mcp::McpRegistry,
+    target_harness: Option<&str>,
+    excluded_servers: &[String],
+) -> Vec<Value> {
+    acp_mcp_servers_from_registry_filtered(
+        registry,
+        AcpMcpCapabilities::default(),
+        target_harness,
+        excluded_servers,
+    )
+    .0
+}
+
 fn acp_mcp_servers_from_registry_with_caps(
     registry: &crate::mcp::McpRegistry,
     caps: AcpMcpCapabilities,
 ) -> Vec<Value> {
-    registry
-        .enabled()
-        .filter(|server| caps.allows_transport(server.effective_transport()))
-        .filter_map(acp_mcp_server_to_json)
-        .collect()
+    acp_mcp_servers_from_registry_filtered(registry, caps, None, &[]).0
 }
 
-fn discover_acp_mcp_servers(cwd: &Path, caps: AcpMcpCapabilities) -> Vec<Value> {
+fn acp_mcp_servers_from_registry_filtered(
+    registry: &crate::mcp::McpRegistry,
+    caps: AcpMcpCapabilities,
+    target_harness: Option<&str>,
+    excluded_servers: &[String],
+) -> (Vec<Value>, Vec<String>) {
+    let mut values = Vec::new();
+    let mut names = Vec::new();
+    for server in registry.enabled() {
+        if !caps.allows_transport(server.effective_transport()) {
+            continue;
+        }
+        if server_owned_by_target_harness(server, target_harness) {
+            continue;
+        }
+        if crate::mcp::server_has_cached_non_re2_schema(server) {
+            continue;
+        }
+        if excluded_servers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&server.name))
+        {
+            continue;
+        }
+        if let Some(val) = acp_mcp_server_to_json(server) {
+            names.push(server.name.trim().to_string());
+            values.push(val);
+        }
+    }
+    (values, names)
+}
+
+fn discover_acp_mcp_servers_filtered(
+    cwd: &Path,
+    caps: AcpMcpCapabilities,
+    target_harness: Option<&str>,
+    excluded_servers: &[String],
+) -> (Vec<Value>, Vec<String>) {
     let registry = crate::mcp::McpRegistry::discover_for(Some(cwd));
-    acp_mcp_servers_from_registry_with_caps(&registry, caps)
+    acp_mcp_servers_from_registry_filtered(&registry, caps, target_harness, excluded_servers)
 }
 
 fn build_acp_prompt_blocks(prompt: &str, images: &[ImagePart]) -> Vec<Value> {
@@ -2223,6 +2492,259 @@ fn detect_acp_executor_error(text: &str) -> Option<String> {
         return Some(text.trim().to_string());
     }
     None
+}
+
+/// Structured details extracted from an ACP toolbox schema compilation error,
+/// such as:
+/// `building toolbox: tool "mcp_google-workspace_chat_sendDm" advertises an invalid parameter schema: ...`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpToolboxSchemaError {
+    /// Full advertised tool name, e.g. `"mcp_google-workspace_chat_sendDm"`.
+    pub full_tool_name: String,
+    /// Best-effort MCP server prefix extracted from `mcp_<server>_<tool>`,
+    /// e.g. `"google-workspace"`.
+    pub server_name: Option<String>,
+    /// Remaining tool suffix after `mcp_<server>_`, e.g. `"chat_sendDm"`.
+    pub tool_name: Option<String>,
+}
+
+fn is_hex8(segment: &str) -> bool {
+    segment.len() == 8 && segment.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_mcp_prefix(full_tool_name: &str) -> Option<(&str, bool)> {
+    let bytes = full_tool_name.as_bytes();
+    if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"mcp__") {
+        Some((&full_tool_name[5..], true))
+    } else if bytes.len() > 4 && bytes[..4].eq_ignore_ascii_case(b"mcp_") {
+        Some((&full_tool_name[4..], false))
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_hex8_suffix(server: &str) -> &str {
+    if let Some((prefix, suffix)) = server.rsplit_once('_') {
+        if !prefix.is_empty() && is_hex8(suffix) {
+            return prefix;
+        }
+    }
+    server
+}
+
+fn split_single_underscore_mcp_tool(after_mcp: &str) -> Option<(&str, &str)> {
+    // Check for an 8-hex-char disambiguation segment `<server>_<8hex>_<tool>`,
+    // which preserves underscored server names like `my_server_7a6b2cee_chat_sendDm`.
+    let bytes = after_mcp.as_bytes();
+    let mut seg_start = 0usize;
+    let mut idx = 0usize;
+    while idx <= bytes.len() {
+        if idx == bytes.len() || bytes[idx] == b'_' {
+            if seg_start > 0 && idx < bytes.len() {
+                let seg = &after_mcp[seg_start..idx];
+                if is_hex8(seg) {
+                    let srv = after_mcp[..seg_start - 1].trim();
+                    let tool = after_mcp[idx + 1..].trim();
+                    if !srv.is_empty() && !tool.is_empty() {
+                        return Some((srv, tool));
+                    }
+                }
+            }
+            seg_start = idx + 1;
+        }
+        idx += 1;
+    }
+    after_mcp.split_once('_')
+}
+
+fn candidate_matches_after_mcp(after_lc: &str, is_double: bool, cand: &str) -> bool {
+    if cand.is_empty() {
+        return false;
+    }
+    if is_double {
+        if after_lc.starts_with(&format!("{cand}__")) {
+            return true;
+        }
+        if let Some(rest) = after_lc.strip_prefix(&format!("{cand}_")) {
+            if let Some((maybe_hex, tool)) = rest.split_once("__") {
+                if is_hex8(maybe_hex) && !tool.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        after_lc.starts_with(&format!("{cand}_"))
+    }
+}
+
+fn name_variants_match(after_lc: &str, is_double: bool, raw_lc: &str) -> bool {
+    if raw_lc.is_empty() {
+        return false;
+    }
+    if candidate_matches_after_mcp(after_lc, is_double, raw_lc) {
+        return true;
+    }
+    let dashed = raw_lc.replace('-', "_");
+    if dashed != raw_lc && candidate_matches_after_mcp(after_lc, is_double, &dashed) {
+        return true;
+    }
+    let at_underscored = raw_lc.replace('@', "_");
+    if at_underscored != raw_lc && candidate_matches_after_mcp(after_lc, is_double, &at_underscored)
+    {
+        return true;
+    }
+    let sanitized: String = raw_lc
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    sanitized != raw_lc
+        && sanitized != dashed
+        && sanitized != at_underscored
+        && candidate_matches_after_mcp(after_lc, is_double, &sanitized)
+}
+
+impl AcpToolboxSchemaError {
+    /// Return the matched specificity length when `forwarded_name` (from
+    /// Morpheus's `params.mcpServers`) matches the offending MCP tool
+    /// identifier, handling case-insensitive `mcp__` / `mcp_` prefixes,
+    /// underscored server names, 8-hex-char disambiguation suffixes, and
+    /// `@source` conflict aliases.
+    fn forwarded_server_match_len(&self, forwarded_name: &str) -> Option<usize> {
+        let forwarded = forwarded_name.trim();
+        if forwarded.is_empty() {
+            return None;
+        }
+        let (after_mcp, is_double) = strip_mcp_prefix(&self.full_tool_name)?;
+        let after_lc = after_mcp.to_ascii_lowercase();
+        let fwd_lc = forwarded.to_ascii_lowercase();
+        if name_variants_match(&after_lc, is_double, &fwd_lc) {
+            return Some(fwd_lc.len());
+        }
+        if let Some((base, _)) = fwd_lc.split_once('@') {
+            let base = base.trim();
+            if !base.is_empty() && name_variants_match(&after_lc, is_double, base) {
+                return Some(base.len());
+            }
+        }
+        None
+    }
+
+    /// Return true when `forwarded_name` (from Morpheus's `params.mcpServers`)
+    /// matches the offending `mcp_<server>_<tool>` or `mcp__<server>__<tool>`
+    /// identifier.
+    pub fn matches_forwarded_server(&self, forwarded_name: &str) -> bool {
+        self.forwarded_server_match_len(forwarded_name).is_some()
+    }
+
+    /// Select only the longest-matching forwarded server name(s) so a shorter
+    /// innocent prefix server (e.g. `"ws"` alongside `"ws_bad"`) is never
+    /// excluded when the more specific server (`"ws_bad"`) matches.
+    pub fn select_offending_servers(&self, forwarded_names: &[String]) -> Vec<String> {
+        let mut best_len = 0usize;
+        let mut matches: Vec<(usize, String)> = Vec::new();
+        for name in forwarded_names {
+            if let Some(len) = self.forwarded_server_match_len(name) {
+                if len > best_len {
+                    best_len = len;
+                }
+                matches.push((len, name.clone()));
+            }
+        }
+        if best_len == 0 {
+            return Vec::new();
+        }
+        matches
+            .into_iter()
+            .filter(|(len, _)| *len == best_len)
+            .map(|(_, name)| name)
+            .collect()
+    }
+}
+
+/// Parse an ACP error string for an invalid MCP tool parameter schema failure
+/// during toolbox construction (`building toolbox: tool "mcp_<server>_<tool>"`
+/// or `"mcp__<server>__<tool>"` advertises an invalid parameter schema:).
+pub fn parse_acp_toolbox_schema_error(error: &str) -> Option<AcpToolboxSchemaError> {
+    let lower = error.to_ascii_lowercase();
+    let marker = "building toolbox:";
+    let marker_idx = lower.find(marker)?;
+    let tail = &error[marker_idx + marker.len()..];
+    let tail_lower = &lower[marker_idx + marker.len()..];
+    if !tail_lower.contains("advertises an invalid parameter schema")
+        && !tail_lower.contains("invalid parameter schema")
+    {
+        return None;
+    }
+    let tool_kw = tail_lower.find("tool ")?;
+    let after_kw = tail[tool_kw + 5..].trim_start();
+    let quote = after_kw.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let rest = &after_kw[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    let full_tool_name = rest[..end].trim().to_string();
+    if full_tool_name.is_empty() {
+        return None;
+    }
+    let (server_name, tool_name) = match strip_mcp_prefix(&full_tool_name) {
+        Some((after_mcp, true)) => {
+            if let Some((raw_srv, tool)) = after_mcp.split_once("__") {
+                let srv = strip_trailing_hex8_suffix(raw_srv.trim()).trim();
+                let tool = tool.trim();
+                (
+                    (!srv.is_empty()).then(|| srv.to_string()),
+                    (!tool.is_empty()).then(|| tool.to_string()),
+                )
+            } else if let Some((srv, tool)) = split_single_underscore_mcp_tool(after_mcp) {
+                let srv = srv.trim();
+                let tool = tool.trim();
+                (
+                    (!srv.is_empty()).then(|| srv.to_string()),
+                    (!tool.is_empty()).then(|| tool.to_string()),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        Some((after_mcp, false)) => {
+            if let Some((srv, tool)) = split_single_underscore_mcp_tool(after_mcp) {
+                let srv = srv.trim();
+                let tool = tool.trim();
+                (
+                    (!srv.is_empty()).then(|| srv.to_string()),
+                    (!tool.is_empty()).then(|| tool.to_string()),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    Some(AcpToolboxSchemaError {
+        full_tool_name,
+        server_name,
+        tool_name,
+    })
+}
+
+/// Append a clear, actionable hint when a toolbox invalid-schema error
+/// cannot be resolved by excluding Morpheus-forwarded MCP servers (coming from
+/// the external harness's own ambient config). Idempotent.
+pub fn append_toolbox_schema_hint(error: &str, parsed: &AcpToolboxSchemaError) -> String {
+    if error.contains("Morpheus will not modify foreign harness configs")
+        || error.contains("\nHint: MCP ")
+    {
+        return error.to_string();
+    }
+    let target = match (&parsed.server_name, &parsed.tool_name) {
+        (Some(srv), Some(tool)) => format!(
+            "MCP server `{srv}` (tool `{tool}`, advertised as `{}`)",
+            parsed.full_tool_name
+        ),
+        _ => format!("MCP tool `{}`", parsed.full_tool_name),
+    };
+    format!(
+        "{error}\nHint: {target} advertises a non-RE2 parameter schema (for example, a Perl lookahead `(?!`) in the external harness's own MCP config, which persists even with `mcpServers: []` on a fresh session. Disable or update that MCP server in the harness's config (or switch to a harness/model that uses lazy MCP loading); Morpheus will not modify foreign harness configs."
+    )
 }
 
 /// Extract an error reported via a `session/update` notification
@@ -5426,5 +5948,549 @@ done
             tool_display_title(&explicit_update, &json!({}), "run_command"),
             "rg -n morpheus"
         );
+    }
+
+    fn make_mcp_server(
+        name: &str,
+        cmd: &str,
+        source: &str,
+        sources: &[&str],
+    ) -> crate::mcp::McpServer {
+        crate::mcp::McpServer {
+            name: name.to_string(),
+            transport: Some(crate::mcp::McpTransport::Stdio),
+            command: Some(cmd.to_string()),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: source.to_string(),
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            source_path: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn acp_harness_owned_mcp_deduplication_and_non_re2_exclusion() {
+        assert_eq!(acp_target_harness_from_program("agy"), Some("agy"));
+        assert_eq!(
+            acp_target_harness_from_program("/home/user/.nix-profile/bin/agy"),
+            Some("agy")
+        );
+        assert_eq!(
+            acp_target_harness_from_program("reasonix"),
+            Some("reasonix")
+        );
+        assert_eq!(acp_target_harness_from_program("python3"), None);
+
+        let agy_own = make_mcp_server("google-workspace", "node", "agy", &["agy"]);
+        let agy_ws = make_mcp_server("agy-local", "node", "agy-workspace", &["agy-workspace"]);
+        let shared_with_agy =
+            make_mcp_server("shared-gw", "node", "morpheus", &["morpheus", "agy"]);
+        let morpheus_only = make_mcp_server("morpheus-srv", "node", "morpheus", &["morpheus"]);
+        let claude_clean = make_mcp_server("claude-clean", "node", "claude", &["claude"]);
+        let claude_non_re2 = make_mcp_server("claude-perl", "node-perl", "claude", &["claude"]);
+        let reasonix_own = make_mcp_server("reasonix-srv", "node", "reasonix", &["reasonix"]);
+
+        crate::mcp::seed_tool_cache_for_test(
+            &claude_non_re2,
+            vec![crate::mcp::McpToolInfo {
+                name: "sendDm".into(),
+                description: "dm".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+                had_non_re2_schema: true,
+            }],
+        );
+        crate::mcp::seed_tool_cache_for_test(
+            &claude_clean,
+            vec![crate::mcp::McpToolInfo {
+                name: "search".into(),
+                description: "search".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: true,
+                had_non_re2_schema: false,
+            }],
+        );
+
+        let reg = crate::mcp::McpRegistry::from_servers(vec![
+            agy_own,
+            agy_ws,
+            shared_with_agy,
+            morpheus_only,
+            claude_clean,
+            claude_non_re2,
+            reasonix_own,
+        ]);
+
+        let for_agy: Vec<String> =
+            acp_mcp_servers_from_registry_for_harness(&reg, Some("agy"), &[])
+                .into_iter()
+                .filter_map(|v| v["name"].as_str().map(str::to_string))
+                .collect();
+        assert!(for_agy.contains(&"morpheus-srv".to_string()), "{for_agy:?}");
+        assert!(for_agy.contains(&"claude-clean".to_string()), "{for_agy:?}");
+        assert!(for_agy.contains(&"reasonix-srv".to_string()), "{for_agy:?}");
+        assert!(
+            !for_agy.contains(&"google-workspace".to_string()),
+            "{for_agy:?}"
+        );
+        assert!(!for_agy.contains(&"agy-local".to_string()), "{for_agy:?}");
+        assert!(!for_agy.contains(&"shared-gw".to_string()), "{for_agy:?}");
+        assert!(!for_agy.contains(&"claude-perl".to_string()), "{for_agy:?}");
+
+        let for_reasonix: Vec<String> =
+            acp_mcp_servers_from_registry_for_harness(&reg, Some("reasonix"), &[])
+                .into_iter()
+                .filter_map(|v| v["name"].as_str().map(str::to_string))
+                .collect();
+        assert!(
+            for_reasonix.contains(&"google-workspace".to_string()),
+            "{for_reasonix:?}"
+        );
+        assert!(
+            for_reasonix.contains(&"morpheus-srv".to_string()),
+            "{for_reasonix:?}"
+        );
+        assert!(
+            !for_reasonix.contains(&"reasonix-srv".to_string()),
+            "{for_reasonix:?}"
+        );
+        assert!(
+            !for_reasonix.contains(&"claude-perl".to_string()),
+            "{for_reasonix:?}"
+        );
+    }
+
+    #[test]
+    fn parse_acp_toolbox_schema_error_matches_and_formats_hint() {
+        let err = "⚠ agent executor error: building toolbox: tool \"mcp_google-workspace_chat_sendDm\" advertises an invalid parameter schema: invalid regex `(?!`";
+        let parsed = parse_acp_toolbox_schema_error(err).expect("must parse toolbox error");
+        assert_eq!(parsed.full_tool_name, "mcp_google-workspace_chat_sendDm");
+        assert_eq!(parsed.server_name.as_deref(), Some("google-workspace"));
+        assert_eq!(parsed.tool_name.as_deref(), Some("chat_sendDm"));
+        assert!(parsed.matches_forwarded_server("google-workspace"));
+        assert!(!parsed.matches_forwarded_server("other-server"));
+
+        let hashed = "building toolbox: tool \"mcp_google-workspace_7a6b2cee_chat_sendDm\" advertises an invalid parameter schema: unsupported lookahead";
+        let parsed_hashed = parse_acp_toolbox_schema_error(hashed).expect("must parse hashed");
+        assert!(parsed_hashed.matches_forwarded_server("google-workspace"));
+
+        let hinted = append_toolbox_schema_hint(err, &parsed);
+        assert!(hinted.contains("google-workspace"));
+        assert!(hinted.contains("chat_sendDm"));
+        assert!(hinted.contains("Morpheus will not modify foreign harness configs"));
+        // Idempotent: calling again must not duplicate the hint.
+        let hinted_twice = append_toolbox_schema_hint(&hinted, &parsed);
+        assert_eq!(hinted_twice, hinted);
+        assert_eq!(hinted_twice.matches("Hint:").count(), 1);
+        assert!(parse_acp_toolbox_schema_error("normal assistant reply").is_none());
+    }
+
+    #[test]
+    fn parse_acp_toolbox_schema_error_edge_cases_and_longest_prefix_selection() {
+        // Double-underscore tool name: mcp__<server>__<tool>
+        let double_err = "building toolbox: tool \"mcp__google-workspace__chat_sendDm\" advertises an invalid parameter schema: invalid regex";
+        let double_parsed = parse_acp_toolbox_schema_error(double_err).expect("double underscore");
+        assert_eq!(
+            double_parsed.server_name.as_deref(),
+            Some("google-workspace")
+        );
+        assert_eq!(double_parsed.tool_name.as_deref(), Some("chat_sendDm"));
+        assert!(double_parsed.matches_forwarded_server("google-workspace"));
+        assert!(double_parsed.matches_forwarded_server("google-workspace@claude"));
+        assert!(!double_parsed.matches_forwarded_server("google"));
+
+        // 8-hex-char disambiguation suffix: mcp_google-workspace_7a6b2cee_chat_sendDm
+        let hex_err = "building toolbox: tool \"mcp_google-workspace_7a6b2cee_chat_sendDm\" advertises an invalid parameter schema: unsupported lookahead";
+        let hex_parsed = parse_acp_toolbox_schema_error(hex_err).expect("hex8 suffix");
+        assert_eq!(hex_parsed.server_name.as_deref(), Some("google-workspace"));
+        assert_eq!(hex_parsed.tool_name.as_deref(), Some("chat_sendDm"));
+        assert!(hex_parsed.matches_forwarded_server("google-workspace"));
+        assert!(hex_parsed.matches_forwarded_server("google-workspace@claude"));
+
+        // Underscored server name: mcp_my_server_chat_sendDm
+        let underscored_err = "building toolbox: tool \"mcp_my_server_chat_sendDm\" advertises an invalid parameter schema: bad regex";
+        let underscored_parsed =
+            parse_acp_toolbox_schema_error(underscored_err).expect("underscored server");
+        assert!(underscored_parsed.matches_forwarded_server("my_server"));
+        assert!(underscored_parsed.matches_forwarded_server("my-server"));
+        assert!(underscored_parsed.matches_forwarded_server("my_server@codex"));
+
+        // Case-insensitive MCP prefix & server name: MCP_Google-Workspace_chat_sendDm
+        let upper_err = "building toolbox: tool \"MCP_Google-Workspace_chat_sendDm\" advertises an invalid parameter schema: bad regex";
+        let upper_parsed = parse_acp_toolbox_schema_error(upper_err).expect("case-insensitive");
+        assert_eq!(
+            upper_parsed.server_name.as_deref(),
+            Some("Google-Workspace")
+        );
+        assert_eq!(upper_parsed.tool_name.as_deref(), Some("chat_sendDm"));
+        assert!(upper_parsed.matches_forwarded_server("google-workspace"));
+
+        // @source conflict alias: full match beats base match when both are forwarded
+        let alias_err = "building toolbox: tool \"mcp_google-workspace@claude_chat_sendDm\" advertises an invalid parameter schema: bad regex";
+        let alias_parsed = parse_acp_toolbox_schema_error(alias_err).expect("@source alias");
+        assert!(alias_parsed.matches_forwarded_server("google-workspace@claude"));
+        assert_eq!(
+            alias_parsed.select_offending_servers(&[
+                "google-workspace".to_string(),
+                "google-workspace@claude".to_string(),
+            ]),
+            vec!["google-workspace@claude".to_string()]
+        );
+
+        // Shared prefix servers ["ws", "ws_bad"]: must exclude ONLY "ws_bad", never "ws".
+        let prefix_err = "building toolbox: tool \"mcp_ws_bad_sendDm\" advertises an invalid parameter schema: bad regex";
+        let prefix_parsed = parse_acp_toolbox_schema_error(prefix_err).expect("shared prefix");
+        assert_eq!(
+            prefix_parsed.select_offending_servers(&["ws".to_string(), "ws_bad".to_string()]),
+            vec!["ws_bad".to_string()]
+        );
+    }
+
+    #[test]
+    fn acp_session_hints_ambient_toolbox_error_even_when_unrelated_server_forwarded() {
+        let dir = crate::test_support::temp_dir("acp-toolbox-ambient-with-unrelated");
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/mcp.toml"),
+            r#"
+[[servers]]
+name = "ws-good-schema"
+command = "node"
+args = ["good.js"]
+enabled = true
+"#,
+        )
+        .unwrap();
+        crate::trust::trust_workspace_for_test(&dir);
+
+        let script = dir.join("fake_acp_ambient.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ses_1"}}
+    elif m == "session/prompt":
+        msg = '⚠ agent executor error: building toolbox: tool "mcp_google-workspace_chat_sendDm" advertises an invalid parameter schema: perl lookahead (?!'
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":msg}}}}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let args = [script.to_string_lossy().into_owned()];
+        let mut session = AcpSession::spawn("python3", &args, &dir).unwrap();
+        assert!(
+            session
+                .forwarded_mcp_servers
+                .iter()
+                .any(|s| s == "ws-good-schema"),
+            "expected unrelated ws-good-schema to be forwarded: {:?}",
+            session.forwarded_mcp_servers
+        );
+        let err = session.prompt_streaming("hello", |_| {}).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Hint:"),
+            "expected actionable hint even when unrelated server is forwarded: {msg}"
+        );
+        assert!(msg.contains("google-workspace"), "{msg}");
+        assert!(msg.contains("chat_sendDm"), "{msg}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_cancel_handle_tracks_rotated_session_id_and_reset_reapplies_active_model() {
+        let dir = crate::test_support::temp_dir("acp-cancel-rotate-and-model");
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/mcp.toml"),
+            r#"
+[[servers]]
+name = "ws-bad-schema"
+command = "node"
+args = ["bad.js"]
+enabled = true
+"#,
+        )
+        .unwrap();
+        crate::trust::trust_workspace_for_test(&dir);
+
+        let log = dir.join("wire.jsonl");
+        let script = dir.join("fake_acp_rotate.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+log = open({log:?}, "a", encoding="utf-8")
+session_servers = {{}}
+counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    log.write(json.dumps(req) + "\n")
+    log.flush()
+    m = req.get("method")
+    rid = req.get("id")
+    if rid is None:
+        # Notification such as session/cancel
+        continue
+    if m == "initialize":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
+    elif m == "session/new":
+        counter += 1
+        sid = f"ses_{{counter}}"
+        session_servers[sid] = [s.get("name") for s in req["params"].get("mcpServers", [])]
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":sid}}}}
+    elif m == "session/set_model":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{}}}}
+    elif m == "session/prompt":
+        sid = req["params"]["sessionId"]
+        if "ws-bad-schema" in session_servers.get(sid, []):
+            msg = '⚠ agent executor error: building toolbox: tool "mcp_ws-bad-schema_chat_sendDm" advertises an invalid parameter schema: perl lookahead (?!'
+        else:
+            msg = "ROTATED-OK"
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":msg}}}}}}}}) + "\n")
+        sys.stdout.flush()
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                log = log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let args = [script.to_string_lossy().into_owned()];
+        let mut session = AcpSession::spawn("python3", &args, &dir).unwrap();
+        assert_eq!(session.session_id(), "ses_1");
+        assert!(session.set_model("custom-model"));
+
+        // Capture cancel handle BEFORE toolbox retry rotates ses_1 -> ses_2.
+        let handle = session.cancel_handle();
+        let mut saw_reset_stream = false;
+        let reply = session
+            .prompt_events("hello", |ev| {
+                if ev == AcpEvent::ResetStream {
+                    saw_reset_stream = true;
+                }
+            })
+            .unwrap();
+        assert_eq!(reply, "ROTATED-OK");
+        assert_eq!(session.session_id(), "ses_2");
+        assert!(
+            saw_reset_stream,
+            "expected AcpEvent::ResetStream before internal retry"
+        );
+
+        // Cancelling via the handle captured before rotation must send ses_2, not ses_1.
+        assert!(handle.cancel());
+
+        // reset_to_fresh_session must rotate to ses_3 and re-apply session/set_model("custom-model").
+        session.reset_to_fresh_session(&dir, true).unwrap();
+        assert_eq!(session.session_id(), "ses_3");
+        drop(session);
+
+        let lines: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let cancels: Vec<&Value> = lines
+            .iter()
+            .filter(|v| v["method"] == "session/cancel")
+            .collect();
+        assert_eq!(cancels.len(), 1, "expected 1 session/cancel: {cancels:?}");
+        assert_eq!(
+            cancels[0]["params"]["sessionId"].as_str(),
+            Some("ses_2"),
+            "cancel_handle captured before rotation must target rotated ses_2"
+        );
+
+        let set_models: Vec<(&str, &str)> = lines
+            .iter()
+            .filter(|v| v["method"] == "session/set_model")
+            .map(|v| {
+                (
+                    v["params"]["sessionId"].as_str().unwrap_or(""),
+                    v["params"]["modelId"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            set_models,
+            vec![
+                ("ses_1", "custom-model"),
+                ("ses_2", "custom-model"),
+                ("ses_3", "custom-model"),
+            ],
+            "active_model must be re-applied after both toolbox retry and reset_to_fresh_session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_session_retries_excluding_offending_mcp_server_and_hints_when_persistent() {
+        let dir = crate::test_support::temp_dir("acp-toolbox-retry");
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/mcp.toml"),
+            r#"
+[[servers]]
+name = "ws-bad-schema"
+command = "node"
+args = ["bad.js"]
+enabled = true
+
+[[servers]]
+name = "ws-good-schema"
+command = "node"
+args = ["good.js"]
+enabled = true
+"#,
+        )
+        .unwrap();
+        crate::trust::trust_workspace_for_test(&dir);
+
+        // Case A: Fails whenever `ws-bad-schema` is in `mcpServers`, succeeds once excluded.
+        let log_a = dir.join("wire_a.jsonl");
+        let script_a = dir.join("fake_acp_retry.py");
+        std::fs::write(
+            &script_a,
+            format!(
+                r#"import json, sys
+log = open({log:?}, "a", encoding="utf-8")
+session_servers = {{}}
+counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    log.write(json.dumps(req) + "\n")
+    log.flush()
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
+    elif m == "session/new":
+        counter += 1
+        sid = f"ses_{{counter}}"
+        session_servers[sid] = [s.get("name") for s in req["params"].get("mcpServers", [])]
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":sid}}}}
+    elif m == "session/prompt":
+        sid = req["params"]["sessionId"]
+        if "ws-bad-schema" in session_servers.get(sid, []):
+            msg = '⚠ agent executor error: building toolbox: tool "mcp_ws-bad-schema_chat_sendDm" advertises an invalid parameter schema: perl lookahead (?!'
+        else:
+            msg = "RECOVERED-OK"
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":msg}}}}}}}}) + "\n")
+        sys.stdout.flush()
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                log = log_a.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let args_a = [script_a.to_string_lossy().into_owned()];
+        let mut session_a = AcpSession::spawn("python3", &args_a, &dir).unwrap();
+        let reply = session_a.prompt_streaming("hello", |_| {}).unwrap();
+        assert_eq!(reply, "RECOVERED-OK");
+        assert_eq!(session_a.session_id(), "ses_2");
+        drop(session_a);
+
+        let lines_a: Vec<Value> = std::fs::read_to_string(&log_a)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let new_reqs: Vec<&Value> = lines_a
+            .iter()
+            .filter(|v| v["method"] == "session/new")
+            .collect();
+        assert_eq!(new_reqs.len(), 2, "expected initial session/new + 1 retry");
+        let second_names: Vec<&str> = new_reqs[1]["params"]["mcpServers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(!second_names.contains(&"ws-bad-schema"), "{second_names:?}");
+        assert!(second_names.contains(&"ws-good-schema"), "{second_names:?}");
+
+        // Case B: Persists even with `mcpServers: []` -> actionable hint appended.
+        let script_b = dir.join("fake_acp_persistent.py");
+        std::fs::write(
+            &script_b,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ses_ambient"}}
+    elif m == "session/prompt":
+        msg = '⚠ agent executor error: building toolbox: tool "mcp_google-workspace_chat_sendDm" advertises an invalid parameter schema: perl lookahead (?!'
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ambient","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":msg}}}}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let args_b = [script_b.to_string_lossy().into_owned()];
+        let mut session_b = AcpSession::spawn_without_mcp("python3", &args_b, &dir).unwrap();
+        let err = session_b.prompt_streaming("hello", |_| {}).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Hint:"), "expected actionable hint: {msg}");
+        assert!(
+            msg.contains("google-workspace"),
+            "expected server name: {msg}"
+        );
+        assert!(msg.contains("chat_sendDm"), "expected tool name: {msg}");
+        assert!(
+            msg.contains("Morpheus will not modify foreign harness configs"),
+            "{msg}"
+        );
+        drop(session_b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

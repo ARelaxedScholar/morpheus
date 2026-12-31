@@ -1719,6 +1719,7 @@ fn reference_mcp_fixture() -> Vec<(String, Vec<McpToolInfo>)> {
                         "additionalProperties": false
                     }),
                     read_only: true,
+                    had_non_re2_schema: false,
                 })
                 .collect();
             (server.to_string(), list)

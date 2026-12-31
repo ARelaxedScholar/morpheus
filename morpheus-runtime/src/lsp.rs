@@ -117,6 +117,35 @@ pub struct LspDiagnostic {
     pub message: String,
 }
 
+/// One sanitized, 1-based LSP document symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub line: u32,
+    pub end_line: u32,
+    pub col: u32,
+    pub depth: u8,
+    pub detail: Option<String>,
+}
+
+/// One sanitized, 1-based LSP location (definition or reference).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLocation {
+    pub rel_path: String,
+    pub line: u32,
+    pub col: u32,
+    pub is_definition: bool,
+    pub preview: Option<String>,
+}
+
+/// Summary of an applied atomic `textDocument/rename` workspace edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspRenameResult {
+    pub files_modified: Vec<String>,
+    pub edits_applied: usize,
+}
+
 /// Format diagnostics as concise `[lsp] <rel>:<line>:<col> [<severity>]: <message>` lines.
 pub fn format_lsp_diagnostics(rel_path: &str, diags: &[LspDiagnostic]) -> String {
     let clean_path = sanitize_single_line(rel_path, 256);
@@ -131,6 +160,60 @@ pub fn format_lsp_diagnostics(rel_path: &str, diags: &[LspDiagnostic]) -> String
         ));
     }
     out
+}
+
+/// Format document symbols as a compact, indented outline for agents.
+pub fn format_lsp_symbols(rel_path: &str, symbols: &[LspSymbol]) -> String {
+    let clean_path = sanitize_single_line(rel_path, 256);
+    if symbols.is_empty() {
+        return format!("LSP symbols ({clean_path}): (none)");
+    }
+    let mut out = format!("LSP symbols ({clean_path}, {} items):\n", symbols.len());
+    for sym in symbols {
+        let indent = "  ".repeat(usize::from(sym.depth.min(6)));
+        let span = if sym.end_line > sym.line {
+            format!("L{}-L{}", sym.line, sym.end_line)
+        } else {
+            format!("L{}", sym.line)
+        };
+        if let Some(detail) = sym.detail.as_deref().filter(|d| !d.is_empty()) {
+            out.push_str(&format!(
+                "{indent}[{}] {} ({}:{}) — {}\n",
+                sym.kind, sym.name, span, sym.col, detail
+            ));
+        } else {
+            out.push_str(&format!(
+                "{indent}[{}] {} ({}:{})\n",
+                sym.kind, sym.name, span, sym.col
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Format definitions and references for a symbol query.
+pub fn format_lsp_locations(header: &str, locations: &[LspLocation]) -> String {
+    let clean_header = sanitize_single_line(header, 256);
+    if locations.is_empty() {
+        return format!("{clean_header}: (no locations found)");
+    }
+    let mut out = format!("{clean_header} ({} locations):\n", locations.len());
+    for loc in locations {
+        let tag = if loc.is_definition { "def" } else { "ref" };
+        let clean_path = sanitize_single_line(&loc.rel_path, 256);
+        if let Some(preview) = loc.preview.as_deref().filter(|p| !p.is_empty()) {
+            out.push_str(&format!(
+                "[{tag}] {}:{}:{} | {}\n",
+                clean_path, loc.line, loc.col, preview
+            ));
+        } else {
+            out.push_str(&format!(
+                "[{tag}] {}:{}:{}\n",
+                clean_path, loc.line, loc.col
+            ));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Percent-encode a canonical filesystem path into an RFC 8089 `file://` URI.
@@ -225,6 +308,21 @@ fn decode_file_uri_path(uri: &str) -> Option<Vec<u8>> {
         i += 1;
     }
     Some(decoded)
+}
+
+/// Decode an RFC 8089 `file://` URI into a filesystem [`PathBuf`].
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let bytes = decode_file_uri_path(uri)?;
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).ok().map(PathBuf::from)
+    }
 }
 
 /// Compare two `file://` URIs after normalizing percent-encoding (uppercase vs
@@ -608,7 +706,13 @@ impl LspClient {
                 "rootUri": root_uri,
                 "capabilities": {
                     "textDocument": {
-                        "publishDiagnostics": {}
+                        "publishDiagnostics": {},
+                        "documentSymbol": {
+                            "hierarchicalDocumentSymbolSupport": true
+                        },
+                        "definition": {},
+                        "references": {},
+                        "rename": {}
                     }
                 }
             }
@@ -729,6 +833,583 @@ impl LspClient {
         }
         Ok(Vec::new())
     }
+
+    fn ensure_document_synced(
+        &mut self,
+        uri: &str,
+        language_id: &str,
+        content: &str,
+        deadline: Instant,
+    ) -> std::result::Result<(), ()> {
+        let Some(stdin_ref) = self.stdin.as_mut() else {
+            return Err(());
+        };
+        if let Some(version) = self.opened_versions.get_mut(uri) {
+            *version += 1;
+            let next_ver = *version;
+            let did_change = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "version": next_ver,
+                    },
+                    "contentChanges": [
+                        { "text": content }
+                    ]
+                }
+            });
+            write_jsonrpc_message_with_deadline(stdin_ref, &did_change, deadline).map_err(|_| ())
+        } else {
+            self.opened_versions.insert(uri.to_string(), 1);
+            let did_open = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id,
+                        "version": 1,
+                        "text": content,
+                    }
+                }
+            });
+            write_jsonrpc_message_with_deadline(stdin_ref, &did_open, deadline).map_err(|_| ())
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, LspRequestError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let deadline = Instant::now() + timeout;
+        let Some(stdin_ref) = self.stdin.as_mut() else {
+            return Err(LspRequestError::Transport("LSP stdin closed".into()));
+        };
+        write_jsonrpc_message_with_deadline(stdin_ref, &req, deadline).map_err(|e| {
+            LspRequestError::Transport(format!("failed to send LSP `{method}` request: {e}"))
+        })?;
+
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(remaining) {
+                Ok(msg) => {
+                    if msg.get("id").and_then(Value::as_i64) == Some(id) {
+                        if let Some(err) = msg.get("error") {
+                            let detail = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(|s| sanitize_single_line(s, MAX_LSP_MESSAGE_CHARS))
+                                .unwrap_or_else(|| "unknown LSP error".into());
+                            return Err(LspRequestError::Rpc(format!(
+                                "LSP `{method}` error: {detail}"
+                            )));
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(LspRequestError::Transport(format!(
+                        "LSP `{method}` timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(LspRequestError::Transport(format!(
+                        "LSP server disconnected during `{method}`"
+                    )));
+                }
+            }
+        }
+        Err(LspRequestError::Transport(format!(
+            "LSP `{method}` timed out after {}ms",
+            timeout.as_millis()
+        )))
+    }
+}
+
+enum LspRequestError {
+    Rpc(String),
+    Transport(String),
+}
+
+const MAX_DOCUMENT_SYMBOL_DEPTH: u8 = 16;
+const MAX_LSP_LOCATION_ENTRIES: usize = 256;
+const MAX_LSP_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_WORKSPACE_EDIT_FILES: usize = 64;
+const MAX_WORKSPACE_EDIT_TOTAL: usize = 1024;
+
+fn lsp_symbol_kind_str(code: Option<u64>) -> &'static str {
+    match code {
+        Some(1) => "file",
+        Some(2) => "mod",
+        Some(3) => "ns",
+        Some(4) => "pkg",
+        Some(5) => "class",
+        Some(6) => "method",
+        Some(7) => "prop",
+        Some(8) => "field",
+        Some(9) => "ctor",
+        Some(10) => "enum",
+        Some(11) => "iface",
+        Some(12) => "fn",
+        Some(13) => "var",
+        Some(14) => "const",
+        Some(22) => "variant",
+        Some(23) => "struct",
+        Some(24) => "event",
+        Some(25) => "op",
+        Some(26) => "type",
+        _ => "sym",
+    }
+}
+
+fn parse_document_symbols(result: &Value, max_symbols: usize) -> Vec<LspSymbol> {
+    let mut out = Vec::new();
+    let Some(items) = result.as_array() else {
+        return out;
+    };
+    fn push_recursive(items: &[Value], depth: u8, max_symbols: usize, out: &mut Vec<LspSymbol>) {
+        if depth >= MAX_DOCUMENT_SYMBOL_DEPTH {
+            return;
+        }
+        for item in items {
+            if out.len() >= max_symbols {
+                return;
+            }
+            let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = sanitize_single_line(raw_name, 120);
+            if name.is_empty() {
+                continue;
+            }
+            let kind = lsp_symbol_kind_str(item.get("kind").and_then(Value::as_u64));
+            let range = item
+                .get("selectionRange")
+                .or_else(|| item.get("range"))
+                .or_else(|| item.get("location").and_then(|l| l.get("range")));
+            let full_range = item
+                .get("range")
+                .or_else(|| item.get("location").and_then(|l| l.get("range")));
+            let start_line0 = range
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let start_col0 = range
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("character"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let end_line0 = full_range
+                .and_then(|r| r.get("end"))
+                .and_then(|e| e.get("line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(start_line0);
+            let detail = item
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(|d| sanitize_single_line(d, 100))
+                .filter(|d| !d.is_empty());
+            out.push(LspSymbol {
+                name,
+                kind,
+                line: (start_line0 as u32).saturating_add(1),
+                end_line: (end_line0 as u32).saturating_add(1),
+                col: (start_col0 as u32).saturating_add(1),
+                depth,
+                detail,
+            });
+            if depth + 1 < MAX_DOCUMENT_SYMBOL_DEPTH {
+                if let Some(children) = item.get("children").and_then(Value::as_array) {
+                    push_recursive(children, depth + 1, max_symbols, out);
+                }
+            }
+        }
+    }
+    push_recursive(items, 0, max_symbols, &mut out);
+    out
+}
+
+fn parse_location_entries(result: &Value) -> Vec<(String, u32, u32)> {
+    let mut raw_entries = Vec::new();
+    let extract_one = |obj: &Value| -> Option<(String, u32, u32)> {
+        // Location: { uri, range: { start: { line, character } } }
+        // LocationLink: { targetUri, targetSelectionRange | targetRange }
+        let uri = obj
+            .get("uri")
+            .or_else(|| obj.get("targetUri"))
+            .and_then(Value::as_str)?;
+        let range = obj
+            .get("range")
+            .or_else(|| obj.get("targetSelectionRange"))
+            .or_else(|| obj.get("targetRange"))?;
+        let start = range.get("start")?;
+        let line0 = start.get("line").and_then(Value::as_u64)? as u32;
+        let col0 = start.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+        Some((
+            uri.to_string(),
+            line0.saturating_add(1),
+            col0.saturating_add(1),
+        ))
+    };
+    if let Some(arr) = result.as_array() {
+        for item in arr {
+            if raw_entries.len() >= MAX_LSP_LOCATION_ENTRIES {
+                break;
+            }
+            if let Some(loc) = extract_one(item) {
+                raw_entries.push(loc);
+            }
+        }
+    } else if result.is_object() {
+        if let Some(loc) = extract_one(result) {
+            raw_entries.push(loc);
+        }
+    }
+    raw_entries
+}
+
+/// Raw LSP 0-based text edit `(start_line, start_utf16_col, end_line, end_utf16_col, new_text)`.
+type RawLspEdit = (u32, u32, u32, u32, String);
+
+fn parse_text_edit(obj: &Value) -> Option<RawLspEdit> {
+    let range = obj.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    let sl = start.get("line").and_then(Value::as_u64)? as u32;
+    let sc = start.get("character").and_then(Value::as_u64)? as u32;
+    let el = end.get("line").and_then(Value::as_u64)? as u32;
+    let ec = end.get("character").and_then(Value::as_u64)? as u32;
+    let new_text = obj.get("newText").and_then(Value::as_str)?.to_string();
+    Some((sl, sc, el, ec, new_text))
+}
+
+fn parse_workspace_edit(
+    result: &Value,
+) -> std::result::Result<HashMap<String, Vec<RawLspEdit>>, String> {
+    if result.is_null() {
+        return Err("LSP rename returned no edits".into());
+    }
+    let mut by_uri: HashMap<String, Vec<RawLspEdit>> = HashMap::new();
+    let mut total_edits: usize = 0;
+    if let Some(doc_changes) = result.get("documentChanges").and_then(Value::as_array) {
+        for item in doc_changes {
+            if item.get("kind").is_some() {
+                return Err(
+                    "LSP rename requested unsupported file create/rename/delete operation".into(),
+                );
+            }
+            let Some(uri) = item
+                .get("textDocument")
+                .and_then(|td| td.get("uri"))
+                .and_then(Value::as_str)
+            else {
+                return Err("malformed LSP WorkspaceEdit documentChanges entry".into());
+            };
+            let Some(edits) = item.get("edits").and_then(Value::as_array) else {
+                return Err("malformed LSP WorkspaceEdit edits array".into());
+            };
+            if !by_uri.contains_key(uri) && by_uri.len() >= MAX_WORKSPACE_EDIT_FILES {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeds {MAX_WORKSPACE_EDIT_FILES} file limit"
+                ));
+            }
+            let bucket = by_uri.entry(uri.to_string()).or_default();
+            for edit in edits {
+                total_edits += 1;
+                if total_edits > MAX_WORKSPACE_EDIT_TOTAL {
+                    return Err(format!(
+                        "LSP WorkspaceEdit exceeds {MAX_WORKSPACE_EDIT_TOTAL} total edit limit"
+                    ));
+                }
+                let parsed = parse_text_edit(edit)
+                    .ok_or_else(|| "malformed TextEdit in LSP WorkspaceEdit".to_string())?;
+                bucket.push(parsed);
+            }
+        }
+    } else if let Some(changes) = result.get("changes").and_then(Value::as_object) {
+        for (uri, edits_val) in changes {
+            let Some(edits) = edits_val.as_array() else {
+                return Err("malformed LSP WorkspaceEdit changes entry".into());
+            };
+            if !by_uri.contains_key(uri) && by_uri.len() >= MAX_WORKSPACE_EDIT_FILES {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeds {MAX_WORKSPACE_EDIT_FILES} file limit"
+                ));
+            }
+            let bucket = by_uri.entry(uri.clone()).or_default();
+            for edit in edits {
+                total_edits += 1;
+                if total_edits > MAX_WORKSPACE_EDIT_TOTAL {
+                    return Err(format!(
+                        "LSP WorkspaceEdit exceeds {MAX_WORKSPACE_EDIT_TOTAL} total edit limit"
+                    ));
+                }
+                let parsed = parse_text_edit(edit)
+                    .ok_or_else(|| "malformed TextEdit in LSP WorkspaceEdit".to_string())?;
+                bucket.push(parsed);
+            }
+        }
+    }
+    if by_uri.is_empty() {
+        return Err("LSP rename returned an empty WorkspaceEdit".into());
+    }
+    Ok(by_uri)
+}
+
+fn utf16_col_to_byte_offset(line: &str, utf16_col: usize) -> std::result::Result<usize, String> {
+    let mut units = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if units == utf16_col {
+            return Ok(byte_idx);
+        }
+        if units > utf16_col {
+            return Err(format!(
+                "LSP UTF-16 column {utf16_col} falls inside a UTF-16 surrogate pair"
+            ));
+        }
+        units += ch.len_utf16();
+    }
+    if units == utf16_col {
+        Ok(line.len())
+    } else {
+        Err(format!(
+            "LSP UTF-16 column {utf16_col} exceeds line length ({units} UTF-16 code units)"
+        ))
+    }
+}
+
+fn line_col_to_byte_offset(
+    source: &str,
+    line_starts: &[usize],
+    line0: u32,
+    utf16_col: u32,
+) -> std::result::Result<usize, String> {
+    let idx = line0 as usize;
+    if idx >= line_starts.len() {
+        return Err(format!(
+            "LSP line {line0} is out of bounds (file has {} line entries)",
+            line_starts.len()
+        ));
+    }
+    let start = line_starts[idx];
+    let raw_end = if idx + 1 < line_starts.len() {
+        line_starts[idx + 1]
+    } else {
+        source.len()
+    };
+    let line_slice = &source[start..raw_end];
+    let trimmed = line_slice.trim_end_matches(['\r', '\n']);
+    let col_bytes = utf16_col_to_byte_offset(trimmed, utf16_col as usize)?;
+    Ok(start + col_bytes)
+}
+
+pub(crate) fn apply_lsp_text_edits(
+    source: &str,
+    edits: &[RawLspEdit],
+) -> std::result::Result<String, String> {
+    if source.len() as u64 > MAX_LSP_FILE_BYTES {
+        return Err("LSP edit target exceeds 1 MiB cap".into());
+    }
+    let mut line_starts = vec![0usize];
+    for (idx, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for (sl, sc, el, ec, new_text) in edits {
+        let start_b = line_col_to_byte_offset(source, &line_starts, *sl, *sc)?;
+        let end_b = line_col_to_byte_offset(source, &line_starts, *el, *ec)?;
+        if start_b > end_b || !source.is_char_boundary(start_b) || !source.is_char_boundary(end_b) {
+            return Err("LSP TextEdit has inverted or invalid byte range".into());
+        }
+        byte_edits.push((start_b, end_b, new_text.as_str()));
+    }
+
+    byte_edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in byte_edits.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("LSP WorkspaceEdit contains overlapping TextEdits".into());
+        }
+    }
+
+    let mut final_len = source.len() as u64;
+    for &(start_b, end_b, new_text) in &byte_edits {
+        let removed = (end_b - start_b) as u64;
+        let added = new_text.len() as u64;
+        final_len = final_len.saturating_sub(removed).saturating_add(added);
+        if final_len > MAX_LSP_FILE_BYTES {
+            return Err("LSP edit result exceeds 1 MiB post-edit size cap".into());
+        }
+    }
+
+    let mut updated = source.to_string();
+    for (start_b, end_b, new_text) in byte_edits.into_iter().rev() {
+        updated.replace_range(start_b..end_b, new_text);
+    }
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TargetFileSnapshot {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl TargetFileSnapshot {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            len: meta.len(),
+            mtime_nanos,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+}
+
+fn atomic_write_preserving_perms(
+    workspace_root: &Path,
+    path: &Path,
+    content: &str,
+    expected: Option<TargetFileSnapshot>,
+) -> std::io::Result<()> {
+    let existing_meta = std::fs::symlink_metadata(path)?;
+    if existing_meta.file_type().is_symlink() || !existing_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write non-regular or symlink target",
+        ));
+    }
+    let existing_perms = existing_meta.permissions();
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(workspace_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write outside workspace root",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0..8u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(
+            ".{file_name}.morpheus-lsp-{pid}-{nanos}-{attempt}.tmp"
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(std::io::Error::other(
+                "failed to allocate temporary file for LSP rename",
+            ));
+        }
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(content.as_bytes())?;
+        tmp_file.set_permissions(existing_perms)?;
+        drop(tmp_file);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let canon_parent_now = match std::fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if !canon_parent_now.starts_with(workspace_root) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "parent directory escaped workspace root before rename",
+        ));
+    }
+    let current_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if current_meta.file_type().is_symlink() || !current_meta.is_file() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to rename over symlink or non-regular target",
+        ));
+    }
+    if let Some(exp) = expected {
+        if TargetFileSnapshot::from_metadata(&current_meta) != exp {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::other(
+                "target file changed concurrently before atomic rename",
+            ));
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl Drop for LspClient {
@@ -837,6 +1518,429 @@ impl LazyLspManager {
             slots.insert(lang, ServerSlot::Unavailable);
         }
         Vec::new()
+    }
+
+    fn request_timeout(&self) -> Duration {
+        self.config
+            .startup_timeout
+            .max(self.config.diagnostic_timeout)
+    }
+
+    fn prepare_file(
+        &self,
+        file_path: &Path,
+    ) -> std::result::Result<(LspLanguage, PathBuf, String, String), String> {
+        if !self.config.enabled {
+            return Err("LSP is disabled (enable `lsp.enabled = true` or pass `--lsp`)".into());
+        }
+        if !crate::trust::is_workspace_trusted(&self.workspace_root) {
+            return Err(
+                "workspace is not trusted for spawning language servers (run `morpheus trust`)"
+                    .into(),
+            );
+        }
+        let lang = LspLanguage::from_path(file_path)
+            .ok_or_else(|| format!("unsupported LSP file type: {}", file_path.display()))?;
+        let canonical = std::fs::canonicalize(file_path)
+            .map_err(|e| format!("failed to resolve {}: {e}", file_path.display()))?;
+        if !canonical.starts_with(&self.workspace_root) {
+            return Err("path escapes workspace root".into());
+        }
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("failed to stat {}: {e}", file_path.display()))?;
+        if !meta.is_file() {
+            return Err("LSP target is not a regular file".into());
+        }
+        if meta.len() > MAX_LSP_FILE_BYTES {
+            return Err("file exceeds 1 MiB LSP sync cap".into());
+        }
+        let content = std::fs::read_to_string(&canonical)
+            .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
+        let uri = path_to_file_uri(&canonical);
+        Ok((lang, canonical, uri, content))
+    }
+
+    /// Query hierarchical or flat `textDocument/documentSymbol` for a file inside the workspace.
+    pub fn document_symbols(
+        &self,
+        file_path: &Path,
+    ) -> std::result::Result<Vec<LspSymbol>, String> {
+        let (lang, _canonical, uri, content) = self.prepare_file(file_path)?;
+        let timeout = self.request_timeout();
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.entry(lang).or_insert_with(|| {
+            match LspClient::spawn(lang, &self.workspace_root, &self.config) {
+                Ok(client) => ServerSlot::Ready(client),
+                Err(_) => ServerSlot::Unavailable,
+            }
+        });
+        let result = match slots.get_mut(&lang) {
+            Some(ServerSlot::Ready(client)) => {
+                let deadline = Instant::now() + timeout;
+                if client
+                    .ensure_document_synced(&uri, lang.language_id(), &content, deadline)
+                    .is_err()
+                {
+                    slots.insert(lang, ServerSlot::Unavailable);
+                    return Err("failed to sync document to LSP server".into());
+                }
+                client.send_request(
+                    "textDocument/documentSymbol",
+                    json!({ "textDocument": { "uri": uri } }),
+                    timeout,
+                )
+            }
+            _ => return Err(format!("LSP server unavailable for {}", lang.language_id())),
+        };
+        match result {
+            Ok(val) => Ok(parse_document_symbols(&val, 256)),
+            Err(LspRequestError::Rpc(err)) => Err(err),
+            Err(LspRequestError::Transport(err)) => {
+                slots.remove(&lang);
+                Err(err)
+            }
+        }
+    }
+
+    /// Query `textDocument/definition` (optional) and `textDocument/references` at a 1-based `(line, col)`.
+    pub fn references(
+        &self,
+        file_path: &Path,
+        line: u32,
+        col: u32,
+        include_definition: bool,
+    ) -> std::result::Result<Vec<LspLocation>, String> {
+        let (lang, _canonical, uri, content) = self.prepare_file(file_path)?;
+        let timeout = self.request_timeout();
+        let line0 = line.saturating_sub(1);
+        let col0 = col.saturating_sub(1);
+
+        let (def_entries, ref_entries) = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.entry(lang).or_insert_with(|| {
+                match LspClient::spawn(lang, &self.workspace_root, &self.config) {
+                    Ok(client) => ServerSlot::Ready(client),
+                    Err(_) => ServerSlot::Unavailable,
+                }
+            });
+            let Some(ServerSlot::Ready(client)) = slots.get_mut(&lang) else {
+                return Err(format!("LSP server unavailable for {}", lang.language_id()));
+            };
+            let deadline = Instant::now() + timeout;
+            if client
+                .ensure_document_synced(&uri, lang.language_id(), &content, deadline)
+                .is_err()
+            {
+                slots.remove(&lang);
+                return Err("failed to sync document to LSP server".into());
+            }
+            let defs = if include_definition {
+                match client.send_request(
+                    "textDocument/definition",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line0, "character": col0 }
+                    }),
+                    timeout,
+                ) {
+                    Ok(v) => parse_location_entries(&v),
+                    Err(LspRequestError::Rpc(_)) => Vec::new(),
+                    Err(LspRequestError::Transport(err)) => {
+                        slots.remove(&lang);
+                        return Err(err);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let refs = match client.send_request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line0, "character": col0 },
+                    "context": { "includeDeclaration": true }
+                }),
+                timeout,
+            ) {
+                Ok(v) => parse_location_entries(&v),
+                Err(LspRequestError::Rpc(err)) => return Err(err),
+                Err(LspRequestError::Transport(err)) => {
+                    slots.remove(&lang);
+                    return Err(err);
+                }
+            };
+            (defs, refs)
+        };
+
+        let mut seen: HashMap<(String, u32, u32), usize> = HashMap::new();
+        let mut line_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut out: Vec<LspLocation> = Vec::new();
+
+        let mut push_loc = |raw_uri: String, loc_line: u32, loc_col: u32, is_def: bool| -> bool {
+            let Some(path) = file_uri_to_path(&raw_uri) else {
+                return true;
+            };
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                return true;
+            };
+            if !canonical.starts_with(&self.workspace_root) {
+                return true;
+            }
+            let rel_path = canonical
+                .strip_prefix(&self.workspace_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| canonical.to_string_lossy().into_owned());
+            let key = (rel_path.clone(), loc_line, loc_col);
+            if let Some(&idx) = seen.get(&key) {
+                if is_def {
+                    out[idx].is_definition = true;
+                }
+                return true;
+            }
+            if out.len() >= 80 {
+                return false;
+            }
+            let preview = line_cache
+                .entry(canonical.clone())
+                .or_insert_with(|| {
+                    std::fs::metadata(&canonical)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() <= MAX_LSP_FILE_BYTES)
+                        .and_then(|_| std::fs::read_to_string(&canonical).ok())
+                        .map(|s| s.lines().map(str::to_string).collect())
+                        .unwrap_or_default()
+                })
+                .get(loc_line.saturating_sub(1) as usize)
+                .map(|l| sanitize_single_line(l.trim(), 120))
+                .filter(|s| !s.is_empty());
+            seen.insert(key, out.len());
+            out.push(LspLocation {
+                rel_path,
+                line: loc_line,
+                col: loc_col,
+                is_definition: is_def,
+                preview,
+            });
+            out.len() < 80
+        };
+
+        for (u, l, c) in def_entries {
+            if !push_loc(u, l, c, true) {
+                break;
+            }
+        }
+        for (u, l, c) in ref_entries {
+            if !push_loc(u, l, c, false) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Perform an atomic, workspace-contained `textDocument/rename` at a 1-based `(line, col)`.
+    ///
+    /// Fail-closed: if ANY target file in the returned `WorkspaceEdit` escapes
+    /// `self.workspace_root`, is a symlink, or fails edit validation, ZERO files
+    /// are modified.
+    pub fn rename_symbol(
+        &self,
+        file_path: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+    ) -> std::result::Result<LspRenameResult, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("invalid rename identifier: must be non-empty without whitespace or control characters".into());
+        }
+        let (lang, _canonical, uri, content) = self.prepare_file(file_path)?;
+        let timeout = self.request_timeout();
+        let line0 = line.saturating_sub(1);
+        let col0 = col.saturating_sub(1);
+
+        let workspace_edit_val = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.entry(lang).or_insert_with(|| {
+                match LspClient::spawn(lang, &self.workspace_root, &self.config) {
+                    Ok(client) => ServerSlot::Ready(client),
+                    Err(_) => ServerSlot::Unavailable,
+                }
+            });
+            let Some(ServerSlot::Ready(client)) = slots.get_mut(&lang) else {
+                return Err(format!("LSP server unavailable for {}", lang.language_id()));
+            };
+            let deadline = Instant::now() + timeout;
+            if client
+                .ensure_document_synced(&uri, lang.language_id(), &content, deadline)
+                .is_err()
+            {
+                slots.remove(&lang);
+                return Err("failed to sync document to LSP server".into());
+            }
+            match client.send_request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line0, "character": col0 },
+                    "newName": trimmed
+                }),
+                timeout,
+            ) {
+                Ok(val) => val,
+                Err(LspRequestError::Rpc(err)) => return Err(err),
+                Err(LspRequestError::Transport(err)) => {
+                    slots.remove(&lang);
+                    return Err(err);
+                }
+            }
+        };
+
+        let edits_by_uri = parse_workspace_edit(&workspace_edit_val)?;
+        // Phase 1a: Resolve every target URI to canonical PathBuf and merge edits by canonical path.
+        let mut merged_by_canonical: std::collections::BTreeMap<PathBuf, Vec<RawLspEdit>> =
+            std::collections::BTreeMap::new();
+        for (target_uri, edits) in edits_by_uri {
+            if edits.is_empty() {
+                continue;
+            }
+            let raw_path = file_uri_to_path(&target_uri)
+                .ok_or_else(|| format!("refusing invalid LSP URI: {target_uri}"))?;
+            if std::fs::symlink_metadata(&raw_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "refusing to rename through symlink target: {}",
+                    raw_path.display()
+                ));
+            }
+            let canonical = std::fs::canonicalize(&raw_path).map_err(|e| {
+                format!(
+                    "failed to resolve rename target {}: {e}",
+                    raw_path.display()
+                )
+            })?;
+            if !canonical.starts_with(&self.workspace_root) {
+                return Err(format!(
+                    "refusing LSP rename outside workspace root: {}",
+                    canonical.display()
+                ));
+            }
+            merged_by_canonical
+                .entry(canonical)
+                .or_default()
+                .extend(edits);
+        }
+
+        // Phase 1b: Validate every canonical file's metadata/size and compute every updated file in memory.
+        struct PreparedRename {
+            canonical: PathBuf,
+            rel: String,
+            canonical_uri: String,
+            original: String,
+            updated: String,
+            edit_count: usize,
+            snapshot: TargetFileSnapshot,
+        }
+        let mut prepared: Vec<PreparedRename> = Vec::with_capacity(merged_by_canonical.len());
+        for (canonical, edits) in merged_by_canonical {
+            let meta = std::fs::symlink_metadata(&canonical)
+                .map_err(|e| format!("failed to stat {}: {e}", canonical.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to rename non-regular or symlink target: {}",
+                    canonical.display()
+                ));
+            }
+            if meta.len() > MAX_LSP_FILE_BYTES {
+                return Err(format!(
+                    "refusing LSP rename on file exceeding 1 MiB cap: {}",
+                    canonical.display()
+                ));
+            }
+            let snapshot = TargetFileSnapshot::from_metadata(&meta);
+            let original = std::fs::read_to_string(&canonical)
+                .map_err(|e| format!("failed to read {}: {e}", canonical.display()))?;
+            let updated = apply_lsp_text_edits(&original, &edits)?;
+            let rel = canonical
+                .strip_prefix(&self.workspace_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| canonical.to_string_lossy().into_owned());
+            let canonical_uri = path_to_file_uri(&canonical);
+            prepared.push(PreparedRename {
+                canonical,
+                rel,
+                canonical_uri,
+                original,
+                updated,
+                edit_count: edits.len(),
+                snapshot,
+            });
+        }
+
+        if prepared.is_empty() {
+            return Err("LSP rename produced zero text edits".into());
+        }
+        prepared.sort_by(|a, b| a.rel.cmp(&b.rel));
+
+        // Phase 2: Write validated files atomically, rolling back prior writes on mid-batch failure.
+        let mut files_modified = Vec::with_capacity(prepared.len());
+        let mut written_indices: Vec<usize> = Vec::with_capacity(prepared.len());
+        let mut edits_applied = 0usize;
+        for (idx, item) in prepared.iter().enumerate() {
+            if let Err(e) = atomic_write_preserving_perms(
+                &self.workspace_root,
+                &item.canonical,
+                &item.updated,
+                Some(item.snapshot),
+            ) {
+                for prev_idx in written_indices.into_iter().rev() {
+                    let prev = &prepared[prev_idx];
+                    let _ = atomic_write_preserving_perms(
+                        &self.workspace_root,
+                        &prev.canonical,
+                        &prev.original,
+                        None,
+                    );
+                }
+                return Err(format!("failed to write {}: {e}", item.rel));
+            }
+            written_indices.push(idx);
+            files_modified.push(item.rel.clone());
+            edits_applied += item.edit_count;
+        }
+
+        // Phase 3: Best-effort sync updated files back to the LSP server.
+        if let Ok(mut slots) = self.slots.lock() {
+            if let Some(ServerSlot::Ready(client)) = slots.get_mut(&lang) {
+                let deadline = Instant::now() + timeout;
+                for item in &prepared {
+                    let _ = client.ensure_document_synced(
+                        &item.canonical_uri,
+                        lang.language_id(),
+                        &item.updated,
+                        deadline,
+                    );
+                }
+            }
+        }
+
+        Ok(LspRenameResult {
+            files_modified,
+            edits_applied,
+        })
     }
 
     /// Shut down and reap all running language server subprocesses.
@@ -1939,5 +3043,280 @@ while True:
         let valid_ows = b"Content-Length: \t2 \t\r\n\r\n{}";
         let mut c = std::io::Cursor::new(&valid_ows[..]);
         assert_eq!(read_jsonrpc_message(&mut c), Some(json!({})));
+    }
+
+    #[test]
+    fn lsp_text_edits_handle_utf16_reverse_order_and_reject_overlap() {
+        let src = "let café = old_name;\nlet b = old_name + 1;\n";
+        // Line 0: "let café = old_name;" -> 'é' is 1 UTF-16 unit (2 UTF-8 bytes)
+        // UTF-16 cols: l(0)e(1)t(2) (3)c(4)a(5)f(6)é(7) (8)=(9) (10)o(11)..e(19)
+        let edits = vec![
+            (0, 11, 0, 19, "new_name".to_string()),
+            (1, 8, 1, 16, "new_name".to_string()),
+        ];
+        let out = apply_lsp_text_edits(src, &edits).unwrap();
+        assert_eq!(out, "let café = new_name;\nlet b = new_name + 1;\n");
+
+        // Overlapping edits must fail closed.
+        let overlap = vec![(0, 0, 0, 5, "x".to_string()), (0, 4, 0, 8, "y".to_string())];
+        assert!(apply_lsp_text_edits(src, &overlap).is_err());
+    }
+
+    #[test]
+    fn lsp_symbols_references_and_fail_closed_atomic_rename() {
+        if !python3_available() {
+            eprintln!("skipping mock stdio LSP symbol ops test: python3 not available");
+            return;
+        }
+        let dir = crate::test_support::temp_dir("lsp-symops");
+        crate::trust::trust_workspace_for_test(&dir);
+        let outside_dir = crate::test_support::temp_dir("lsp-symops-outside");
+        let outside_file = outside_dir.join("secret.rs");
+        std::fs::write(&outside_file, "fn secret() {}\n").unwrap();
+
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        std::fs::write(&file_a, "pub fn old_fn() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&file_b, "fn caller() -> i32 { crate::old_fn() }\n").unwrap();
+
+        let script_path = outside_dir.join("mock_sym_lsp.py");
+        let outside_uri = path_to_file_uri(&std::fs::canonicalize(&outside_file).unwrap());
+        let file_a_uri = path_to_file_uri(&std::fs::canonicalize(&file_a).unwrap());
+        let file_b_uri = path_to_file_uri(&std::fs::canonicalize(&file_b).unwrap());
+        let script = format!(
+            r#"import json, sys
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("utf-8", errors="replace").strip()
+        if s == "":
+            break
+        if ":" in s:
+            k, v = s.split(":", 1)
+            if k.strip().lower() == "content-length":
+                cl = int(v.strip())
+    if not cl:
+        return None
+    body = sys.stdin.buffer.read(cl)
+    return json.loads(body.decode("utf-8")) if body else None
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{}}}}}})
+    elif m == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {{
+                "name": "old_fn",
+                "kind": 12,
+                "detail": "fn() -> i32",
+                "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 28}}}},
+                "selectionRange": {{"start": {{"line": 0, "character": 7}}, "end": {{"line": 0, "character": 13}}}},
+                "children": []
+            }}
+        ]}})
+    elif m == "textDocument/definition":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {{"uri": {file_a_uri:?}, "range": {{"start": {{"line": 0, "character": 7}}, "end": {{"line": 0, "character": 13}}}}}}
+        ]}})
+    elif m == "textDocument/references":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {{"uri": {file_a_uri:?}, "range": {{"start": {{"line": 0, "character": 7}}, "end": {{"line": 0, "character": 13}}}}}},
+            {{"uri": {file_b_uri:?}, "range": {{"start": {{"line": 0, "character": 28}}, "end": {{"line": 0, "character": 34}}}}}},
+            {{"uri": {outside_uri:?}, "range": {{"start": {{"line": 0, "character": 3}}, "end": {{"line": 0, "character": 9}}}}}}
+        ]}})
+    elif m == "textDocument/rename":
+        new_name = msg["params"]["newName"]
+        if new_name == "escape_attack":
+            send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+                "changes": {{
+                    {file_a_uri:?}: [{{"range": {{"start": {{"line": 0, "character": 7}}, "end": {{"line": 0, "character": 13}}}}, "newText": new_name}}],
+                    {outside_uri:?}: [{{"range": {{"start": {{"line": 0, "character": 3}}, "end": {{"line": 0, "character": 9}}}}, "newText": "pwned"}}]
+                }}
+            }}}})
+        else:
+            send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+                "changes": {{
+                    {file_a_uri:?}: [{{"range": {{"start": {{"line": 0, "character": 7}}, "end": {{"line": 0, "character": 13}}}}, "newText": new_name}}],
+                    {file_b_uri:?}: [{{"range": {{"start": {{"line": 0, "character": 28}}, "end": {{"line": 0, "character": 34}}}}, "newText": new_name}}]
+                }}
+            }}}})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let mgr = LazyLspManager::new(
+            &dir,
+            LspConfig {
+                enabled: true,
+                startup_timeout: Duration::from_secs(2),
+                diagnostic_timeout: Duration::from_millis(500),
+                max_diagnostics: 10,
+                server_override: Some(vec![
+                    "python3".into(),
+                    script_path.to_string_lossy().into_owned(),
+                ]),
+            },
+        );
+
+        let syms = mgr.document_symbols(&file_a).unwrap();
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "old_fn");
+        assert_eq!(syms[0].kind, "fn");
+        assert_eq!(syms[0].line, 1);
+        assert_eq!(syms[0].col, 8);
+
+        // References must filter out the outside-workspace URI.
+        let refs = mgr.references(&file_a, 1, 8, true).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().any(|r| r.rel_path == "a.rs" && r.is_definition));
+        assert!(refs
+            .iter()
+            .any(|r| r.rel_path == "b.rs" && !r.is_definition));
+
+        // Escape attack in WorkspaceEdit must fail closed and modify ZERO files.
+        let err = mgr
+            .rename_symbol(&file_a, 1, 8, "escape_attack")
+            .unwrap_err();
+        assert!(err.contains("outside workspace root"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "pub fn old_fn() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "fn secret() {}\n"
+        );
+
+        // Clean rename updates both workspace files atomically.
+        let res = mgr.rename_symbol(&file_a, 1, 8, "new_fn").unwrap();
+        assert_eq!(res.files_modified, vec!["a.rs", "b.rs"]);
+        assert_eq!(res.edits_applied, 2);
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "pub fn new_fn() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_b).unwrap(),
+            "fn caller() -> i32 { crate::new_fn() }\n"
+        );
+    }
+
+    #[test]
+    fn lsp_audit_bounds_recursion_utf16_sanitization_and_snapshot() {
+        // 1. parse_document_symbols caps recursion depth at < 16.
+        let mut node = json!({
+            "name": "leaf",
+            "kind": 12,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+        });
+        for d in (0..25).rev() {
+            node = json!({
+                "name": format!("lvl_{d}"),
+                "kind": 2,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "children": [node]
+            });
+        }
+        let syms = parse_document_symbols(&json!([node]), 256);
+        assert_eq!(syms.len(), 16);
+        assert!(syms.iter().all(|s| s.depth < 16));
+
+        // 2. parse_location_entries caps at MAX_LSP_LOCATION_ENTRIES.
+        let many_locs: Vec<Value> = (0..400)
+            .map(|i| {
+                json!({
+                    "uri": "file:///tmp/a.rs",
+                    "range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 1}}
+                })
+            })
+            .collect();
+        assert_eq!(
+            parse_location_entries(&Value::Array(many_locs)).len(),
+            MAX_LSP_LOCATION_ENTRIES
+        );
+
+        // 3. parse_workspace_edit enforces <= 64 files and <= 1024 edits.
+        let mut too_many_files = serde_json::Map::new();
+        for i in 0..65 {
+            too_many_files.insert(
+                format!("file:///tmp/f{i}.rs"),
+                json!([{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "x"
+                }]),
+            );
+        }
+        let err = parse_workspace_edit(&json!({"changes": too_many_files})).unwrap_err();
+        assert!(err.contains("64 file limit"), "{err}");
+
+        let too_many_edits: Vec<Value> = (0..1025)
+            .map(|_| {
+                json!({
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "newText": "a"
+                })
+            })
+            .collect();
+        let err = parse_workspace_edit(&json!({
+            "changes": { "file:///tmp/f0.rs": too_many_edits }
+        }))
+        .unwrap_err();
+        assert!(err.contains("1024 total edit limit"), "{err}");
+
+        // 4. apply_lsp_text_edits fails closed on out-of-bounds line/col, mid-surrogate UTF-16, and >1 MiB post-edit.
+        assert!(apply_lsp_text_edits("abc\n", &[(5, 0, 5, 1, "x".into())]).is_err());
+        assert!(apply_lsp_text_edits("abc\n", &[(0, 99, 0, 100, "x".into())]).is_err());
+        // '😀' is 2 UTF-16 code units; col 1 is mid-surrogate.
+        assert!(apply_lsp_text_edits("😀x\n", &[(0, 1, 0, 2, "y".into())]).is_err());
+        let big = "a".repeat((MAX_LSP_FILE_BYTES as usize) + 10);
+        assert!(apply_lsp_text_edits("x", &[(0, 0, 0, 1, big)]).is_err());
+
+        // 5. format_lsp_locations sanitizes rel_path.
+        let formatted = format_lsp_locations(
+            "refs",
+            &[LspLocation {
+                rel_path: "src/\x1b[31mevil\n.rs".into(),
+                line: 1,
+                col: 1,
+                is_definition: true,
+                preview: None,
+            }],
+        );
+        assert!(!formatted.contains('\x1b'));
+        assert!(!formatted.contains("evil\n.rs"));
+
+        // 6. atomic_write_preserving_perms rejects concurrent file modification.
+        let dir = crate::test_support::temp_dir("lsp-atomic-snap");
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+        let target = canon_dir.join("t.rs");
+        std::fs::write(&target, "v1\n").unwrap();
+        let snap = TargetFileSnapshot::from_metadata(&std::fs::symlink_metadata(&target).unwrap());
+        std::fs::write(&target, "v2-changed-concurrently\n").unwrap();
+        let err =
+            atomic_write_preserving_perms(&canon_dir, &target, "v3\n", Some(snap)).unwrap_err();
+        assert!(
+            err.to_string().contains("changed concurrently"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "v2-changed-concurrently\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

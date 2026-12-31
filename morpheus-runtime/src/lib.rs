@@ -14,6 +14,7 @@ pub mod adapters;
 pub mod advisor;
 pub mod agents;
 pub mod ask;
+pub mod atlas;
 pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
@@ -38,6 +39,8 @@ pub mod lsp;
 pub mod mark;
 pub mod mcp;
 pub mod memory;
+pub mod memory_deriver;
+pub mod memory_v2;
 pub mod models;
 pub mod plan;
 pub mod plan_run;
@@ -108,6 +111,7 @@ pub use ask::{
     MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS, MAX_PROPOSAL_TITLE_CHARS,
     MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SEARCH_HITS,
 };
+pub use atlas::{AtlasFile, AtlasLang, AtlasSymbol, RepoAtlas, DEFAULT_ATLAS_BUDGET_CHARS};
 pub use barricade::{
     ranked_reviewer_verdict_schema, reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding,
     ReviewerVerdict,
@@ -183,8 +187,9 @@ pub use ledger::{
     SightLedger,
 };
 pub use lsp::{
-    format_lsp_diagnostics, LazyLspManager, LspConfig, LspDiagnostic, LspLanguage,
-    MAX_LSP_FRAME_BYTES, MAX_LSP_MESSAGE_CHARS,
+    format_lsp_diagnostics, format_lsp_locations, format_lsp_symbols, LazyLspManager, LspConfig,
+    LspDiagnostic, LspLanguage, LspLocation, LspRenameResult, LspSymbol, MAX_LSP_FRAME_BYTES,
+    MAX_LSP_MESSAGE_CHARS,
 };
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
@@ -193,7 +198,25 @@ pub use mcp::{
     DEFAULT_MCP_STARTUP_TIMEOUT_MS, LAZY_MCP_TOOL_THRESHOLD, MAX_MCP_TIMEOUT_MS,
     MCP_PROTOCOL_VERSION,
 };
-pub use memory::{now_unix_s, Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
+pub use memory::{
+    now_unix_s, sanitize_origin, single_line, Card, CardDraft, CardSearchHit, MemoryStore,
+    ReceiptHandle,
+};
+pub use memory_deriver::{
+    consolidate_memory, derive_from_session_exchanges, derive_from_turn_messages,
+    extract_coedit_clusters, extract_extinguished_error_fixes, extract_operator_corrections,
+    ConsolidationOptions, ConsolidationReport, Gear1Report,
+};
+pub use memory_v2::{
+    act_r_base_level, check_anchors_staleness, compute_synthesized_authority, i8_cosine_sim,
+    live_file_anchor, normalize_workspace_rel_path, parse_relative_time_cue,
+    resolve_workspace_identity, simhash64, AnchorStaleness, ClaimDraft, ClaimEvent, ClaimScope,
+    CompactReceipt, FileAnchor, HybridQueryOptions, HybridRecallHit, ImportReport,
+    MaterializedClaim, MemoryBundle, MemoryManifest, MigrationReceipt, PeerCard,
+    PromptMemoryBlocks, RecallItemKind, ReplayedClaims, StoreCompatStatus, WorkspaceIdentity,
+    CURRENT_MEMORY_STORE_VERSION, CURRENT_TOKENIZER_VERSION, DEFAULT_EMBEDDING_SPACE_ID,
+    PEER_CARD_MAX_CHARS,
+};
 pub use models::{
     default_model_for_harness, discover_models_for_harness, discover_models_for_harness_in,
     infer_model_tier, resolve_model_tier, DiscoveredModel,

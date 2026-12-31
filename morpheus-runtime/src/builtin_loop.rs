@@ -2292,7 +2292,9 @@ struct LoopState<'a> {
     shaped_system_json_bytes: u64,
     full_system_json_bytes: u64,
     pending_delivery: Vec<String>,
+    pending_claim_delivery: Vec<u64>,
     delivered: bool,
+    read_only: bool,
     executor: ToolExecutor<'a>,
     messages: Arc<Vec<Message>>,
     pending: PendingElision,
@@ -2531,37 +2533,41 @@ impl<'a> LoopState<'a> {
             request.hashlines,
         );
         let mut minimal = collapsed.then(|| minimal_system_prompt(request.role, grant, &workspace));
+        // KV-cache-safe split: render stable peer cards (Operator + Workspace)
+        // into the cacheable system prefix before per-turn skills/goals, and
+        // append dynamic per-turn recall separately at the tail.
+        let mut pending_delivery: Vec<String> = Vec::new();
+        let mut pending_claim_delivery: Vec<u64> = Vec::new();
+        let mut dynamic_recall_block = String::new();
+        if section_granted(grant.prompt_sections, "memory") {
+            if let Ok(blocks) = engine.memory().render_prompt_memory_with_options(
+                engine.workspace(),
+                &request.user_prompt,
+                5,
+                1_400,
+                request.read_only,
+            ) {
+                if !blocks.stable_peer_block.is_empty() {
+                    full_system.push_str("\n\n");
+                    full_system.push_str(&blocks.stable_peer_block);
+                    if let Some(prompt) = &mut minimal {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&blocks.stable_peer_block);
+                    }
+                }
+                if !blocks.dynamic_recall_block.is_empty() {
+                    pending_delivery = blocks.delivered_card_slugs;
+                    pending_claim_delivery = blocks.delivered_claim_ids;
+                    dynamic_recall_block = blocks.dynamic_recall_block;
+                }
+            }
+        }
         for block in &active_skill_blocks {
             full_system.push_str("\n\n");
             full_system.push_str(block.trim_end());
             if let Some(prompt) = &mut minimal {
                 prompt.push_str("\n\n");
                 prompt.push_str(block.trim_end());
-            }
-        }
-        // Verified cards fire on every granted turn, freehand or not. This is
-        // not a mode: recall is automatic, ranked by recency and use, so memory
-        // decays when it stops being useful and rises when it keeps landing.
-        // Rendering is separate from delivery: the note is only committed once
-        // the turn's model call actually returns, so a refusal or a provider
-        // error never spends the first-delivery echo.
-        let mut pending_delivery: Vec<String> = Vec::new();
-        if section_granted(grant.prompt_sections, "memory") {
-            if let Ok((block, slugs)) = engine.memory().render_context_block(
-                engine.workspace(),
-                &request.user_prompt,
-                5,
-                1_400,
-            ) {
-                if !block.is_empty() {
-                    pending_delivery = slugs;
-                    full_system.push_str("\n\n");
-                    full_system.push_str(&block);
-                    if let Some(prompt) = &mut minimal {
-                        prompt.push_str("\n\n");
-                        prompt.push_str(&block);
-                    }
-                }
             }
         }
         let hooks = request
@@ -2578,6 +2584,14 @@ impl<'a> LoopState<'a> {
             if let Some(prompt) = &mut minimal {
                 prompt.push_str("\n\n");
                 prompt.push_str(&directive);
+            }
+        }
+        if !dynamic_recall_block.is_empty() {
+            full_system.push_str("\n\n");
+            full_system.push_str(&dynamic_recall_block);
+            if let Some(prompt) = &mut minimal {
+                prompt.push_str("\n\n");
+                prompt.push_str(&dynamic_recall_block);
             }
         }
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
@@ -2702,7 +2716,9 @@ impl<'a> LoopState<'a> {
             shaped_system_json_bytes,
             full_system_json_bytes,
             pending_delivery,
+            pending_claim_delivery,
             delivered: false,
+            read_only: request.read_only,
             executor,
             messages: Arc::new(messages),
             pending: PendingElision::empty(),
@@ -2733,6 +2749,16 @@ impl<'a> LoopState<'a> {
             advisor_steer: request.advisor.as_ref().map(|a| a.mailbox()),
             advisor: request.advisor,
         })
+    }
+
+    fn commit_pending_memory(&mut self) {
+        if !self.delivered && !self.read_only {
+            self.engine.memory().commit_delivery(&self.pending_delivery);
+            self.engine
+                .memory()
+                .commit_claim_delivery(&self.pending_claim_delivery);
+            self.delivered = true;
+        }
     }
 
     fn append_session_context(&mut self, extra: &str) -> Result<()> {
@@ -3392,13 +3418,7 @@ pub fn run_builtin_loop(
             },
         );
         if let Some(hit) = ttsr_hit {
-            if !state.delivered {
-                state
-                    .engine
-                    .memory()
-                    .commit_delivery(&state.pending_delivery);
-                state.delivered = true;
-            }
+            state.commit_pending_memory();
             drop(plan);
             apply_ttsr_rewind(&mut state, turn, hit, sink);
             ttsr_rewinds_this_turn = ttsr_rewinds_this_turn.saturating_add(1);
@@ -3408,13 +3428,7 @@ pub fn run_builtin_loop(
         let response = match stream_result {
             Ok(response) => response,
             Err(RuntimeError::Cancelled) if !is_cancelled(state.cancel.as_ref()) => {
-                if !state.delivered {
-                    state
-                        .engine
-                        .memory()
-                        .commit_delivery(&state.pending_delivery);
-                    state.delivered = true;
-                }
+                state.commit_pending_memory();
                 drop(plan);
                 let partial_stub = if streamed_partial.trim().is_empty() {
                     "[interrupted by user before visible output]".to_string()
@@ -3465,13 +3479,7 @@ pub fn run_builtin_loop(
             }
             if let Some(hit) = post_hit {
                 if can_ttsr_rewind {
-                    if !state.delivered {
-                        state
-                            .engine
-                            .memory()
-                            .commit_delivery(&state.pending_delivery);
-                        state.delivered = true;
-                    }
+                    state.commit_pending_memory();
                     drop(plan);
                     state
                         .engine
@@ -3498,13 +3506,7 @@ pub fn run_builtin_loop(
                 // NEVER execute on disk. Pure text responses after the per-turn
                 // rewind cap fall through so the turn terminates cleanly.
                 if !response.tool_calls.is_empty() {
-                    if !state.delivered {
-                        state
-                            .engine
-                            .memory()
-                            .commit_delivery(&state.pending_delivery);
-                        state.delivered = true;
-                    }
+                    state.commit_pending_memory();
                     drop(plan);
                     state
                         .engine
@@ -3539,13 +3541,7 @@ pub fn run_builtin_loop(
         // exactly once: later turns of this loop reuse the same block. A
         // commit failure is ignored (the card index is best-effort) so a turn
         // that already ran is never aborted for bookkeeping.
-        if !state.delivered {
-            state
-                .engine
-                .memory()
-                .commit_delivery(&state.pending_delivery);
-            state.delivered = true;
-        }
+        state.commit_pending_memory();
         // The request's Arc references are the only thing keeping the history
         // shared; release them before appending tool results so the next turn
         // can mutate uniquely instead of deep-cloning.
@@ -4386,6 +4382,17 @@ fn finish(
 ) -> Result<BuiltinRunResult> {
     if let Some(advisor) = state.advisor.as_ref() {
         advisor.shutdown();
+    }
+    // Gear-1 zero-LLM deterministic memory derivation (best-effort, < 1 ms).
+    // Strictly skipped in read-only mode or ReadOnlyLegacyFallback.
+    if !state.read_only {
+        let evidence_prefix = format!("turn://{request_id}");
+        let _ = crate::memory_deriver::derive_from_turn_messages(
+            state.engine.memory(),
+            state.engine.workspace(),
+            &state.messages,
+            &evidence_prefix,
+        );
     }
     let turn_prefix = format!("{request_id}/t");
     let ledger_rows = state
@@ -9288,6 +9295,74 @@ model_tier = "frontier"
             "monotonic tier clamping MUST NOT mint allow_freehand = true"
         );
         let _ = crate::trust::untrust_workspace(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_builtin_loop_does_not_mutate_memory_sqlite_or_commit_delivery() {
+        let dir = crate::test_support::temp_dir("builtin-ro-no-mem-mutate");
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        let engine = MorpheusEngine::open(&dir, "host", "main-reviewer").unwrap();
+        engine.memory().migrate_store_to_current().unwrap();
+
+        let ws_id = crate::memory_v2::resolve_workspace_identity(&dir).workspace_id;
+        engine
+            .memory()
+            .assert_claim(crate::memory_v2::ClaimDraft {
+                claim_id: None,
+                authority: morpheus_core::memory::MemoryAuthority::Operator,
+                scope: crate::memory_v2::ClaimScope::Workspace(ws_id),
+                summary: "Read-only loop invariant for main.rs".into(),
+                body: "Must not write sqlite or touch claims during read-only turns.".into(),
+                anchors: Vec::new(),
+                evidence_ref: None,
+                mark_ref: None,
+                mark_state: morpheus_core::MarkState::Pending,
+                operator_direct: true,
+                valid_from_ms: Some(1_000),
+                tags: Vec::new(),
+            })
+            .unwrap();
+
+        // Remove sqlite projection and record initial events.jsonl byte length.
+        let db_path = engine.memory().unified_db_path();
+        let _ = std::fs::remove_file(&db_path);
+        let log_before = std::fs::read_to_string(engine.memory().claims_log_path()).unwrap();
+
+        let role = engine.profile("reviewer").unwrap().clone().read_only();
+        let mut ctx = engine.context_for_role("req_ro", "reviewer").unwrap();
+        ctx.policy = role.policy_axes().unwrap();
+        let mut grant = crate::tools::read_only_grant(
+            engine
+                .grant_for_role(engine.operator_grant(), "reviewer", ctx.tier, 0b001)
+                .unwrap(),
+        );
+        grant.prompt_sections |=
+            crate::profiles::prompt_section_mask(&["memory".to_string()]).unwrap();
+        let req =
+            BuiltinLoopRequest::new(&role, ctx, grant, "Read-only loop invariant for main.rs")
+                .with_read_only(true);
+        let mut state = LoopState::new(&engine, req).unwrap();
+        assert!(
+            !state.pending_claim_delivery.is_empty(),
+            "expected claim to be staged for delivery"
+        );
+        assert!(
+            !db_path.exists(),
+            "read-only LoopState::new must not create memory.sqlite"
+        );
+
+        state.commit_pending_memory();
+        let log_after = std::fs::read_to_string(engine.memory().claims_log_path()).unwrap();
+        assert_eq!(
+            log_before, log_after,
+            "read-only commit_pending_memory must not append Touch events"
+        );
+        assert!(
+            !db_path.exists(),
+            "read-only commit_pending_memory must not create memory.sqlite"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

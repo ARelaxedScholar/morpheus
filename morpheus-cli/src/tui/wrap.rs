@@ -40,23 +40,28 @@ fn is_wrap_whitespace(symbol: &str) -> bool {
     symbol == "\u{200B}" || (symbol.chars().all(char::is_whitespace) && symbol != "\u{00A0}")
 }
 
-/// The visual rows `Paragraph::wrap(Wrap { trim: false })` produces for a line.
+/// The visual rows `Paragraph::wrap(Wrap { trim: false })` produces for a line,
+/// paired with the exact concatenated text those byte ranges index into.
 ///
-/// Returns one entry per painted row (an empty line still owns one row). Gaps
-/// between consecutive rows are the whitespace the wrapper dropped and can be
-/// recovered as `text[rows[i].end..rows[i + 1].start]`.
-pub(super) fn visual_rows(line: &Line<'_>, width: u16) -> Vec<VisualRow> {
+/// Matches Ratatui's `Span::styled_graphemes` by filtering embedded `"\n"`
+/// graphemes so byte offsets in every [`VisualRow`] are guaranteed to be valid
+/// char boundaries inside the returned `String` even if a producer ever embeds
+/// newlines inside a `Span` (where `Line::to_string()` would otherwise strip
+/// them via `str::lines()` and shift every byte offset).
+pub(super) fn visual_rows_with_text(line: &Line<'_>, width: u16) -> (String, Vec<VisualRow>) {
     if width == 0 {
-        return Vec::new();
+        return (String::new(), Vec::new());
     }
     let max = u32::from(width);
+    let mut text = String::with_capacity(line.spans.iter().map(|s| s.content.len()).sum());
     let mut symbols: Vec<(&str, u32, bool)> = Vec::new();
     let mut offsets: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     for span in &line.spans {
-        for symbol in span.content.graphemes(true) {
+        for symbol in span.content.graphemes(true).filter(|g| *g != "\n") {
             let start = cursor;
             cursor += symbol.len();
+            text.push_str(symbol);
             symbols.push((
                 symbol,
                 u32::from(symbol_width(symbol)),
@@ -154,7 +159,16 @@ pub(super) fn visual_rows(line: &Line<'_>, width: u16) -> Vec<VisualRow> {
             }
         }
     }
-    out
+    (text, out)
+}
+
+/// The visual rows `Paragraph::wrap(Wrap { trim: false })` produces for a line.
+///
+/// Returns one entry per painted row (an empty line still owns one row). Gaps
+/// between consecutive rows are the whitespace the wrapper dropped and can be
+/// recovered from the text returned by [`visual_rows_with_text`].
+pub(super) fn visual_rows(line: &Line<'_>, width: u16) -> Vec<VisualRow> {
+    visual_rows_with_text(line, width).1
 }
 
 /// Row count matching `Paragraph::wrap(Wrap { trim: false }).line_count(width)`.
@@ -314,6 +328,41 @@ mod tests {
                 rebuilt.push_str(&text[row.start..row.end]);
             }
             assert_eq!(rebuilt, text, "width {width}");
+        }
+    }
+
+    #[test]
+    fn embedded_newlines_match_ratatui_and_stay_in_bounds() {
+        let samples = [
+            Line::from("aaaa\nbbbb"),
+            Line::from("foo\nbar\nbaz\nqux"),
+            Line::from("foo\r\nbar\r\nbaz"),
+            Line::from(vec![
+                Span::raw("▎   "),
+                Span::raw("goal  "),
+                Span::raw("Audit files.\n\n1. Check status:\n- verify clean"),
+            ]),
+        ];
+        for line in &samples {
+            for width in [1u16, 3, 5, 8, 16, 40, 80] {
+                let (text, rows) = visual_rows_with_text(line, width);
+                let expected = Paragraph::new(vec![line.clone()])
+                    .wrap(Wrap { trim: false })
+                    .line_count(width);
+                assert_eq!(
+                    rows.len(),
+                    expected,
+                    "row count mismatch for {line:?} at width {width}"
+                );
+                let mut prev_end = 0usize;
+                for row in &rows {
+                    assert!(row.start <= row.end && row.end <= text.len());
+                    assert!(prev_end <= row.start);
+                    assert!(text.get(row.start..row.end).is_some());
+                    assert!(text.get(prev_end..row.start).is_some());
+                    prev_end = row.end;
+                }
+            }
         }
     }
 }

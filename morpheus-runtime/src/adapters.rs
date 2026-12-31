@@ -3225,7 +3225,8 @@ impl<'a> NativeCli<'a> {
                             }
                             crate::acp::AcpEvent::Thought(_)
                             | crate::acp::AcpEvent::Commands(_)
-                            | crate::acp::AcpEvent::Usage(_) => {}
+                            | crate::acp::AcpEvent::Usage(_)
+                            | crate::acp::AcpEvent::ResetStream => {}
                         };
                         let mut auto_denied = false;
                         let mut text = session.prompt_events_with_images_answering(

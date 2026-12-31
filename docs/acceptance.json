@@ -293,6 +293,27 @@
         "morpheus-runtime/src/sim.rs::four_condition_cross_dataset_cross_model_and_ten_pair_crsi_ablation"
       ],
       "limitations": "Pure split-firewall, prediction-partition, cross-product scoring, lossless root-cause merging, and Equation (3) transitions are Verus-verified in morpheus-core/src/sim.rs; HTTP/CLI/PTY and 4-condition ablations run against deterministic local fixtures rather than live vendor endpoints."
+    },
+    {
+      "id": "CAP-20",
+      "name": "Memory v2: Verus epistemic kernel, bi-temporal claims, Gear-1/Gear-2 consolidation, and memory:// virtual URIs",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/memory_cli.rs::cli_memory_lifecycle_status_migrate_query_consolidate_compact_export_import",
+        "tests/memory_cli.rs::memory_virtual_uris_read_search_and_honors_read_only_mode"
+      ],
+      "runtime_tests": [
+        "morpheus-runtime/tests/memory_eval.rs::eval_1_information_extraction",
+        "morpheus-runtime/tests/memory_eval.rs::eval_2_multi_session_reasoning",
+        "morpheus-runtime/tests/memory_eval.rs::eval_3_temporal_reasoning",
+        "morpheus-runtime/tests/memory_eval.rs::eval_4_knowledge_updates",
+        "morpheus-runtime/tests/memory_eval.rs::eval_5_abstention_silence_beats_noise",
+        "morpheus-runtime/tests/memory_eval.rs::eval_6_git_causal_staleness_downrank_and_badge",
+        "morpheus-runtime/tests/memory_eval.rs::eval_7_cross_harness_transfer_and_worktree_continuity",
+        "morpheus-runtime/tests/memory_eval.rs::eval_8_hallucination_poisoning_and_authority_non_escalation"
+      ],
+      "limitations": "Epistemic authority lattice, admission gates, synthesis authority ceiling, bi-temporal supersession/contestation, and store version compatibility are Verus-verified in morpheus-core/src/memory.rs; Gear-2 LLM consolidation is exercised against scripted local providers rather than live vendor endpoints."
     }
   ]
 }

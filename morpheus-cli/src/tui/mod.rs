@@ -9,6 +9,7 @@ mod ask_ui;
 mod clipboard;
 mod emblem;
 mod failover_ui;
+mod focus_bar;
 mod gitview;
 mod herdr;
 mod layout;
@@ -37,6 +38,11 @@ use self::ask_ui::{
 use self::clipboard::*;
 use self::emblem::*;
 use self::failover_ui::{draw_failover_banner, FailoverBanner, FailoverBannerAction};
+use self::focus_bar::{
+    derive_live_activity, derive_terminal_title, distill_session_topic, draw_session_focus_bar,
+    format_terminal_title_sequence, herdr_focus_message, resolve_workspace_display_name,
+    should_show_focus_bar,
+};
 use self::gitview::{
     draw_gitview_modal, format_annotations_prompt, resolve_editor_command,
     sanitize_annotation_text, validate_annotation_path_in_repo, DiffAnnotation, GitViewAction,
@@ -1468,6 +1474,7 @@ struct PlanCompletion {
 enum WorkerMsg {
     BuiltinEvent(BuiltinEvent),
     Status(String),
+    ResetStream,
     TextChunk(String),
     ThoughtChunk(String),
     ToolStart {
@@ -1712,6 +1719,7 @@ impl EventSink for ChannelSink {
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
+static TERMINAL_TITLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_PANIC_HOOK: Once = Once::new();
 #[cfg(unix)]
 static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -1852,8 +1860,21 @@ fn flush_transcript_writes() {
     }
 }
 
+fn take_terminal_title_reset_sequence(in_tmux: bool) -> Option<String> {
+    if TERMINAL_TITLE_ACTIVE.swap(false, Ordering::SeqCst) {
+        Some(format_terminal_title_sequence("", in_tmux))
+    } else {
+        None
+    }
+}
+
 fn restore_terminal_state(enhanced_keys: bool) {
     let mut stdout = io::stdout();
+    if let Some(seq) =
+        take_terminal_title_reset_sequence(std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()))
+    {
+        let _ = stdout.write_all(seq.as_bytes());
+    }
     if enhanced_keys {
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     }
@@ -1949,6 +1970,7 @@ impl TerminalGuard {
         // initialization failure (or early panic/signal) still tears down raw
         // mode, alt screen, mouse capture, and bracketed paste cleanly in Drop.
         TERMINAL_ENHANCED_KEYS.store(false, Ordering::SeqCst);
+        TERMINAL_TITLE_ACTIVE.store(false, Ordering::SeqCst);
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut guard = Self {
             enhanced_keys: false,
@@ -2072,6 +2094,14 @@ struct ModelCatalog {
 }
 
 impl ModelCatalog {
+    fn idle_offline(workspace: &Path) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(Some((Vec::new(), Vec::new())))),
+            workspace: workspace.to_path_buf(),
+            version: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
     fn start(workspace: &Path, priority_harness: &str) -> Self {
         let cache = Arc::new(Mutex::new(None));
         let version = Arc::new(AtomicU64::new(0));
@@ -2266,6 +2296,9 @@ impl ModelCatalog {
     }
 
     fn refresh(&self) {
+        if cfg!(test) {
+            return;
+        }
         let bg = Arc::clone(&self.cache);
         let version = Arc::clone(&self.version);
         let workspace = self.workspace.clone();
@@ -4693,10 +4726,49 @@ struct TuiPrefs {
 }
 
 enum PersistTask {
-    SavePrefs(PathBuf, String),
+    SavePrefs {
+        path: PathBuf,
+        prefs: Box<TuiPrefs>,
+        write_permission: bool,
+    },
     AppendHistory(PathBuf, String),
     /// Wait until every earlier task has been applied (used on exit).
     Flush(Sender<()>),
+}
+
+fn persist_prefs_to_path(
+    path: &std::path::Path,
+    mut prefs: TuiPrefs,
+    write_permission: bool,
+    pid: u32,
+) {
+    if !write_permission {
+        let on_disk_permission = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TuiPrefs>(&raw).ok())
+            .and_then(|existing| existing.permission);
+        if let Some(current) = prefs
+            .permission
+            .as_deref()
+            .and_then(PermissionPosture::parse)
+        {
+            prefs.permission = resolve_persisted_permission(current, false, on_disk_permission);
+        } else {
+            prefs.permission = on_disk_permission
+                .filter(|s| !s.trim().is_empty())
+                .or(prefs.permission);
+        }
+    }
+    let Ok(json) = serde_json::to_string_pretty(&prefs) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{pid}"));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 fn persist_sender() -> &'static Sender<PersistTask> {
@@ -4707,14 +4779,12 @@ fn persist_sender() -> &'static Sender<PersistTask> {
             let pid = std::process::id();
             while let Ok(task) = rx.recv() {
                 match task {
-                    PersistTask::SavePrefs(path, json) => {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let tmp = path.with_extension(format!("json.tmp.{pid}"));
-                        if std::fs::write(&tmp, json).is_ok() {
-                            let _ = std::fs::rename(&tmp, &path);
-                        }
+                    PersistTask::SavePrefs {
+                        path,
+                        prefs,
+                        write_permission,
+                    } => {
+                        persist_prefs_to_path(&path, *prefs, write_permission, pid);
                     }
                     PersistTask::AppendHistory(path, entry) => {
                         append_prompt_history_to(&path, &entry);
@@ -4791,12 +4861,35 @@ impl TuiPrefs {
         }
     }
 
-    fn save(&self) {
+    fn save_with_permission(self, write_permission: bool) {
         if let Some(path) = Self::path() {
-            if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = persist_sender().send(PersistTask::SavePrefs(path, json));
-            }
+            let _ = persist_sender().send(PersistTask::SavePrefs {
+                path,
+                prefs: Box::new(self),
+                write_permission,
+            });
         }
+    }
+}
+
+/// Resolve the `permission` field to persist in `TuiPrefs`.
+///
+/// When `write_permission` is `false` (routine save rather than an explicit
+/// posture change), preserve the current on-disk value so routine saves in
+/// another pane cannot overwrite a concurrent `/yolo` or `/permission` change.
+/// Falls back to the pane's current posture only when no value is present on
+/// disk.
+fn resolve_persisted_permission(
+    current: PermissionPosture,
+    write_permission: bool,
+    on_disk_permission: Option<String>,
+) -> Option<String> {
+    if write_permission {
+        Some(current.label().to_string())
+    } else {
+        on_disk_permission
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(current.label().to_string()))
     }
 }
 
@@ -5393,6 +5486,7 @@ struct UiHitMap {
     top_bar_auth_pill: Option<Rect>,
     top_bar_git_pill: Option<Rect>,
     top_bar_inbox_pill: Option<Rect>,
+    session_focus_bar: Option<Rect>,
 }
 
 const MAX_PROMPT_HISTORY: usize = 500;
@@ -5402,6 +5496,9 @@ fn prompt_history_path() -> Option<PathBuf> {
 }
 
 fn load_prompt_history() -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
     let Some(path) = prompt_history_path() else {
         return Vec::new();
     };
@@ -5433,6 +5530,9 @@ fn load_prompt_history_from(path: &std::path::Path) -> Vec<String> {
 }
 
 fn append_prompt_history(entry: &str) {
+    if cfg!(test) {
+        return;
+    }
     if entry.trim().is_empty() {
         return;
     }
@@ -5484,6 +5584,7 @@ struct PlanInflight {
 
 struct TuiState {
     dir: PathBuf,
+    workspace_display_name: String,
     state_dir: PathBuf,
     memory_profile: String,
     dir_profiles: HashMap<String, String>,
@@ -5518,6 +5619,7 @@ struct TuiState {
     mouse_capture: bool,
     mouse_capture_explicit: bool,
     permission: PermissionPosture,
+    permission_explicit: bool,
     failover_used_for_turn: bool,
     /// Inline 1-keystroke 429 / quota-wall failover banner (`None` when dismissed).
     failover_banner: Option<FailoverBanner>,
@@ -5533,6 +5635,16 @@ struct TuiState {
     lsp_enabled: bool,
     /// Shared session-scoped lazy LSP manager (torn down on `/lsp off`, `/new`, or TUI exit).
     lsp_manager: Option<Arc<morpheus_runtime::LazyLspManager>>,
+    /// Opt-in post-edit verification command (`/autocheck [on|off|<cmd>]`; `None` by default).
+    autocheck_cmd: Option<String>,
+    /// Consecutive auto-fix retries dispatched by `/autocheck` for the current user prompt.
+    autocheck_retries: u8,
+    /// Background post-edit check job (zero threads when `autocheck_cmd` is `None`).
+    autocheck_job: Option<AutoCheckJob>,
+    /// True when the currently dispatched prompt originated from `/autocheck` retry.
+    autocheck_in_flight_retry: bool,
+    /// Pre-turn git dirty snapshot (captured only when `autocheck_cmd.is_some()`).
+    autocheck_pre_turn_dirty: Option<String>,
     /// Line-pinned diff review annotations shared between `/annotate` and `/gitview`.
     diff_annotations: Vec<DiffAnnotation>,
     /// One-shot read-only enforcement for `/review` turns.
@@ -5858,7 +5970,11 @@ impl TuiState {
         provider: Option<String>,
         base_url: Option<String>,
     ) -> Result<Self, CliError> {
-        let prefs = TuiPrefs::load();
+        let prefs = if cfg!(test) {
+            TuiPrefs::default()
+        } else {
+            TuiPrefs::load()
+        };
 
         let requested_theme = app.tui_theme_name.as_deref().or(prefs.theme.as_deref());
         let palette = TuiPalette::resolve(&app.dir, requested_theme)
@@ -6102,7 +6218,11 @@ impl TuiState {
         } else {
             SessionIndex::start(&state_dir, &host)
         };
-        let model_catalog = ModelCatalog::start(&app.dir, spec.name);
+        let model_catalog = if cfg!(test) {
+            ModelCatalog::idle_offline(&app.dir)
+        } else {
+            ModelCatalog::start(&app.dir, spec.name)
+        };
         let cached_profiles = engine.profiles().to_vec();
         let profile_freehand = profile
             .policy_axes()
@@ -6139,6 +6259,7 @@ impl TuiState {
         let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
+            workspace_display_name: resolve_workspace_display_name(&app.dir),
             state_dir,
             memory_profile,
             dir_profiles,
@@ -6170,6 +6291,7 @@ impl TuiState {
             mouse_capture,
             mouse_capture_explicit,
             permission,
+            permission_explicit: app.permission.is_some(),
             failover_used_for_turn: false,
             failover_banner: None,
             failover_tried: Vec::new(),
@@ -6178,6 +6300,11 @@ impl TuiState {
             advisor_enabled: false,
             lsp_enabled: app.lsp && morpheus_runtime::is_workspace_trusted(&app.dir),
             lsp_manager: None,
+            autocheck_cmd: None,
+            autocheck_retries: 0,
+            autocheck_job: None,
+            autocheck_in_flight_retry: false,
+            autocheck_pre_turn_dirty: None,
             diff_annotations: Vec::new(),
             pending_review_read_only: false,
             active_turn_is_review: false,
@@ -6347,11 +6474,13 @@ impl TuiState {
             should_quit: false,
             should_suspend: false,
         };
-        state.auth_hub.probe_one(
-            &state.harness.clone(),
-            state.provider.clone(),
-            state.dir.clone(),
-        );
+        if !cfg!(test) {
+            state.auth_hub.probe_one(
+                &state.harness.clone(),
+                state.provider.clone(),
+                state.dir.clone(),
+            );
+        }
         if let Some(error) = team_load_error {
             state.push_system(
                 "orchestrator team",
@@ -6437,6 +6566,7 @@ impl TuiState {
                 // Only a harness change invalidates the native session; a
                 // model-only change resumes it with the new model.
                 if harness_changed {
+                    self.clear_delegation_state();
                     self.reset_cli_session();
                 }
                 self.refresh_harness_commands();
@@ -6551,6 +6681,7 @@ impl TuiState {
         } else {
             self.apply_profile_default(next);
         }
+        self.clear_delegation_state();
         self.save_prefs();
         self.refresh_harness_tax();
         if self.show_inspector {
@@ -7053,6 +7184,7 @@ impl TuiState {
         self.rendered_entries.clear();
         self.rendered_entry_heights.clear();
         self.resumed_meta = None;
+        self.tab_triage = TabTriageMeta::default();
         self.history_view = HistoryViewMode::Full;
         self.scroll = 0;
         self.last_max_scroll = 0;
@@ -7082,6 +7214,7 @@ impl TuiState {
         self.queued_prompts.clear();
         self.pending_compact = None;
         self.hashlines = false;
+        self.clear_delegation_state();
         self.diff_annotations.clear();
         if let Some(gv) = self.gitview_modal.as_mut() {
             gv.annotations.clear();
@@ -7127,6 +7260,24 @@ impl TuiState {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
+    /// Clear active external-orchestrator incremental delegation state and plan mode.
+    fn clear_delegation_state(&mut self) {
+        self.decisions = Default::default();
+        self.plan_mode = PlanMode::Off;
+        self.plan_run_id = None;
+    }
+
+    /// True when the TUI is actively inside an external-orchestrator
+    /// incremental delegation cycle (never true during `/review`, non-orchestrator
+    /// roles, built-in harness, or when `plan_mode == PlanMode::Off`).
+    fn is_incremental_delegation_active(&self) -> bool {
+        !self.active_turn_is_review
+            && self.role == "orchestrator"
+            && !is_builtin_harness(&self.harness)
+            && self.plan_mode != PlanMode::Off
+            && self.decisions.active
+    }
+
     fn reset_live_stream(&mut self) {
         self.live_text.clear();
         self.live_text_version = self.live_text_version.wrapping_add(1);
@@ -7148,6 +7299,8 @@ impl TuiState {
     /// warm session lock), kills any active shell child, preserves partial
     /// streamed text/tools, and clears the busy state immediately.
     fn cancel_active_turn(&mut self, preserve_partial: bool, reason: &str) {
+        self.cancel_autocheck_job();
+        self.autocheck_pre_turn_dirty = None;
         diagnostics::record(
             DiagnosticEventKind::WorkerFinish,
             Some("tui"),
@@ -7271,7 +7424,7 @@ impl TuiState {
         self.active_turn_is_review = false;
         self.busy_since = None;
         self.live_status = None;
-        self.plan_mode = PlanMode::Off;
+        self.clear_delegation_state();
         self.plan_cancel_requested = false;
         self.reset_live_stream();
         // The loop is being torn down: steers it never reached go back on the
@@ -7746,6 +7899,10 @@ impl TuiState {
     }
 
     fn save_prefs(&self) {
+        self.save_prefs_with_permission(false);
+    }
+
+    fn save_prefs_with_permission(&self, write_permission: bool) {
         if cfg!(test) {
             return;
         }
@@ -7788,7 +7945,7 @@ impl TuiState {
             onboarding_seen: self.onboarding_seen,
             thinking: self.thinking_level.clone(),
         };
-        prefs.save();
+        prefs.save_with_permission(write_permission);
     }
 
     /// Snapshot the composer into the per-tab map before the tab changes.
@@ -8409,6 +8566,7 @@ impl TuiState {
 
         // 1. Active tab
         let active_status = if self.approval_modal.is_some()
+            || self.ask_user_modal.is_some()
             || self.pending_plan.is_some()
             || self.failover_banner.is_some()
         {
@@ -8421,6 +8579,8 @@ impl TuiState {
 
         let active_detail = if self.approval_modal.is_some() {
             "Approval card waiting on your decision".to_string()
+        } else if self.ask_user_modal.is_some() {
+            "Waiting for your answer".to_string()
         } else if self.pending_plan.is_some() {
             "Orchestrator plan ready for review".to_string()
         } else if let Some(banner) = &self.failover_banner {
@@ -8429,8 +8589,9 @@ impl TuiState {
                 banner.selected().harness
             )
         } else if self.is_busy() {
-            self.live_status
-                .clone()
+            derive_live_activity(self)
+                .semantic
+                .or_else(|| self.live_status.clone())
                 .unwrap_or_else(|| format!("streaming on {} ({})", self.harness, self.model))
         } else if !self.tab_triage.preview.is_empty() {
             self.tab_triage.preview.clone()
@@ -8443,10 +8604,15 @@ impl TuiState {
             format!("{} · {} · {branch_note}", self.harness, self.model)
         };
 
+        let active_title = match distill_session_topic(self) {
+            Some(topic) if !topic.is_empty() => format!("{topic} ({})", self.role),
+            _ => format!("{} ({})", self.tab, self.role),
+        };
+
         items.push(InboxItem {
             status: active_status,
             kind_badge: "CURRENT",
-            title: format!("{} ({})", self.tab, self.role),
+            title: active_title,
             detail: active_detail,
             unread: self.tab_triage.unread,
             target: InboxTarget::FocusActiveTab,
@@ -8857,14 +9023,24 @@ impl TuiState {
         true
     }
 
+    /// Permission posture to report to Herdr for `resume_argv`.
+    /// Returns `None` when untouched from startup defaults so Herdr omits
+    /// `--permission`, and `Some(self.permission)` once set at startup or
+    /// toggled at runtime via `/yolo` or `/permission`.
+    fn herdr_permission(&self) -> Option<PermissionPosture> {
+        self.permission_explicit.then_some(self.permission)
+    }
+
     /// Apply a posture change, persist it, and respawn the warm ACP session so
     /// its permission flags match the new posture on the next turn.
     fn set_permission(&mut self, next: PermissionPosture) {
+        self.permission_explicit = true;
         if self.permission == next {
+            self.save_prefs_with_permission(true);
             return;
         }
         self.permission = next;
-        self.save_prefs();
+        self.save_prefs_with_permission(true);
         let harness = self.harness.clone();
         self.ensure_handoff_before_respawn(&harness, &harness);
         self.reset_warm_acp();
@@ -10727,9 +10903,9 @@ impl TuiState {
         let mut plan_blocked: Option<String> = None;
         let mut auto_open_agents = false;
 
-        if let Some(rx) = &self.worker_rx {
-            loop {
-                match rx.try_recv() {
+        if self.worker_rx.is_some() {
+            while let Some(recv) = self.worker_rx.as_ref().map(|rx| rx.try_recv()) {
+                match recv {
                     Ok(WorkerMsg::BuiltinEvent(ev)) => {
                         changed = true;
                         match ev {
@@ -10866,16 +11042,7 @@ impl TuiState {
                                 pattern,
                                 ..
                             } => {
-                                self.live_text.clear();
-                                self.live_text_version = self.live_text_version.wrapping_add(1);
-                                self.live_thought.clear();
-                                self.live_thought_version =
-                                    self.live_thought_version.wrapping_add(1);
-                                self.cached_thought_key = (self.live_thought_version, 0);
-                                self.cached_thought_tail.clear();
-                                self.live_thought_chars = 0;
-                                self.live_stream_chars = 0;
-                                self.live_phase_thought = false;
+                                self.reset_live_stream();
                                 self.live_status =
                                     Some(format!("turn {turn} · TTSR rewound ({rule_path})"));
                                 self.role_toast =
@@ -10884,9 +11051,20 @@ impl TuiState {
                         }
                     }
                     Ok(WorkerMsg::Status(status)) => {
-                        self.live_status = Some(status.clone());
+                        let decorated = decorate_incremental_status(
+                            self.is_incremental_delegation_active(),
+                            self.decisions.count(),
+                            status.clone(),
+                        );
+                        self.live_status = Some(decorated);
                         self.live_last_event_at = Some(Instant::now());
                         diagnostics::record(DiagnosticEventKind::Phase, Some("tui"), status);
+                        changed = true;
+                    }
+                    Ok(WorkerMsg::ResetStream) => {
+                        self.reset_live_stream();
+                        self.turn_thought.clear();
+                        self.live_tools.clear();
                         changed = true;
                     }
                     Ok(WorkerMsg::TextChunk(chunk)) => {
@@ -10899,7 +11077,11 @@ impl TuiState {
                         self.live_text_version = self.live_text_version.wrapping_add(1);
                         self.live_phase_thought = false;
                         self.live_last_event_at = Some(Instant::now());
-                        self.live_status = Some("streaming".into());
+                        self.live_status = Some(decorate_incremental_status(
+                            self.is_incremental_delegation_active(),
+                            self.decisions.count(),
+                            "streaming".into(),
+                        ));
                         changed = true;
                     }
                     Ok(WorkerMsg::ThoughtChunk(chunk)) => {
@@ -10916,10 +11098,21 @@ impl TuiState {
                             &mut self.turn_thought,
                             &mut self.live_status,
                         );
+                        if let Some(status) = self.live_status.take() {
+                            self.live_status = Some(decorate_incremental_status(
+                                self.is_incremental_delegation_active(),
+                                self.decisions.count(),
+                                status,
+                            ));
+                        }
                         changed = true;
                     }
                     Ok(WorkerMsg::ToolStart { tool, summary }) => {
-                        self.live_status = Some(format!("running {tool}"));
+                        self.live_status = Some(decorate_incremental_status(
+                            self.is_incremental_delegation_active(),
+                            self.decisions.count(),
+                            format!("running {tool}"),
+                        ));
                         self.live_phase_thought = false;
                         self.live_last_event_at = Some(Instant::now());
                         diagnostics::record(
@@ -11115,7 +11308,7 @@ impl TuiState {
             if cancelled {
                 // The operator stopped the plan: never synthesize a result as
                 // if it had finished, and let a queued prompt run next.
-                self.plan_mode = PlanMode::Off;
+                self.clear_delegation_state();
                 self.push_system(
                     "plan cancelled",
                     "the plan was stopped before it finished",
@@ -11134,7 +11327,7 @@ impl TuiState {
                     PlanMode::Synthesizing
                 };
                 let mut summary = plan_completion_summary(&plan, &outcome);
-                if let Some(run_id) = self.plan_run_id.as_deref() {
+                if let Some(run_id) = self.plan_run_id.take() {
                     summary.push_str(&format!("\nrun {run_id} · durable journal written"));
                 }
                 self.push_system("plan executed", summary, plan_outcome_tone(&outcome).into());
@@ -11143,7 +11336,11 @@ impl TuiState {
                 }
                 self.requeue_steers();
                 if incremental {
+                    let done_count = self.decisions.count();
                     self.dispatch_internal_prompt(prompt);
+                    self.live_status = Some(format!(
+                        "action #{done_count} done · supervisor deciding… · Ctrl+C stop · Alt+A monitor/steer"
+                    ));
                 } else {
                     self.dispatch_prompt_with_images(
                         "/plan results".to_string(),
@@ -11165,7 +11362,7 @@ impl TuiState {
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.restore_pending_handoff();
-            self.plan_mode = PlanMode::Off;
+            self.clear_delegation_state();
             self.agents_pane.finish_blocked(&reason);
             self.agents_pane.close_if_auto_opened();
             self.agent_steers
@@ -11225,6 +11422,7 @@ impl TuiState {
             }
             let turn_was_review = self.active_turn_is_review;
             let mut failovered = false;
+            let mut autocheck_candidate = false;
             match result {
                 WorkerResult::Assistant {
                     acp_session_id,
@@ -11249,6 +11447,44 @@ impl TuiState {
                     } else {
                         tools
                     };
+                    let pre_dirty = self.autocheck_pre_turn_dirty.take();
+                    if !footer_failed
+                        && !turn_was_review
+                        && !check_harness.starts_with("$ ")
+                        && self.autocheck_cmd.is_some()
+                        && self.autocheck_allowed_for_current_mode()
+                    {
+                        let mutated_by_tools = final_tools.iter().any(|t| {
+                            !t.is_error
+                                && matches!(
+                                    t.tool.to_ascii_lowercase().as_str(),
+                                    "write"
+                                        | "edit"
+                                        | "bash"
+                                        | "patch"
+                                        | "apply_patch"
+                                        | "write_file"
+                                        | "edit_file"
+                                        | "replace_file_content"
+                                        | "multi_replace_file_content"
+                                        | "run_command"
+                                )
+                        });
+                        let mutated_by_git = if !mutated_by_tools
+                            && final_tools.is_empty()
+                            && !is_builtin_harness(&check_harness)
+                        {
+                            match (pre_dirty, capture_git_dirty_snapshot(&self.dir)) {
+                                (Some(before), Some(after)) => before != after,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if mutated_by_tools || mutated_by_git {
+                            autocheck_candidate = true;
+                        }
+                    }
                     let transcript_tools: Vec<ReplayToolCall> = final_tools
                         .iter()
                         .map(|t| ReplayToolCall {
@@ -11370,7 +11606,7 @@ impl TuiState {
                     {
                         // The final-answer turn itself failed: report that
                         // plainly instead of accepting a broken reply.
-                        self.plan_mode = PlanMode::Off;
+                        self.clear_delegation_state();
                         self.push_system(
                             "delegation skipped",
                             PLAN_DEGRADED_FAILED_NOTE,
@@ -11392,7 +11628,7 @@ impl TuiState {
                             ) {
                                 OrchestratorAction::Execute(plan) => {
                                     if self.decisions.active && !decision::is_action(&check_text) {
-                                        self.plan_mode = PlanMode::Off;
+                                        self.clear_delegation_state();
                                         self.push_system(
                                             "delegation stopped",
                                             "expected one action, received a graph",
@@ -11446,7 +11682,11 @@ impl TuiState {
                                 // The synthesis turn never accepts a second plan.
                                 OrchestratorAction::SynthesizeOnly => {
                                     if decision::is_action(&check_text) {
-                                        self.push_system("delegation stopped","worker blocked or action limit reached · additional action ignored", SystemTone::Warning);
+                                        self.push_system(
+                                            "delegation stopped",
+                                            "delegation stopped · additional action ignored",
+                                            SystemTone::Warning,
+                                        );
                                     }
                                     self.decisions = Default::default();
                                     self.plan_mode = PlanMode::Off;
@@ -11456,7 +11696,7 @@ impl TuiState {
                             // A failover already re-dispatched this turn; the retry
                             // still owes the plan protocol an answer.
                             PlanReplyGate::KeepPlanMode => {}
-                            PlanReplyGate::ClearPlanMode => self.plan_mode = PlanMode::Off,
+                            PlanReplyGate::ClearPlanMode => self.clear_delegation_state(),
                             PlanReplyGate::Ignore => {}
                         }
                     }
@@ -11464,7 +11704,7 @@ impl TuiState {
                 WorkerResult::AcpResume(result) => self.finish_acp_resume(result),
                 WorkerResult::DryRun { title, body } => {
                     if !turn_was_review {
-                        self.plan_mode = PlanMode::Off;
+                        self.clear_delegation_state();
                         self.restore_pending_handoff();
                     }
                     self.push_system(title, body, SystemTone::Warning);
@@ -11482,7 +11722,7 @@ impl TuiState {
                     let was_final_answer =
                         !turn_was_review && self.plan_mode == PlanMode::FinalAnswer;
                     if !turn_was_review {
-                        self.plan_mode = PlanMode::Off;
+                        self.clear_delegation_state();
                         self.restore_pending_handoff();
                     }
                     self.push_entry(EntryKind::Refusal {
@@ -11504,7 +11744,7 @@ impl TuiState {
                     let was_final_answer =
                         !turn_was_review && self.plan_mode == PlanMode::FinalAnswer;
                     if !turn_was_review {
-                        self.plan_mode = PlanMode::Off;
+                        self.clear_delegation_state();
                         self.restore_pending_handoff();
                         // If a warm ACP or Codex child died during the turn, the
                         // worker dropped the warm slot; arm a fresh handoff so the
@@ -11550,6 +11790,9 @@ impl TuiState {
                 && self.pending_plan.is_none()
                 && self.failover_banner.is_none()
             {
+                if autocheck_candidate && self.queued_prompts.is_empty() {
+                    self.maybe_trigger_autocheck();
+                }
                 self.drain_post_turn_queue();
             }
         } else if disconnected {
@@ -11561,10 +11804,11 @@ impl TuiState {
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.worker_rx = None;
+            self.autocheck_pre_turn_dirty = None;
             let turn_was_review = std::mem::take(&mut self.active_turn_is_review);
             self.busy_since = None;
             self.live_status = None;
-            self.plan_mode = PlanMode::Off;
+            self.clear_delegation_state();
             self.approval_modal = None;
             self.ask_user_modal = None;
             self.agents_pane.close_if_auto_opened();
@@ -11579,6 +11823,127 @@ impl TuiState {
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
         changed
+    }
+
+    fn autocheck_allowed_for_current_mode(&self) -> bool {
+        !self.dry_run
+            && self.permission != PermissionPosture::Reject
+            && self.role != "reviewer"
+            && !(self.role == "orchestrator" && !is_builtin_harness(&self.harness))
+    }
+
+    fn cancel_autocheck_job(&mut self) {
+        if let Some(job) = self.autocheck_job.take() {
+            job.cancel();
+        }
+        if self
+            .role_toast
+            .as_deref()
+            .is_some_and(|t| t.starts_with("autocheck ·"))
+        {
+            self.role_toast = None;
+            self.toast_seen = None;
+        }
+    }
+
+    fn maybe_trigger_autocheck(&mut self) {
+        let Some(cmd) = self.autocheck_cmd.clone() else {
+            return;
+        };
+        if self.autocheck_job.is_some()
+            || !self.autocheck_allowed_for_current_mode()
+            || !morpheus_runtime::is_workspace_trusted(&self.dir)
+        {
+            return;
+        }
+        self.autocheck_job = Some(spawn_autocheck_worker(self.dir.clone(), cmd.clone()));
+        self.role_toast = Some(format!("autocheck · running `{cmd}`..."));
+        self.toast_seen = None;
+    }
+
+    fn poll_autocheck(&mut self) -> bool {
+        let outcome = match self.autocheck_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(o) => Some(o),
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cancel_autocheck_job();
+                    return false;
+                }
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.autocheck_job = None;
+        if self
+            .role_toast
+            .as_deref()
+            .is_some_and(|t| t.starts_with("autocheck ·"))
+        {
+            self.role_toast = None;
+            self.toast_seen = None;
+        }
+        if outcome.dir != self.dir || !morpheus_runtime::is_workspace_trusted(&self.dir) {
+            return false;
+        }
+        if outcome.success {
+            self.autocheck_retries = 0;
+            self.autocheck_in_flight_retry = false;
+            self.push_system(
+                "autocheck passed",
+                format!("`{}` passed in {}ms", outcome.cmd, outcome.duration_ms),
+                SystemTone::Success,
+            );
+            return true;
+        }
+
+        let code_str = outcome
+            .exit_code
+            .map(|c| format!("exit {c}"))
+            .unwrap_or_else(|| "timed out/terminated".into());
+        if self.autocheck_retries < MAX_AUTOCHECK_RETRIES
+            && !self.is_busy()
+            && self.queued_prompts.is_empty()
+            && self.pending_plan.is_none()
+            && self.failover_banner.is_none()
+            && self.autocheck_allowed_for_current_mode()
+            && morpheus_runtime::is_workspace_trusted(&self.dir)
+        {
+            self.autocheck_retries = self.autocheck_retries.saturating_add(1);
+            let attempt = self.autocheck_retries;
+            self.push_system(
+                format!("autocheck failed ({attempt}/{MAX_AUTOCHECK_RETRIES})"),
+                format!(
+                    "`{}` ({code_str}, {}ms) · auto-fixing...\n{}",
+                    outcome.cmd, outcome.duration_ms, outcome.output
+                ),
+                SystemTone::Warning,
+            );
+            let display = format!(
+                "[autocheck {attempt}/{MAX_AUTOCHECK_RETRIES}] fix `{}`",
+                outcome.cmd
+            );
+            let fix_prompt = format!(
+                "Post-edit auto-check `{}` failed ({code_str}, attempt {attempt}/{MAX_AUTOCHECK_RETRIES}). Fix the root cause cleanly without weakening tests or assertions:\n\n```\n{}\n```",
+                outcome.cmd, outcome.output
+            );
+            self.autocheck_in_flight_retry = true;
+            self.dispatch_prompt_with_images(display, fix_prompt, Vec::new());
+            self.autocheck_in_flight_retry = false;
+        } else {
+            self.autocheck_in_flight_retry = false;
+            self.push_system(
+                "autocheck failed",
+                format!(
+                    "`{}` ({code_str}, {}ms) · retry cap ({}/{MAX_AUTOCHECK_RETRIES}) reached\n{}",
+                    outcome.cmd, outcome.duration_ms, self.autocheck_retries, outcome.output
+                ),
+                SystemTone::Error,
+            );
+        }
+        true
     }
 
     fn drain_post_turn_queue(&mut self) {
@@ -12094,10 +12459,16 @@ impl TuiState {
 
     fn switch_workspace_dir(&mut self, next_dir: PathBuf, next_tab: String) {
         self.stash_current_draft();
+        self.cancel_autocheck_job();
+        self.autocheck_cmd = None;
+        self.autocheck_retries = 0;
+        self.autocheck_in_flight_retry = false;
+        self.autocheck_pre_turn_dirty = None;
         if let Some(mgr) = self.lsp_manager.take() {
             mgr.shutdown();
         }
         self.dir = next_dir;
+        self.workspace_display_name = resolve_workspace_display_name(&self.dir);
         self.tab = next_tab;
         self.reset_pending_session_context();
         self.load_draft_for_current_tab();
@@ -12834,6 +13205,7 @@ impl TuiState {
                 // The shutdown path (after the event loop) checkpoints any
                 // in-flight turn exactly once. Checkpointing here as well would
                 // append a duplicate `interrupted` transcript row.
+                self.cancel_autocheck_job();
                 flush_transcript_writes();
                 flush_persist_queue();
                 if let Some(mgr) = self.lsp_manager.take() {
@@ -12845,6 +13217,10 @@ impl TuiState {
                 if self.is_busy() {
                     self.cancel_active_turn(false, "new session");
                 }
+                self.cancel_autocheck_job();
+                self.autocheck_retries = 0;
+                self.autocheck_in_flight_retry = false;
+                self.autocheck_pre_turn_dirty = None;
                 if let Some(mgr) = self.lsp_manager.take() {
                     mgr.shutdown();
                 }
@@ -13035,6 +13411,7 @@ impl TuiState {
                     self.pending_handoff = None;
                     String::new()
                 };
+                self.clear_delegation_state();
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.save_prefs();
@@ -13067,6 +13444,126 @@ impl TuiState {
                     self.diff_annotations.clone(),
                 ));
             }
+            "atlas" | "map" | "genome" => {
+                let atlas = morpheus_runtime::RepoAtlas::build(&self.dir);
+                let out = match rest.first().copied() {
+                    None => atlas.render_overview(None),
+                    Some("impact") => {
+                        let target = rest.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+                        atlas.render_impact(&target)
+                    }
+                    Some("file") => {
+                        let path = rest.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+                        atlas.render_file_outline(&path)
+                    }
+                    Some("symbol" | "sym") => {
+                        let query = rest.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+                        atlas.render_symbol_search(&query)
+                    }
+                    Some(_) => {
+                        let arg = rest.join(" ");
+                        if arg.contains('/') || arg.contains('.') {
+                            atlas.render_impact(&arg)
+                        } else {
+                            atlas.render_symbol_search(&arg)
+                        }
+                    }
+                };
+                self.push_system("atlas", out, SystemTone::Accent);
+            }
+            "autocheck" => match rest.first().copied() {
+                None | Some("status") => {
+                    let body = match self.autocheck_cmd.as_deref() {
+                        Some(cmd) => format!(
+                            "autocheck is ON · cmd: `{cmd}` · retries: {}/{MAX_AUTOCHECK_RETRIES}\nRuns asynchronously after file-modifying turns and feeds failures back up to {MAX_AUTOCHECK_RETRIES} times.",
+                            self.autocheck_retries
+                        ),
+                        None => {
+                            let detected = detect_autocheck_command(&self.dir)
+                                .unwrap_or("(none auto-detected; pass `/autocheck <cmd>`)");
+                            format!(
+                                "autocheck is OFF (zero overhead) · detected default: `{detected}`\nUsage: `/autocheck on` | `/autocheck off` | `/autocheck <cmd>`"
+                            )
+                        }
+                    };
+                    self.push_system("autocheck", body, SystemTone::Accent);
+                }
+                Some("off") => {
+                    self.cancel_autocheck_job();
+                    self.autocheck_cmd = None;
+                    self.autocheck_retries = 0;
+                    self.autocheck_in_flight_retry = false;
+                    self.autocheck_pre_turn_dirty = None;
+                    self.push_system(
+                        "autocheck off",
+                        "post-edit auto-verification disabled",
+                        SystemTone::Accent,
+                    );
+                }
+                Some("on") => {
+                    if !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                        self.push_system(
+                            "autocheck blocked",
+                            "workspace is untrusted; run `/trust enable` before enabling `/autocheck`",
+                            SystemTone::Warning,
+                        );
+                    } else if let Some(cmd) = detect_autocheck_command(&self.dir) {
+                        self.cancel_autocheck_job();
+                        self.autocheck_cmd = Some(cmd.to_string());
+                        self.autocheck_retries = 0;
+                        self.autocheck_in_flight_retry = false;
+                        self.push_system(
+                            "autocheck on",
+                            format!(
+                                "post-edit auto-verification enabled: `{cmd}` (max {MAX_AUTOCHECK_RETRIES} auto-fix retries)"
+                            ),
+                            SystemTone::Success,
+                        );
+                    } else {
+                        self.push_system(
+                            "autocheck",
+                            "could not auto-detect a build/test command for this repo; specify one with `/autocheck <cmd>`",
+                            SystemTone::Warning,
+                        );
+                    }
+                }
+                Some(_) => {
+                    if !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                        self.push_system(
+                            "autocheck blocked",
+                            "workspace is untrusted; run `/trust enable` before enabling `/autocheck`",
+                            SystemTone::Warning,
+                        );
+                    } else {
+                        let cmd = rest.join(" ").trim().to_string();
+                        if cmd.is_empty() {
+                            self.push_system(
+                                "usage",
+                                "/autocheck [on|off|status|<cmd>]",
+                                SystemTone::Warning,
+                            );
+                        } else if cmd.chars().any(|c| c.is_control()) {
+                            self.push_system(
+                                "autocheck rejected",
+                                "command must not contain control characters",
+                                SystemTone::Warning,
+                            );
+                        } else {
+                            self.cancel_autocheck_job();
+                            self.autocheck_cmd = Some(cmd.clone());
+                            self.autocheck_retries = 0;
+                            self.autocheck_in_flight_retry = false;
+                            self.push_system(
+                                "autocheck on",
+                                format!(
+                                    "post-edit auto-verification enabled: `{cmd}` (max {MAX_AUTOCHECK_RETRIES} auto-fix retries)"
+                                ),
+                                SystemTone::Success,
+                            );
+                        }
+                    }
+                }
+            },
             "palette" | "commands" => {
                 self.open_command_palette(&rest.join(" "));
             }
@@ -14181,6 +14678,11 @@ impl TuiState {
                 self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
             }
             "clear" => {
+                self.cancel_autocheck_job();
+                self.autocheck_retries = 0;
+                self.autocheck_in_flight_retry = false;
+                self.autocheck_pre_turn_dirty = None;
+                self.clear_delegation_state();
                 self.clear_entries();
                 self.reset_cli_session();
             }
@@ -14432,6 +14934,7 @@ impl TuiState {
                         } else {
                             self.apply_profile_default(&profile);
                         }
+                        self.clear_delegation_state();
                         self.refresh_meta();
                         self.save_prefs();
                         if self.role == "orchestrator" {
@@ -14610,6 +15113,7 @@ impl TuiState {
                     self.base_url = None;
                     self.api_key_env = None;
                 }
+                self.clear_delegation_state();
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.refresh_harness_commands();
@@ -15385,7 +15889,7 @@ impl TuiState {
                         Ok(outcome) => self.push_system(
                             "learned",
                             format!(
-                                "{} · {}\nStored as an operator note; the next turn carries it.",
+                                "{} · {}\nStored as an operator note; the next turn carries it across harnesses.",
                                 outcome.card.slug, outcome.card.summary
                             ),
                             SystemTone::Success,
@@ -15395,6 +15899,43 @@ impl TuiState {
                         }
                     }
                     return;
+                }
+                if request.mark.is_none() {
+                    // Bare `/learn`: only spawn Mark distillation when a verified Mark exists.
+                    // Otherwise guide the operator to sovereign cross-harness notes (`/learn <note>`)
+                    // and explicit native passthrough (`/<harness>:learn`) instead of dumping a
+                    // dead-end `run morpheus verify first` error.
+                    match self
+                        .open_engine()
+                        .and_then(|engine| engine.latest_marked_row().map_err(CliError::from))
+                    {
+                        Ok(None) => {
+                            let active_canonical = adapter_for(&self.harness)
+                                .map(|spec| spec.name)
+                                .unwrap_or(self.harness.as_str());
+                            let mut body = String::from(
+                                "No verified Mark in the ledger yet. Save a sovereign memory note that carries across every harness:\n  /learn <note>            store a note immediately (no Mark needed)\n  /cards                   inspect saved memory cards\n  /verify <crate> <lock>   create a verified Mark, then run /learn or /learn mark=REF",
+                            );
+                            if !is_builtin_harness(active_canonical)
+                                && has_native_harness_command(active_canonical, "learn")
+                            {
+                                body.push_str(&format!(
+                                    "\n  /{active_canonical}:learn              run {active_canonical}'s native /learn passthrough instead"
+                                ));
+                            }
+                            self.push_system(
+                                "learn · cross-harness memory",
+                                body,
+                                SystemTone::Accent,
+                            );
+                            return;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(error) => {
+                            self.push_system("learn failed", error.to_string(), SystemTone::Error);
+                            return;
+                        }
+                    }
                 }
                 let dir = self.dir.clone();
                 let state_dir = self.state_dir.clone();
@@ -15425,6 +15966,53 @@ impl TuiState {
                             (body, SystemTone::Success)
                         }
                         Err(error) => (format!("learn failed: {error}"), SystemTone::Error),
+                    }
+                });
+            }
+            "dream" => {
+                let dir = self.dir.clone();
+                let state_dir = self.state_dir.clone();
+                let memory_profile = self.memory_profile.clone();
+                let host = self.host.clone();
+                let tab = self.tab.clone();
+                let args: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+                self.spawn_task("dream", "consolidating memory & peer cards", move || {
+                    let engine = match MorpheusEngine::open_with_profile(
+                        &dir,
+                        &state_dir,
+                        &memory_profile,
+                        &host,
+                        &tab,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) => {
+                            return (format!("dream failed: {error}"), SystemTone::Error);
+                        }
+                    };
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    match crate::memory_cmd::run_tui_dream(&engine, &refs) {
+                        Ok(report) => {
+                            let mut body = format!(
+                                "workspace: {}\nsessions scanned: {} · Gear-1 claims: {} · Gear-2 derived: {}\nsupersessions: {} · contestations: {}\npeer cards updated: operator={}, workspace={} · compacted={}",
+                                report.workspace_id,
+                                report.sessions_scanned,
+                                report.gear1_session_claims,
+                                report.llm_derived_claims,
+                                report.supersessions_applied,
+                                report.contestations_applied,
+                                report.operator_peer_updated,
+                                report.workspace_peer_updated,
+                                report.compacted
+                            );
+                            if let Some(model) = report.used_model {
+                                body.push_str(&format!("\nmodel: {model}"));
+                            }
+                            if let Some(note) = report.note {
+                                body.push_str(&format!("\nnote: {note}"));
+                            }
+                            (body, SystemTone::Success)
+                        }
+                        Err(error) => (format!("dream failed: {error}"), SystemTone::Error),
                     }
                 });
             }
@@ -16260,6 +16848,7 @@ impl TuiState {
         // Keep the native session across a same-harness model change; the CLI
         // resumes it with the new model. Only a harness change invalidates it.
         if harness_changed {
+            self.clear_delegation_state();
             self.reset_cli_session();
             self.reset_warm_acp();
         } else if context_restarts {
@@ -17292,7 +17881,7 @@ impl TuiState {
     fn request_plan_repair_or_degrade(&mut self, error: &str) -> bool {
         match plan_repair_decision(self.plan_repair_attempts, error) {
             PlanRepairDecision::Config { command } => {
-                self.plan_mode = PlanMode::Off;
+                self.clear_delegation_state();
                 self.push_system(
                     "orchestrator plan blocked",
                     format!(
@@ -17358,28 +17947,51 @@ impl TuiState {
         }
         self.plan_mode = PlanMode::Off;
         if let Err(reason) = self.decisions.check(&plan) {
+            self.clear_delegation_state();
             self.push_system("delegation stopped", reason, SystemTone::Warning);
             return false;
         }
         if self.decisions.approved(&config, &self.dir) && self.queued_prompts.is_empty() {
+            let next_num = self.decisions.count() + 1;
             self.push_system(
-                "automatic delegation",
-                format!("{} · {}", plan.steps[0].role, plan.goal),
+                format!("delegation action #{next_num}"),
+                format!(
+                    "{} · {} · Ctrl+C stop · Alt+A monitor/steer",
+                    plan.steps[0].role,
+                    truncate_single_line(&plan.goal, 96)
+                ),
                 SystemTone::Accent,
             );
             return self.start_plan_execution(plan);
         }
-        if self.permission == PermissionPosture::Allow && self.queued_prompts.is_empty() {
+        if self.permission == PermissionPosture::Allow {
             self.push_entry(EntryKind::Plan {
                 plan: plan.clone(),
                 state: PlanCardState::Accepted,
             });
             let entry_index = self.entries.len().saturating_sub(1);
-            self.push_system(
-                "yolo · plan auto-approved",
-                format!("{} step(s) · {}", plan.steps.len(), plan.goal),
-                SystemTone::Warning,
-            );
+            if self.decisions.active {
+                let next_num = self.decisions.count() + 1;
+                let role = plan
+                    .steps
+                    .first()
+                    .map(|s| s.role.as_str())
+                    .unwrap_or("worker");
+                self.push_system(
+                    format!("yolo · delegation action #{next_num}"),
+                    format!(
+                        "{role} · {} · Ctrl+C stop · Alt+A monitor/steer",
+                        truncate_single_line(&plan.goal, 96)
+                    ),
+                    SystemTone::Warning,
+                );
+            } else {
+                self.push_system(
+                    "yolo · plan auto-approved",
+                    format!("{} step(s) · {}", plan.steps.len(), plan.goal),
+                    SystemTone::Warning,
+                );
+            }
             let started = self.start_plan_execution(plan);
             if !started {
                 self.set_plan_entry_state(entry_index, PlanCardState::Refused);
@@ -17763,6 +18375,7 @@ impl TuiState {
             return self.request_plan_repair_or_degrade(&reason);
         }
         if let Err(reason) = self.decisions.check(&plan) {
+            self.clear_delegation_state();
             self.push_system("delegation stopped", reason, SystemTone::Warning);
             return false;
         }
@@ -17840,10 +18453,24 @@ impl TuiState {
         }
         self.worker_rx = Some(rx);
         self.busy_since = Some(Instant::now());
+        let incremental_live_status = if self.decisions.active && !plan.steps.is_empty() {
+            let action_num = self.decisions.count().max(1);
+            let role = &plan.steps[0].role;
+            let summary = truncate_single_line(&plan.goal, 64);
+            Some(format!(
+                "action #{action_num} · {role}: {summary} · Ctrl+C stop · Alt+A monitor/steer"
+            ))
+        } else {
+            None
+        };
         // Stay AwaitingPlan while executing: the next assistant reply we accept
         // is the synthesis turn, which flips to Synthesizing on PlanDone.
         self.plan_mode = PlanMode::AwaitingPlan;
-        self.live_status = Some(format!("plan 0/{steps} · Alt+A monitor"));
+        self.live_status = Some(
+            incremental_live_status
+                .clone()
+                .unwrap_or_else(|| format!("plan 0/{steps} · Alt+A monitor")),
+        );
         diagnostics::record(
             DiagnosticEventKind::WorkerStart,
             Some("tui"),
@@ -17877,11 +18504,12 @@ impl TuiState {
                 let total_steps = plan.steps.len();
                 let progress_tx = tx.clone();
                 let progress = move |dispatched: usize, total: usize| {
-                    let _ = progress_tx.send(WorkerMsg::Status(format!(
-                        "plan {}/{} · Alt+A monitor",
-                        dispatched.min(total),
-                        total
-                    )));
+                    let msg = if let Some(ref status) = incremental_live_status {
+                        status.clone()
+                    } else {
+                        format!("plan {}/{} · Alt+A monitor", dispatched.min(total), total)
+                    };
+                    let _ = progress_tx.send(WorkerMsg::Status(msg));
                 };
                 let mut runner = SubprocessPlanRunner {
                     workspace,
@@ -18052,6 +18680,10 @@ impl TuiState {
         prompt: String,
         images: Vec<AttachedImage>,
     ) {
+        if !self.autocheck_in_flight_retry {
+            self.autocheck_retries = 0;
+            self.cancel_autocheck_job();
+        }
         if !self.onboarding_seen {
             self.onboarding_seen = true;
             self.save_prefs();
@@ -18245,6 +18877,15 @@ impl TuiState {
     ) {
         let review_read_only = std::mem::take(&mut self.pending_review_read_only);
         self.active_turn_is_review = review_read_only;
+        self.autocheck_pre_turn_dirty = if !review_read_only
+            && self.autocheck_cmd.is_some()
+            && self.autocheck_allowed_for_current_mode()
+            && morpheus_runtime::is_workspace_trusted(&self.dir)
+        {
+            capture_git_dirty_snapshot(&self.dir)
+        } else {
+            None
+        };
         let (builtin_history, mut effective_prompt, active_skills) =
             self.prepare_turn_wire_inputs(display, &prompt, &images, internal);
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -18274,7 +18915,7 @@ impl TuiState {
                     self.plan_mode = PlanMode::AwaitingPlan;
                 }
             } else {
-                self.plan_mode = PlanMode::Off;
+                self.clear_delegation_state();
             }
             if let Some(preamble) =
                 orchestrator_preamble(&self.role, &self.harness, self.plan_mode, &dispatch_config)
@@ -18392,6 +19033,7 @@ impl TuiState {
         let steer_mailbox = Arc::clone(&self.steer_mailbox);
         let cli_session = Arc::clone(&self.cli_session);
         let auth_epoch_path = self.auth_epoch_path.clone();
+        let armed_handoff = self.pending_handoff.is_some();
 
         let checkpoint_label = prompt.clone();
         std::thread::spawn(move || {
@@ -18431,6 +19073,7 @@ impl TuiState {
                 builtin_history,
                 active_skills,
                 &images,
+                armed_handoff,
                 warm_acp,
                 warm_acp_gen,
                 warm_codex,
@@ -18673,6 +19316,7 @@ fn execute_worker(
     builtin_history: Vec<Message>,
     active_skills: Vec<String>,
     images: &[AttachedImage],
+    armed_handoff: bool,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -19233,6 +19877,9 @@ fn execute_worker(
                     usage_acc.push(usage);
                     let _ = stream_tx.send(WorkerMsg::Usage(usage));
                 }
+                AcpEvent::ResetStream => {
+                    let _ = stream_tx.send(WorkerMsg::ResetStream);
+                }
             },
             move |request| {
                 if permission_needs_operator(codex_permission, &request) {
@@ -19420,8 +20067,6 @@ fn execute_worker(
                 agy_model_note = Some("model:agy-default");
             }
         }
-        let stream_tx = tx.clone();
-        let permission_tx = tx.clone();
         let acp_permission = ctx.permission;
         let _ = tx.send(WorkerMsg::Status(format!("{} thinking…", spec.name)));
         let (acp_prompt, acp_images): (String, &[ImagePart]) =
@@ -19430,118 +20075,190 @@ fn execute_worker(
             } else {
                 (prompt.to_string(), &image_parts)
             };
-        let mut usage_acc = TurnUsageAccumulator::default();
-        match warm.session.prompt_events_with_images_answering(
-            &acp_prompt,
-            acp_images,
-            |ev| match ev {
-                AcpEvent::Text(chunk) => {
-                    let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
-                }
-                AcpEvent::Thought(chunk) => {
-                    let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
-                }
-                AcpEvent::ToolStart { name, title } => {
-                    let _ = stream_tx.send(WorkerMsg::ToolStart {
-                        tool: name,
-                        summary: title,
-                    });
-                }
-                AcpEvent::ToolEnd { name, ok } => {
-                    let _ = stream_tx.send(WorkerMsg::ToolEnd {
-                        tool: name,
-                        is_error: !ok,
-                    });
-                }
-                // Slash commands advertised by the harness: not surfaced in the
-                // TUI yet, but they must not disturb the streamed reply.
-                AcpEvent::Commands(commands) => {
-                    let _ = stream_tx.send(WorkerMsg::HarnessCommands {
-                        harness: spec.name.to_string(),
-                        commands,
-                    });
-                }
-                AcpEvent::Usage(usage) => {
-                    usage_acc.push(usage);
-                    let _ = stream_tx.send(WorkerMsg::Usage(usage));
-                }
-            },
-            move |request| {
-                if permission_needs_operator(acp_permission, &request) {
-                    // Block this worker turn until the operator answers the
-                    // card. Dropping the UI (or the card) closes the channel,
-                    // which reads as a cancelled request.
-                    let (reply_tx, reply_rx) = mpsc::channel();
-                    if permission_tx
-                        .send(WorkerMsg::Permission {
-                            request,
-                            reply: reply_tx,
-                        })
-                        .is_err()
-                    {
-                        return AcpPermissionAnswer::Cancelled;
+        let mut fell_back_from_session_load = false;
+        let loaded_via_session_load = warm.session.was_loaded_via_session_load();
+        loop {
+            let stream_tx = tx.clone();
+            let permission_tx = tx.clone();
+            let mut usage_acc = TurnUsageAccumulator::default();
+            match warm.session.prompt_events_with_images_answering(
+                &acp_prompt,
+                acp_images,
+                |ev| match ev {
+                    AcpEvent::Text(chunk) => {
+                        let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
                     }
-                    return reply_rx.recv().unwrap_or(AcpPermissionAnswer::Cancelled);
+                    AcpEvent::Thought(chunk) => {
+                        let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
+                    }
+                    AcpEvent::ToolStart { name, title } => {
+                        let _ = stream_tx.send(WorkerMsg::ToolStart {
+                            tool: name,
+                            summary: title,
+                        });
+                    }
+                    AcpEvent::ToolEnd { name, ok } => {
+                        let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                            tool: name,
+                            is_error: !ok,
+                        });
+                    }
+                    // Slash commands advertised by the harness: not surfaced in the
+                    // TUI yet, but they must not disturb the streamed reply.
+                    AcpEvent::Commands(commands) => {
+                        let _ = stream_tx.send(WorkerMsg::HarnessCommands {
+                            harness: spec.name.to_string(),
+                            commands,
+                        });
+                    }
+                    AcpEvent::Usage(usage) => {
+                        usage_acc.push(usage);
+                        let _ = stream_tx.send(WorkerMsg::Usage(usage));
+                    }
+                    AcpEvent::ResetStream => {
+                        let _ = stream_tx.send(WorkerMsg::ResetStream);
+                    }
+                },
+                move |request| {
+                    if permission_needs_operator(acp_permission, &request) {
+                        // Block this worker turn until the operator answers the
+                        // card. Dropping the UI (or the card) closes the channel,
+                        // which reads as a cancelled request.
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        if permission_tx
+                            .send(WorkerMsg::Permission {
+                                request,
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            return AcpPermissionAnswer::Cancelled;
+                        }
+                        return reply_rx.recv().unwrap_or(AcpPermissionAnswer::Cancelled);
+                    }
+                    match acp_permission {
+                        PermissionPosture::Allow => request.first_allow_answer(),
+                        // Reject refuses anything that would need approval.
+                        _ => request.first_reject_answer(),
+                    }
+                },
+            ) {
+                Ok(text) => {
+                    warm.has_history = true;
+                    let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
+                    let seq = last_seq(&engine);
+                    let mut footer = format!(
+                        "ok · {} · {:.1}s · seq {}",
+                        if fell_back_from_session_load {
+                            "session/load->fresh"
+                        } else {
+                            warm_label
+                        },
+                        started.elapsed().as_secs_f64(),
+                        seq,
+                    );
+                    let accounting = input_accounting_for_harness(spec.name);
+                    if let Some(usage) = usage_acc.latest() {
+                        footer.push_str(&format!(
+                            " · {}",
+                            format_context_usage_with(&usage, accounting)
+                        ));
+                    }
+                    if let Some(note) = agy_model_note {
+                        footer.push_str(" · ");
+                        footer.push_str(note);
+                    }
+                    let recorded_usage =
+                        usage_acc.finish(Some(&mut warm.last_thread_total), accounting);
+                    let final_text = if text.trim().is_empty() {
+                        "(no output)".to_string()
+                    } else {
+                        text
+                    };
+                    // Mark the turn finished *before* releasing the warm-session
+                    // lock, so a cancel watchdog armed during this turn can never
+                    // terminate the adapter while a replacement turn is starting.
+                    turn.finish();
+                    return WorkerResult::Assistant {
+                        harness: spec.name.to_string(),
+                        acp_session_id: Some(warm.session.session_id().to_owned()),
+                        text: final_text,
+                        tools: Vec::new(),
+                        footer,
+                        usage: recorded_usage,
+                    };
                 }
-                match acp_permission {
-                    PermissionPosture::Allow => request.first_allow_answer(),
-                    // Reject refuses anything that would need approval.
-                    _ => request.first_reject_answer(),
+                Err(e) => {
+                    let err_str = e.to_string();
+                    if loaded_via_session_load
+                        && armed_handoff
+                        && !fell_back_from_session_load
+                        && !turn.was_cancelled()
+                        && morpheus_runtime::acp::parse_acp_toolbox_schema_error(&err_str).is_some()
+                    {
+                        let _ = tx.send(WorkerMsg::Status(format!(
+                            "{} session/load toolbox error · falling back to fresh session with sealed handoff…",
+                            spec.name
+                        )));
+                        let fresh_ok = if warm.session.is_alive()
+                            && warm.session.reset_to_fresh_session(dir, true).is_ok()
+                        {
+                            true
+                        } else {
+                            let (program, args) = acp_launch(spec.name, ctx.permission, &ctx.model);
+                            match AcpSession::spawn_without_mcp(program, &args, dir) {
+                                Ok(session) => {
+                                    warm.session = session;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                        if fresh_ok {
+                            warm.has_history = false;
+                            warm.needs_model = true;
+                            warm.last_thread_total = TokenTotals::default();
+                            if let Ok(mut cg) = active_cancel.lock() {
+                                *cg = Some(ActiveCancel::Acp {
+                                    handle: warm.session.cancel_handle(),
+                                    token: turn.clone(),
+                                });
+                            }
+                            if spec.name == "agy" && !ctx.model.is_empty() {
+                                let switched = if let Some(lvl) = ctx.thinking_effort.as_deref() {
+                                    let suffix = format!("-{lvl}");
+                                    if ctx.model.ends_with(&suffix) {
+                                        warm.session.set_model(&ctx.model)
+                                    } else {
+                                        let with_effort = format!("{}{suffix}", ctx.model);
+                                        warm.session.set_model(&with_effort)
+                                            || warm.session.set_model(&ctx.model)
+                                    }
+                                } else {
+                                    warm.session.set_model(&ctx.model)
+                                };
+                                warm.needs_model = false;
+                                warm.effort = ctx.thinking_effort.clone();
+                                if !switched {
+                                    agy_model_note = Some("model:agy-default");
+                                }
+                            }
+                            let _ = tx.send(WorkerMsg::ResetStream);
+                            fell_back_from_session_load = true;
+                            continue;
+                        }
+                    }
+                    turn.finish();
+                    // A cancelled turn leaves a healthy warm session intact:
+                    // dropping it here would force the replacement prompt to
+                    // cold-spawn, which is exactly the "force-send closed the
+                    // adapter" failure. Genuine transport failures still drop it.
+                    let keep_warm = turn.was_cancelled() && warm.session.is_alive();
+                    if !keep_warm {
+                        *guard = None;
+                    }
+                    return WorkerResult::Error(err_str);
                 }
-            },
-        ) {
-            Ok(text) => {
-                warm.has_history = true;
-                let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
-                let seq = last_seq(&engine);
-                let mut footer = format!(
-                    "ok · {} · {:.1}s · seq {}",
-                    warm_label,
-                    started.elapsed().as_secs_f64(),
-                    seq,
-                );
-                let accounting = input_accounting_for_harness(spec.name);
-                if let Some(usage) = usage_acc.latest() {
-                    footer.push_str(&format!(
-                        " · {}",
-                        format_context_usage_with(&usage, accounting)
-                    ));
-                }
-                if let Some(note) = agy_model_note {
-                    footer.push_str(" · ");
-                    footer.push_str(note);
-                }
-                let recorded_usage =
-                    usage_acc.finish(Some(&mut warm.last_thread_total), accounting);
-                let final_text = if text.trim().is_empty() {
-                    "(no output)".to_string()
-                } else {
-                    text
-                };
-                // Mark the turn finished *before* releasing the warm-session
-                // lock, so a cancel watchdog armed during this turn can never
-                // terminate the adapter while a replacement turn is starting.
-                turn.finish();
-                return WorkerResult::Assistant {
-                    harness: spec.name.to_string(),
-                    acp_session_id: Some(warm.session.session_id().to_owned()),
-                    text: final_text,
-                    tools: Vec::new(),
-                    footer,
-                    usage: recorded_usage,
-                };
-            }
-            Err(e) => {
-                turn.finish();
-                // A cancelled turn leaves a healthy warm session intact:
-                // dropping it here would force the replacement prompt to
-                // cold-spawn, which is exactly the "force-send closed the
-                // adapter" failure. Genuine transport failures still drop it.
-                let keep_warm = turn.was_cancelled() && warm.session.is_alive();
-                if !keep_warm {
-                    *guard = None;
-                }
-                return WorkerResult::Error(e.to_string());
             }
         }
     }
@@ -19745,15 +20462,17 @@ pub fn run_with_onboard(
     let mut was_blocked = false;
     let startup_cwd = std::env::current_dir().ok();
     let mut herdr_reporter = HerdrReporter::from_env();
+    let mut last_terminal_title: Option<String> = None;
+    let initial_herdr_msg = herdr_focus_message(&state);
     if let Some(reporter) = herdr_reporter.as_mut() {
         reporter.sync(
             HerdrAgentState::Idle,
             &state.dir,
             startup_cwd.as_deref(),
             &state.tab,
-            app.permission,
+            state.herdr_permission(),
             app.tui_theme_name.as_deref(),
-            None,
+            initial_herdr_msg.as_deref(),
         );
     }
 
@@ -19769,6 +20488,7 @@ pub fn run_with_onboard(
         if state.should_suspend {
             state.should_suspend = false;
             suspend_terminal(&mut terminal, enhanced_keys, active_mouse_capture)?;
+            last_terminal_title = None;
             dirty = true;
         }
         if let Some(action) = state.pending_foreground.take() {
@@ -19781,6 +20501,7 @@ pub fn run_with_onboard(
                 active_mouse_capture,
                 Some(&action.banner),
             )?;
+            last_terminal_title = None;
             if outcome.1 {
                 state.bump_auth_epoch(&action.harness);
                 state.auth_hub.mark_bumped_for_probe(&action.harness);
@@ -19872,6 +20593,7 @@ pub fn run_with_onboard(
                     SystemTone::Warning,
                 );
             }
+            last_terminal_title = None;
             dirty = true;
         }
 
@@ -19898,6 +20620,7 @@ pub fn run_with_onboard(
                     }
                 }
             }
+            last_terminal_title = None;
             dirty = true;
         }
 
@@ -19944,6 +20667,7 @@ pub fn run_with_onboard(
                         SystemTone::Warning,
                     ),
                 }
+                last_terminal_title = None;
             } else {
                 state.push_system(
                     "plan edit",
@@ -19965,6 +20689,9 @@ pub fn run_with_onboard(
             }
         }
         if state.poll_meta() {
+            dirty = true;
+        }
+        if state.poll_autocheck() {
             dirty = true;
         }
         if state.reconcile_model_catalog() {
@@ -20087,11 +20814,14 @@ pub fn run_with_onboard(
             }
         }
         let now_blocked = state.approval_modal.is_some()
+            || state.ask_user_modal.is_some()
             || state.pending_plan.is_some()
             || state.failover_banner.is_some();
         if now_blocked && !was_blocked {
             let body = if state.approval_modal.is_some() {
                 "Approval required"
+            } else if state.ask_user_modal.is_some() {
+                "Waiting for answer"
             } else if state.pending_plan.is_some() {
                 "Plan ready for review"
             } else {
@@ -20122,29 +20852,31 @@ pub fn run_with_onboard(
             }
         }
         if let Some(reporter) = herdr_reporter.as_mut() {
-            let (herdr_state, herdr_msg) = if now_blocked {
-                let msg = if state.approval_modal.is_some() {
-                    "Approval required"
-                } else if state.pending_plan.is_some() {
-                    "Plan ready for review"
-                } else {
-                    "Quota failover ready"
-                };
-                (HerdrAgentState::Blocked, Some(msg))
+            let herdr_state = if now_blocked {
+                HerdrAgentState::Blocked
             } else if now_busy {
-                (HerdrAgentState::Working, None)
+                HerdrAgentState::Working
             } else {
-                (HerdrAgentState::Idle, None)
+                HerdrAgentState::Idle
             };
+            let herdr_msg = herdr_focus_message(&state);
             reporter.sync(
                 herdr_state,
                 &state.dir,
                 startup_cwd.as_deref(),
                 &state.tab,
-                app.permission,
+                state.herdr_permission(),
                 app.tui_theme_name.as_deref(),
-                herdr_msg,
+                herdr_msg.as_deref(),
             );
+        }
+        let next_title = derive_terminal_title(&state);
+        if next_title != last_terminal_title {
+            match next_title.as_deref() {
+                Some(title) => emit_terminal_title(title),
+                None => emit_terminal_title(""),
+            }
+            last_terminal_title = next_title;
         }
 
         let ask_busy = state.ask_overlay.as_ref().is_some_and(AskOverlay::is_busy)
@@ -20358,6 +21090,7 @@ pub fn run_with_onboard(
     // finished (or streaming) turn, preference, or prompt-history write only
     // in memory.
     state.checkpoint_inflight_turn();
+    state.cancel_autocheck_job();
     if let Some(mgr) = state.lsp_manager.take() {
         mgr.shutdown();
     }
@@ -20365,6 +21098,9 @@ pub fn run_with_onboard(
     flush_persist_queue();
     if let Some(reporter) = herdr_reporter.as_mut() {
         reporter.release();
+    }
+    if last_terminal_title.is_some() {
+        emit_terminal_title("");
     }
     drop(event_reader);
     drop(guard);
@@ -20421,6 +21157,7 @@ fn resolve_tui_advisor_slot(
 
 impl Drop for TuiState {
     fn drop(&mut self) {
+        self.cancel_autocheck_job();
         if let Some(mgr) = self.lsp_manager.take() {
             mgr.shutdown();
         }
@@ -20911,6 +21648,16 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            // Block clicks from reaching the focus bar, top-bar pills, composer,
+            // or transcript while a blocking overlay or pending plan owns input.
+            if state.voice_overlay.is_some()
+                || state.stash_modal.is_some()
+                || state.gitview_modal.is_some()
+                || state.pending_plan.is_some()
+            {
+                return had_selection;
+            }
+
             // Click on persistent orchestrator team strip above composer.
             if let Some(agents_rect) = state.hit_map.orchestrator_strip_agents_pill {
                 if rect_contains(agents_rect, col, row) {
@@ -20954,6 +21701,27 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 if rect_contains(inbox_rect, col, row) {
                     state.open_inbox_modal(InboxFilter::All);
                     return true;
+                }
+            }
+
+            // Click on pinned row-0 session focus bar to quick-pin a session name.
+            // Skip while `failover_banner` is visible so an accidental row-0 click
+            // does not overwrite `state.input` and disarm 1-keystroke `[Enter]` hotswap.
+            if state.failover_banner.is_none() {
+                if let Some(focus_rect) = state.hit_map.session_focus_bar {
+                    if rect_contains(focus_rect, col, row) {
+                        if !state.is_busy() {
+                            if state.input.is_empty() {
+                                state.input = "/name ".to_string();
+                                state.cursor = state.input.len();
+                                state.desired_col = None;
+                                state.history_nav_pure = false;
+                            }
+                            state.role_toast =
+                                Some("type a session name and press Enter to pin it".to_string());
+                        }
+                        return true;
+                    }
                 }
             }
 
@@ -22473,9 +23241,18 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         layout_input(&state.input, composer_wrap_w)
     };
     let wrapped_input_rows = composer_visual.len().max(1);
+    let focus_bar_height: u16 = if should_show_focus_bar(state) && area.height >= 12 {
+        1
+    } else {
+        0
+    };
     let max_composer_rows = area
         .height
-        .saturating_sub(slash_height.saturating_add(9))
+        .saturating_sub(
+            slash_height
+                .saturating_add(9)
+                .saturating_add(focus_bar_height),
+        )
         .min((area.height / 2).max(4))
         .clamp(1, 10);
     let input_lines = (wrapped_input_rows as u16).min(max_composer_rows);
@@ -22484,6 +23261,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(focus_bar_height),
             Constraint::Min(5),
             Constraint::Length(slash_height),
             Constraint::Length(composer_height),
@@ -22492,26 +23270,30 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         ])
         .split(area);
 
+    if focus_bar_height > 0 {
+        draw_session_focus_bar(frame, chunks[0], state, &p);
+    }
+
     state.transcript_rect = None;
-    if state.show_inspector && chunks[0].width >= 76 {
+    if state.show_inspector && chunks[1].width >= 76 {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-            .split(chunks[0]);
+            .split(chunks[1]);
         draw_transcript(frame, body[0], state, &p);
         draw_inspector(frame, body[1], state, &p);
     } else {
-        draw_transcript(frame, chunks[0], state, &p);
+        draw_transcript(frame, chunks[1], state, &p);
     }
     if let (Some(sel), Some(rect)) = (&state.text_selection, state.transcript_rect) {
         sel.highlight(frame.buffer_mut(), rect, state.scroll, p.selection_bg());
     }
 
-    if chunks[1].width > 0 && chunks[1].height > 0 {
+    if chunks[2].width > 0 && chunks[2].height > 0 {
         if !slash_matches.is_empty() {
             let selected = state.slash_selection.min(slash_matches.len() - 1);
             state.slash_selection = selected;
-            state.hit_map.slash_hints_area = Some(chunks[1]);
+            state.hit_map.slash_hints_area = Some(chunks[2]);
             let visible = slash_matches.len().min(10);
             let start = slash_window_start(slash_matches.len(), selected, visible);
             state.hit_map.slash_cmds = slash_matches
@@ -22520,12 +23302,12 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
                 .take(visible)
                 .map(|m| m.cmd.clone())
                 .collect();
-            draw_slash_hints(frame, chunks[1], &slash_matches, start, selected, &p);
+            draw_slash_hints(frame, chunks[2], &slash_matches, start, selected, &p);
         } else if let Some(banner) = &state.failover_banner {
-            draw_failover_banner(frame, chunks[1], banner, &p);
+            draw_failover_banner(frame, chunks[2], banner, &p);
         } else if let Some(front) = state.queued_prompts.front() {
             let count = state.queued_prompts.len();
-            let preview_budget = (chunks[1].width as usize).saturating_sub(56).max(12);
+            let preview_budget = (chunks[2].width as usize).saturating_sub(56).max(12);
             let preview = truncate_single_line(&front.display, preview_budget);
             let line = Line::from(vec![
                 Span::styled(
@@ -22561,20 +23343,20 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
             ]);
             frame.render_widget(
                 Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
-                chunks[1],
+                chunks[2],
             );
         } else if let Some(toast) = &state.role_toast {
-            let toast = truncate_single_line(toast, chunks[1].width.saturating_sub(3) as usize);
+            let toast = truncate_single_line(toast, chunks[2].width.saturating_sub(3) as usize);
             let line = Line::from(vec![
                 Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
                 Span::styled(toast, Style::default().fg(p.text_dim).bg(p.surface_alt)),
             ]);
             frame.render_widget(
                 Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
-                chunks[1],
+                chunks[2],
             );
         } else if show_orchestrator_strip {
-            draw_orchestrator_team_strip(frame, chunks[1], state, &p);
+            draw_orchestrator_team_strip(frame, chunks[2], state, &p);
         }
     }
 
@@ -22599,14 +23381,14 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.agents_pane.open;
     draw_composer(
         frame,
-        chunks[2],
+        chunks[3],
         state,
         &p,
         !any_modal_open,
         composer_visual,
     );
-    draw_top_bar(frame, chunks[3], state, &p);
-    draw_bottom_bar(frame, chunks[4], state, &p);
+    draw_top_bar(frame, chunks[4], state, &p);
+    draw_bottom_bar(frame, chunks[5], state, &p);
 
     if let Some(approval) = &state.approval_modal {
         draw_approval_modal(frame, area, approval, &p);
@@ -22816,6 +23598,23 @@ fn emit_terminal_notification_if_enabled(enabled: bool, title: &str, body: &str)
         return;
     }
     emit_terminal_notification(title, body);
+}
+
+fn emit_terminal_title(title: &str) {
+    if cfg!(test) {
+        return;
+    }
+    if std::env::var("MORPHEUS_NO_TITLE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    TERMINAL_TITLE_ACTIVE.store(!title.trim().is_empty(), Ordering::SeqCst);
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let seq = format_terminal_title_sequence(title, in_tmux);
+    use std::io::Write;
+    let mut out = io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 fn emit_terminal_notification(title: &str, body: &str) {
@@ -23797,7 +24596,9 @@ fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) 
         state.invalidate_live_cache();
     }
     if state.cached_live_version != state.live_text_version || state.cached_live_width != width {
-        if state.live_text.len() < state.cached_live_bytes {
+        if state.live_text.len() < state.cached_live_bytes
+            || !state.live_text.is_char_boundary(state.cached_live_bytes)
+        {
             state.invalidate_live_cache();
         }
         let remainder = &state.live_text[state.cached_live_bytes..];
@@ -24643,14 +25444,26 @@ fn render_entry_inner(
                     Style::default().fg(p.muted),
                 ),
             ]));
+            let mut goal_lines = plan.goal.lines();
+            let first_goal = goal_lines.next().unwrap_or_default();
             lines.push(Line::from(vec![
                 Span::styled("▎   ", Style::default().fg(color)),
                 Span::styled("goal  ", Style::default().fg(p.muted)),
                 Span::styled(
-                    plan.goal.clone(),
+                    first_goal.to_owned(),
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                 ),
             ]));
+            for extra in goal_lines {
+                lines.push(Line::from(vec![
+                    Span::styled("▎   ", Style::default().fg(color)),
+                    Span::styled("      ", Style::default().fg(p.muted)),
+                    Span::styled(
+                        extra.to_owned(),
+                        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
             for (index, step) in plan.steps.iter().enumerate() {
                 let mut spans = vec![
                     Span::styled("▎   ", Style::default().fg(p.muted)),
@@ -24729,20 +25542,39 @@ fn render_entry_inner(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            let mut detail_lines = detail.lines();
+            let first_detail = detail_lines.next().unwrap_or_default();
             lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.error)),
-                Span::styled(detail.clone(), Style::default().fg(p.text)),
+                Span::styled(first_detail.to_owned(), Style::default().fg(p.text)),
             ]));
+            for extra in detail_lines {
+                lines.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(p.error)),
+                    Span::styled(extra.to_owned(), Style::default().fg(p.text)),
+                ]));
+            }
             if let Some(l) = ledger {
                 lines.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(p.error)),
                     Span::styled(format!("ledger  {l}"), Style::default().fg(p.muted)),
                 ]));
             }
+            let mut hint_lines = hint.lines();
+            let first_hint = hint_lines.next().unwrap_or_default();
             lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.error)),
-                Span::styled(format!("hint    {hint}"), Style::default().fg(p.warning)),
+                Span::styled(
+                    format!("hint    {first_hint}"),
+                    Style::default().fg(p.warning),
+                ),
             ]));
+            for extra in hint_lines {
+                lines.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(p.error)),
+                    Span::styled(format!("        {extra}"), Style::default().fg(p.warning)),
+                ]));
+            }
         }
         EntryKind::System { title, body, tone } => {
             let bar_color = match tone {
@@ -25075,6 +25907,14 @@ fn render_entry_inner(
 /// Reap any lingering `running` tool pills when the agent advances to a new
 /// reasoning/output phase so dropped `ToolEnd` notifications never pin zombie
 /// spinners into the live tool window.
+fn decorate_incremental_status(active: bool, count: usize, status: String) -> String {
+    if active && count > 0 && !status.contains("action #") && !status.contains("Ctrl+C stop") {
+        format!("action #{count} · {status} · Ctrl+C stop · Alt+A monitor/steer")
+    } else {
+        status
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_live_thought(
     chunk: &str,
@@ -28959,6 +29799,7 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
         state.resumed_context = Some(dump);
     }
+    state.clear_delegation_state();
     state.reset_cli_session();
     state.reset_warm_acp();
     state.refresh_meta();
@@ -29791,6 +30632,13 @@ impl TuiState {
 
         self.trust_surface = crate::onboard::inspect_workspace_trust_surface(&self.dir);
         self.workspace_trusted = self.trust_surface.trusted;
+        if !trust {
+            self.cancel_autocheck_job();
+            self.autocheck_cmd = None;
+            self.autocheck_retries = 0;
+            self.autocheck_in_flight_retry = false;
+            self.autocheck_pre_turn_dirty = None;
+        }
 
         // Live hot-reload all repo-scoped surfaces without restarting Morpheus,
         // and purge any live MCP caches or revoked workspace assets.
@@ -33375,7 +34223,7 @@ fn draw_plan_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPa
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            if state.decisions.active { "[a] once  [u] allow up to 4 actions incl. writes  [r] refuse  [e] edit  Esc close" }else{"[a] accept  [r] refuse  [e] $EDITOR  [n] add step  [d] delete  [g] goal  Tab field  ↑/↓ step  Esc close"},
+            if state.decisions.active { "[a] once  [u] allow turn delegations incl. writes  [r] refuse  [e] edit  Esc close" }else{"[a] accept  [r] refuse  [e] $EDITOR  [n] add step  [d] delete  [g] goal  Tab field  ↑/↓ step  Esc close"},
             Style::default().fg(p.muted).bg(p.surface),
         ))),
         chunks[3],
@@ -34564,4 +35412,221 @@ fn fuzzy_score_lowercase(query: &str, cand_lower: &str) -> Option<i32> {
     }
 
     Some(total_score)
+}
+
+const MAX_AUTOCHECK_RETRIES: u8 = 2;
+
+struct AutoCheckOutcome {
+    dir: PathBuf,
+    cmd: String,
+    success: bool,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    output: String,
+}
+
+struct AutoCheckJob {
+    #[allow(dead_code)]
+    dir: PathBuf,
+    rx: mpsc::Receiver<AutoCheckOutcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl AutoCheckJob {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn capture_git_dirty_snapshot(dir: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+    ])
+    .current_dir(dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    morpheus_runtime::hooks::strip_sensitive_env(&mut cmd);
+    morpheus_runtime::hooks::spawn_in_own_process_group(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = p.by_ref().take(512 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                morpheus_runtime::hooks::terminate_process_group(child.id());
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = morpheus_runtime::hooks::kill_process_tree(&mut child);
+                break;
+            }
+        }
+    }
+    let bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if status.is_some_and(|st| st.success()) {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        None
+    }
+}
+
+fn detect_autocheck_command(dir: &Path) -> Option<&'static str> {
+    if dir.join("Cargo.toml").is_file() {
+        Some("cargo check --message-format=short")
+    } else if dir.join("tsconfig.json").is_file() {
+        Some("npx tsc --noEmit")
+    } else if dir.join("go.mod").is_file() {
+        Some("go vet ./...")
+    } else if dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() {
+        Some("pytest -q")
+    } else if dir.join("package.json").is_file() {
+        Some("npm test --silent")
+    } else {
+        None
+    }
+}
+
+fn spawn_autocheck_worker(dir: PathBuf, cmd: String) -> AutoCheckJob {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let job_dir = dir.clone();
+    let _ = std::thread::Builder::new()
+        .name("morpheus-autocheck".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", &cmd])
+                .current_dir(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            morpheus_runtime::hooks::strip_sensitive_env(&mut command);
+            morpheus_runtime::hooks::spawn_in_own_process_group(&mut command);
+
+            let Ok(mut child) = command.spawn() else {
+                let _ = tx.send(AutoCheckOutcome {
+                    dir,
+                    cmd,
+                    success: false,
+                    exit_code: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    output: "failed to spawn autocheck command".into(),
+                });
+                return;
+            };
+
+            let read_capped = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                pipe.map(|mut r| {
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut buf = Vec::new();
+                        let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                        String::from_utf8_lossy(&buf).into_owned()
+                    })
+                })
+            };
+            let out_h = read_capped(
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+            );
+            let err_h = read_capped(
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let mut status = None;
+            let mut timed_out = false;
+            let mut cancelled = false;
+            loop {
+                if cancel_worker.load(Ordering::Acquire) {
+                    cancelled = true;
+                    let _ = morpheus_runtime::hooks::kill_process_tree(&mut child);
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        status = Some(st);
+                        morpheus_runtime::hooks::terminate_process_group(child.id());
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        timed_out = true;
+                        let _ = morpheus_runtime::hooks::kill_process_tree(&mut child);
+                        break;
+                    }
+                }
+            }
+
+            let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            if cancelled {
+                return;
+            }
+            let mut combined = String::new();
+            if !stdout.trim().is_empty() {
+                combined.push_str(stdout.trim_end());
+            }
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(stderr.trim_end());
+            }
+            if timed_out {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str("(autocheck timed out after 45s)");
+            }
+            let sanitized = morpheus_runtime::sanitize_multiline_display(&combined, 3_500);
+            let success = status.is_some_and(|st| st.success()) && !timed_out;
+            let exit_code = status.and_then(|st| st.code());
+            let _ = tx.send(AutoCheckOutcome {
+                dir,
+                cmd,
+                success,
+                exit_code,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output: sanitized,
+            });
+        });
+    AutoCheckJob {
+        dir: job_dir,
+        rx,
+        cancel,
+    }
 }

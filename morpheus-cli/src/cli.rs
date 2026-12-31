@@ -254,6 +254,12 @@ pub enum Command {
     /// Forget a saved lesson by slug or summary text.
     Unlearn(UnlearnArgs),
 
+    /// Inspect, query, consolidate, migrate, compact, export, and import v2 memory.
+    Memory {
+        #[command(subcommand)]
+        action: Option<MemoryCmd>,
+    },
+
     /// Inspect the tamper-evident session audit log.
     Ledger {
         #[command(subcommand)]
@@ -325,6 +331,10 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
     },
+
+    /// Build a lazy, ranked Repo Atlas (symbols, PageRank + churn, blast-radius impact).
+    #[command(visible_aliases = ["map", "genome"])]
+    Atlas(AtlasArgs),
 
     /// Fast read-only inventory of harnesses, rules, skills, MCP servers, and sessions.
     Absorb,
@@ -982,6 +992,85 @@ pub struct PromoteArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum MemoryCmd {
+    /// Show memory store version, compatibility mode, workspace ID, and claim/card counts.
+    Status,
+    /// Hybrid RRF search across cards, bi-temporal claims, and optional sessions.
+    Query {
+        /// Search query terms.
+        #[arg(value_name = "QUERY")]
+        query: Vec<String>,
+        /// Maximum number of memory hits to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Include superseded and forgotten claims.
+        #[arg(long)]
+        history: bool,
+        /// Bi-temporal point-in-time query (unix_ms, YYYY-MM-DD, or duration like 7d).
+        #[arg(long = "as-of", value_name = "TS")]
+        as_of: Option<String>,
+        /// Restrict hits to items anchored to or mentioning this workspace-relative file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<String>,
+        /// Also search cross-harness session transcripts (`session://`).
+        #[arg(long)]
+        sessions: bool,
+        /// Include workspace-scoped claims from all workspaces.
+        #[arg(long = "scope-all")]
+        scope_all: bool,
+    },
+    /// Run off-hot-path Gear-1/Gear-2 consolidation and recompile peer cards.
+    Consolidate {
+        /// Optional lower-tier distiller model (`auto` or model ID).
+        #[arg(long, value_name = "AUTO|ID")]
+        model: Option<String>,
+        /// BYOK provider override for consolidation.
+        #[arg(long, value_name = "NAME")]
+        provider: Option<String>,
+        /// Base URL override for consolidation.
+        #[arg(long = "base-url", value_name = "URL")]
+        base_url: Option<String>,
+        /// Force deterministic Gear-1 compilation only (no LLM calls).
+        #[arg(long = "no-llm")]
+        no_llm: bool,
+        /// Also run receipt-chained compaction on the claims log.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Migrate the memory store to the current schema version (with receipt snapshot).
+    Migrate,
+    /// Run receipt-chained compaction on `memory/claims/events.jsonl`.
+    Compact,
+    /// Export a portable versioned memory bundle JSON.
+    Export {
+        /// Output file path (writes to stdout if omitted).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// Import a portable versioned memory bundle JSON (verifying all SHA-256 handles first).
+    Import {
+        /// Path to the exported bundle JSON.
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Show editable operator or workspace peer card (`operator` | `workspace`).
+    Peer {
+        /// Target peer card: `operator` or `workspace` (defaults to both).
+        #[arg(value_name = "operator|workspace")]
+        target: Option<String>,
+    },
+    /// Show every claim and card anchored to a workspace-relative file.
+    File {
+        /// Workspace-relative file path.
+        #[arg(value_name = "PATH")]
+        path: String,
+        /// Include RepoAtlas 1-hop dependency neighbors.
+        #[arg(long)]
+        neighbors: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum HandlesCmd {
     /// List stored receipt blobs.
     List,
@@ -1328,10 +1417,25 @@ pub struct BenchArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct RemoteArgs {
-    /// Bind address (defaults to 127.0.0.1:7742; pass a Tailscale/LAN IP explicitly when desired).
+    /// Bind address (defaults to 127.0.0.1:7742; loopback-only by default for safety).
     #[arg(long, default_value = "127.0.0.1:7742", value_name = "ADDR")]
     pub bind: String,
-    /// Optional explicit bearer token (otherwise a random 256-bit token is generated).
+    /// Optional port override (default 7742).
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// Bind 0.0.0.0:<port> and advertise the primary LAN IPv4 address for same-Wi-Fi phones.
+    #[arg(long, conflicts_with_all = ["tailscale", "tailscale_serve"])]
+    pub lan: bool,
+    /// Auto-detect Tailscale IPv4 (`tailscale ip -4`) and bind directly to it.
+    #[arg(long, conflicts_with_all = ["lan", "tailscale_serve"])]
+    pub tailscale: bool,
+    /// Bind 127.0.0.1:<port> and expose over HTTPS via `tailscale serve --bg` (full iOS/Android mic support).
+    #[arg(long = "tailscale-serve", conflicts_with_all = ["lan", "tailscale"])]
+    pub tailscale_serve: bool,
+    /// Suppress terminal QR code output.
+    #[arg(long = "no-qr")]
+    pub no_qr: bool,
+    /// Optional explicit bearer token (otherwise a random 192-bit token is generated).
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
     /// Also drain trusted stash items for closed projects in the background while serving.
@@ -1530,6 +1634,22 @@ pub struct CompletionsArgs {
     pub shell: ShellArg,
 }
 
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct AtlasArgs {
+    /// Show blast-radius / reverse dependency graph for a file path or symbol name.
+    #[arg(long, value_name = "TARGET", conflicts_with_all = ["file", "symbol"])]
+    pub impact: Option<String>,
+    /// Show a single file's symbol outline, imports, and reverse dependents.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["impact", "symbol"])]
+    pub file: Option<String>,
+    /// Search extracted symbols across the repository.
+    #[arg(long, value_name = "QUERY", conflicts_with_all = ["impact", "file"])]
+    pub symbol: Option<String>,
+    /// Character budget for the ranked overview (default 7200).
+    #[arg(long, value_name = "CHARS")]
+    pub budget: Option<usize>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1574,5 +1694,21 @@ mod tests {
         assert!(cli.lsp);
         let default_cli = Cli::try_parse_from(["morpheus", "status"]).unwrap();
         assert!(!default_cli.lsp);
+    }
+
+    #[test]
+    fn atlas_args_reject_conflicting_modes() {
+        assert!(
+            Cli::try_parse_from(["morpheus", "atlas", "--impact", "a", "--file", "b"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["morpheus", "atlas", "--file", "a", "--symbol", "b"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["morpheus", "atlas", "--impact", "a", "--symbol", "b"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["morpheus", "atlas", "--impact", "a"]).is_ok());
+        assert!(Cli::try_parse_from(["morpheus", "atlas", "--file", "a"]).is_ok());
+        assert!(Cli::try_parse_from(["morpheus", "atlas", "--symbol", "a"]).is_ok());
     }
 }

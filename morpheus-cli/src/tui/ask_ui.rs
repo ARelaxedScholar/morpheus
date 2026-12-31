@@ -497,6 +497,7 @@ pub(super) enum AskOverlayAction {
 
 enum AskWorkerMsg {
     Status(String),
+    ResetStream,
     ThoughtChunk(String),
     ToolStart { name: String, detail: String },
     ToolEnd { name: String, ok: bool },
@@ -954,12 +955,19 @@ impl AskOverlay {
             }
         }
 
-        if let Some(rx) = self.worker_rx.as_ref() {
+        if self.worker_rx.is_some() {
             let mut done = false;
-            loop {
-                match rx.try_recv() {
+            while let Some(recv) = self.worker_rx.as_ref().map(|rx| rx.try_recv()) {
+                match recv {
                     Ok(AskWorkerMsg::Status(status)) => {
                         self.live_status = Some(status);
+                        changed = true;
+                    }
+                    Ok(AskWorkerMsg::ResetStream) => {
+                        self.live_text.clear();
+                        self.live_text_truncated = false;
+                        self.reset_live_progress();
+                        self.live_status = None;
                         changed = true;
                     }
                     Ok(AskWorkerMsg::ThoughtChunk(chunk)) => {
@@ -1996,6 +2004,9 @@ fn run_ask_worker_thread(
                 AcpEvent::ToolEnd { name, ok } => {
                     let _ = stream_tx.send(AskWorkerMsg::ToolEnd { name, ok });
                 }
+                AcpEvent::ResetStream => {
+                    let _ = stream_tx.send(AskWorkerMsg::ResetStream);
+                }
                 AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
             },
             // Strictly read-only: explicitly reject every permission request.
@@ -2044,6 +2055,9 @@ fn run_ask_worker_thread(
                         }
                         AcpEvent::ToolEnd { name, ok } => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::ToolEnd { name, ok });
+                        }
+                        AcpEvent::ResetStream => {
+                            let _ = stream_tx_retry.send(AskWorkerMsg::ResetStream);
                         }
                         AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
                     },
@@ -2375,6 +2389,8 @@ fn looks_morpheus_related(question: &str, snapshot: &AskSessionSnapshot) -> bool
         "skill",
         "theme",
         "gitview",
+        "atlas",
+        "autocheck",
         "stash",
         "voice",
         "plan",
@@ -4014,5 +4030,52 @@ for raw in sys.stdin:
             !screen.contains("read_file done"),
             "stale read_file done status remained:\n{screen}"
         );
+    }
+
+    #[test]
+    fn ask_overlay_reset_stream_clears_partial_text_thought_and_tool_state() {
+        let mut overlay = AskOverlay::open(sample_config());
+        let (tx, rx) = mpsc::channel::<AskWorkerMsg>();
+        overlay.worker_rx = Some(rx);
+        overlay.in_flight_question = Some("how does reset stream work?".into());
+
+        // Attempt 1 populates tool counts, thought, partial text, and status.
+        tx.send(AskWorkerMsg::ToolStart {
+            name: "read_file".into(),
+            detail: "morpheus-cli/src/tui/ask_ui.rs".into(),
+        })
+        .unwrap();
+        tx.send(AskWorkerMsg::ThoughtChunk(
+            "Attempt 1 partial reasoning".into(),
+        ))
+        .unwrap();
+        tx.send(AskWorkerMsg::TextChunk("stale attempt 1 output".into()))
+            .unwrap();
+        assert!(overlay.poll());
+        assert_eq!(overlay.live_text, "stale attempt 1 output");
+        assert!(!overlay.live_thought.is_empty());
+        assert!(overlay.live_thought_chars > 0);
+        assert_eq!(overlay.live_tool_calls, 1);
+        assert_eq!(overlay.active_tool_calls, 1);
+        assert!(overlay.last_tool_label.is_some());
+        assert!(overlay.live_status.is_some());
+
+        // ResetStream clears all Attempt 1 partial state.
+        tx.send(AskWorkerMsg::ResetStream).unwrap();
+        assert!(overlay.poll());
+        assert!(overlay.live_text.is_empty());
+        assert!(!overlay.live_text_truncated);
+        assert!(overlay.live_thought.is_empty());
+        assert_eq!(overlay.live_thought_chars, 0);
+        assert_eq!(overlay.live_tool_calls, 0);
+        assert_eq!(overlay.active_tool_calls, 0);
+        assert!(overlay.last_tool_label.is_none());
+        assert!(overlay.live_status.is_none());
+
+        // Attempt 2 streams cleanly without Attempt 1 residue.
+        tx.send(AskWorkerMsg::TextChunk("clean attempt 2 output".into()))
+            .unwrap();
+        assert!(overlay.poll());
+        assert_eq!(overlay.live_text, "clean attempt 2 output");
     }
 }

@@ -1057,13 +1057,87 @@ fn sync_index(conn: &mut Connection, sessions: Vec<ResumableSession>) -> Result<
     })
 }
 
-fn sanitize_fts_query(query: &str) -> String {
-    query
+fn is_recall_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "can"
+            | "did"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "had"
+            | "has"
+            | "have"
+            | "how"
+            | "i"
+            | "in"
+            | "is"
+            | "it"
+            | "its"
+            | "me"
+            | "my"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "should"
+            | "that"
+            | "the"
+            | "their"
+            | "them"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "to"
+            | "was"
+            | "we"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "will"
+            | "with"
+            | "would"
+            | "you"
+            | "your"
+    )
+}
+
+fn extract_fts_content_tokens(query: &str) -> Vec<String> {
+    let raw: Vec<String> = query
         .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .collect();
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| !is_recall_stopword(t))
+        .cloned()
+        .collect();
+    let mut out = if filtered.is_empty() { raw } else { filtered };
+    let mut seen = HashSet::new();
+    out.retain(|t| seen.insert(t.clone()));
+    out
+}
+
+fn fts_quote_tokens(tokens: &[String], sep: &str) -> String {
+    tokens
+        .iter()
         .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(sep)
 }
 
 fn session_allowed_by_scope(session: &ResumableSession, scope: &RecallScope) -> bool {
@@ -1212,12 +1286,15 @@ fn recall_sessions_with_conn(
     }
 
     let now_ms = crate::now_unix_ms();
-    let fts_query = sanitize_fts_query(query_trimmed);
+    let content_tokens = extract_fts_content_tokens(query_trimmed);
+    let fts_strict_query = fts_quote_tokens(&content_tokens, " ");
     let raw_limit = (limit * 20).clamp(64, 500) as i64;
 
     // Collect in-scope candidate (session_path, turn_index, bm25_raw, snippet).
+    // Stage 1: stopword-filtered strict AND query.
     let mut raw_hits: Vec<(String, usize, f64, String)> = Vec::new();
-    if !fts_query.is_empty() {
+    let mut seen_turns: HashSet<(String, usize)> = HashSet::new();
+    if !fts_strict_query.is_empty() {
         let mut stmt = conn
             .prepare(
                 "SELECT exchanges_fts.session_path, exchanges_fts.turn_index,
@@ -1230,7 +1307,7 @@ fn recall_sessions_with_conn(
                  LIMIT ?2",
             )
             .map_err(sql_err)?;
-        if let Ok(rows) = stmt.query_map(params![fts_query, raw_limit], |row| {
+        if let Ok(rows) = stmt.query_map(params![fts_strict_query, raw_limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)? as usize,
@@ -1238,8 +1315,68 @@ fn recall_sessions_with_conn(
                 row.get::<_, String>(3)?,
             ))
         }) {
-            for row in rows.flatten() {
-                raw_hits.push(row);
+            for (path, turn, bm25_raw, snippet) in rows.flatten() {
+                if seen_turns.insert((path.clone(), turn)) {
+                    let boosted_bm25 = if bm25_raw < 0.0 {
+                        bm25_raw * 1.55
+                    } else {
+                        -(0.1 * 1.55)
+                    };
+                    raw_hits.push((path, turn, boosted_bm25, snippet));
+                }
+            }
+        };
+    }
+
+    // Stage 2: if fewer than `limit` hits and >= 2 content tokens, run relaxed
+    // OR query ranked by BM25 + matched-term quorum boost.
+    if raw_hits.len() < limit && content_tokens.len() >= 2 {
+        let fts_or_query = fts_quote_tokens(&content_tokens, " OR ");
+        let mut stmt = conn
+            .prepare(
+                "SELECT exchanges_fts.session_path, exchanges_fts.turn_index,
+                        bm25(exchanges_fts, 0.0, 0.0, 2.5, 2.0, 1.0, 0.8) AS rank,
+                        snippet(exchanges_fts, -1, '[', ']', '…', 18),
+                        m.title, e.user_text, e.assistant_text, e.tools_summary
+                 FROM exchanges_fts
+                 JOIN allowed_sessions a ON a.session_path = exchanges_fts.session_path
+                 JOIN sessions_meta m ON m.session_path = exchanges_fts.session_path
+                 JOIN session_exchanges e
+                   ON e.session_path = exchanges_fts.session_path
+                  AND e.turn_index = exchanges_fts.turn_index
+                 WHERE exchanges_fts MATCH ?1
+                 ORDER BY rank
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        if let Ok(rows) = stmt.query_map(params![fts_or_query, raw_limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as usize,
+                row.get::<_, f64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        }) {
+            for (path, turn, bm25_raw, snippet, title, user, assistant, tools) in rows.flatten() {
+                if !seen_turns.insert((path.clone(), turn)) {
+                    continue;
+                }
+                let combined = format!("{title} {user} {assistant} {tools}").to_ascii_lowercase();
+                let matched_terms = content_tokens
+                    .iter()
+                    .filter(|tok| combined.contains(tok.as_str()))
+                    .count();
+                let quorum_mult = 1.0 + 0.55 * (matched_terms as f64 / content_tokens.len() as f64);
+                let boosted_bm25 = if bm25_raw < 0.0 {
+                    bm25_raw * quorum_mult
+                } else {
+                    -(0.1 * quorum_mult)
+                };
+                raw_hits.push((path, turn, boosted_bm25, snippet));
             }
         };
     }
@@ -2481,6 +2618,172 @@ mod tests {
         assert_eq!(qwen_recall.hits.len(), 1);
         assert_eq!(qwen_recall.hits[0].source, SessionSource::Qwen);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_word_conversational_query_relaxes_via_fts5_with_quorum_boost() {
+        let root = crate::test_support::temp_dir("session-recall-relax");
+        let state = root.join("state");
+        let home = root.join("home");
+        let repo = root.join("repo-tower");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Session A mentions "tower" and "dropping" (not the literal phrase "why did we drop tower").
+        record_morpheus_session_workspace(&state, "host", "drop-tower-decision", &repo).unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "drop-tower-decision",
+            PreviewRole::User,
+            None,
+            "Should we remove the tower middleware layer?",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "drop-tower-decision",
+            PreviewRole::Assistant,
+            Some("morpheus"),
+            "Yes, dropping tower cut compile time by 40% and simplified the HTTP client.",
+        )
+        .unwrap();
+        // Session B mentions only unrelated text.
+        record_morpheus_session_workspace(&state, "host", "unrelated-session", &repo).unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "unrelated-session",
+            PreviewRole::User,
+            None,
+            "Fix typo in README",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "unrelated-session",
+            PreviewRole::Assistant,
+            Some("morpheus"),
+            "Fixed the typo.",
+        )
+        .unwrap();
+
+        let resp = recall_sessions(
+            &state,
+            "host",
+            Some(&home),
+            &RecallOptions::for_repo("why did we drop tower", &repo),
+        )
+        .unwrap();
+        assert_eq!(resp.hits.len(), 1, "expected 1 hit, got {:?}", resp.hits);
+        assert_eq!(resp.hits[0].session_id, "drop-tower-decision");
+        assert!(
+            resp.hits[0]
+                .matched_snippet
+                .to_ascii_lowercase()
+                .contains("tower"),
+            "expected FTS5 snippet highlighting tower: {}",
+            resp.hits[0].matched_snippet
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage1_strict_and_outranks_stage2_partial_or() {
+        let root = crate::test_support::temp_dir("session-recall-and-vs-or");
+        let state = root.join("state");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Add unrelated background sessions so FTS5 BM25 IDF is positive.
+        for i in 0..5 {
+            let sid = format!("bg-session-{i}");
+            record_morpheus_session_workspace(&state, "host", &sid, &repo).unwrap();
+            append_morpheus_transcript_turn(
+                &state,
+                "host",
+                &sid,
+                PreviewRole::User,
+                None,
+                &format!("Refactor database migration helper number {i}."),
+            )
+            .unwrap();
+            append_morpheus_transcript_turn(
+                &state,
+                "host",
+                &sid,
+                PreviewRole::Assistant,
+                Some("morpheus"),
+                &format!("Completed migration cleanup {i}."),
+            )
+            .unwrap();
+        }
+
+        // Session A: strict AND match containing both "quantum" and "stabilizer".
+        record_morpheus_session_workspace(&state, "host", "strict-and-session", &repo).unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "strict-and-session",
+            PreviewRole::User,
+            None,
+            "Configure the quantum stabilizer parameters.",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "strict-and-session",
+            PreviewRole::Assistant,
+            Some("morpheus"),
+            "Updated quantum stabilizer settings.",
+        )
+        .unwrap();
+
+        // Session B: partial OR match repeating "quantum" heavily without "stabilizer".
+        record_morpheus_session_workspace(&state, "host", "partial-or-session", &repo).unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "partial-or-session",
+            PreviewRole::User,
+            None,
+            "quantum quantum quantum quantum quantum",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "partial-or-session",
+            PreviewRole::Assistant,
+            Some("morpheus"),
+            "quantum quantum quantum notes",
+        )
+        .unwrap();
+
+        let resp = recall_sessions(
+            &state,
+            "host",
+            Some(&home),
+            &RecallOptions::for_repo("quantum stabilizer", &repo),
+        )
+        .unwrap();
+        assert!(
+            resp.hits.len() >= 2,
+            "expected both sessions: {:?}",
+            resp.hits
+        );
+        assert_eq!(
+            resp.hits[0].session_id, "strict-and-session",
+            "Stage-1 strict AND hit must outrank Stage-2 partial OR hit: {:?}",
+            resp.hits
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

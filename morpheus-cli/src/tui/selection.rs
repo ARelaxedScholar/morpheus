@@ -101,7 +101,7 @@ fn line_chrome(line: &Line<'_>) -> usize {
             if let Some(span) = spans.next() {
                 let content = span.content.as_ref();
                 if LABEL_WORDS.contains(&content.trim()) && !content.trim().is_empty() {
-                    cols += content.len();
+                    cols += Span::raw(content).width();
                     // Exactly one padding or handoff badge may follow the
                     // label; anything else is real content.
                     if let Some(badge) = spans.next() {
@@ -110,7 +110,7 @@ fn line_chrome(line: &Line<'_>) -> usize {
                             && badge.len() <= 6
                             && badge.chars().all(|ch| ch == ' ');
                         if padding || matches!(badge.trim(), "◈" | "⚡") {
-                            cols += badge.len();
+                            cols += Span::raw(badge).width();
                         }
                     }
                 } else if !content.is_empty()
@@ -118,7 +118,7 @@ fn line_chrome(line: &Line<'_>) -> usize {
                     && content.chars().all(|ch| ch == ' ')
                 {
                     // Continuation rows of a user message: `▎      `.
-                    cols += content.len();
+                    cols += Span::raw(content).width();
                 }
             }
         }
@@ -177,7 +177,8 @@ fn columns_between(text: &str, start: usize, end: usize) -> usize {
     if start >= end {
         return 0;
     }
-    text[start..end]
+    text.get(start..end)
+        .unwrap_or_default()
         .graphemes(true)
         .map(|grapheme| Span::raw(grapheme).width())
         .sum()
@@ -281,12 +282,11 @@ impl TextSelection {
                 offset += count;
                 continue;
             }
-            let display = line.to_string();
+            let (display, rows) = wrap::visual_rows_with_text(line, rect.width);
             debug_assert!(
                 !display.contains('\t'),
                 "transcript rows must be tab-free before capture: {display:?}"
             );
-            let rows = wrap::visual_rows(line, rect.width);
             let chrome_end = chrome_end(&display, line_chrome(line));
             let separator = continuation_separator(line).unwrap_or("\n");
             for part in first..count {
@@ -297,7 +297,10 @@ impl TextSelection {
                 let Some(row) = rows.get(part).copied() else {
                     break;
                 };
-                let mut text = display[row.start..row.end].to_owned();
+                let mut text = display
+                    .get(row.start..row.end)
+                    .unwrap_or_default()
+                    .to_owned();
                 if part + 1 == count {
                     // Last defence against a producer that still pads a row.
                     text.truncate(text.trim_end_matches([' ', '\t']).len());
@@ -313,7 +316,10 @@ impl TextSelection {
                     // A narrow pane can wrap inside the gutter itself: the
                     // dropped whitespace after `▎` is chrome, not content.
                     let gap_start = rows[part - 1].end.max(chrome_end.min(row.start));
-                    display[gap_start..row.start].to_owned()
+                    display
+                        .get(gap_start..row.start)
+                        .unwrap_or_default()
+                        .to_owned()
                 };
                 self.gutters.insert(top + relative, gutter);
                 self.rows.insert(
@@ -900,5 +906,49 @@ mod tests {
             );
             assert!(copied.contains("f(x) = x² + 1"), "width {width}: {copied}");
         }
+    }
+
+    #[test]
+    fn embedded_newlines_in_spans_never_panic_on_selection() {
+        let lines = vec![
+            Line::from(vec![
+                Span::raw("▎   "),
+                Span::raw("goal  "),
+                Span::raw(
+                    "Audit the compatibility changes and verify all gates. Do not edit any files.\n\n1. Inspect git status and git diff in both repos:\n- verify clean",
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw("▎ "),
+                Span::raw("detail line 1\r\ndetail line 2\r\ndetail line 3"),
+            ]),
+        ];
+        for width in [12u16, 28, 60, 120] {
+            let copied = select_all(lines.clone(), width);
+            assert!(
+                copied.contains("Audit the compatibility"),
+                "width {width}: {copied}"
+            );
+            assert!(copied.contains("verify clean"), "width {width}: {copied}");
+            assert!(copied.contains("detail line 3"), "width {width}: {copied}");
+        }
+    }
+
+    #[test]
+    fn handoff_badge_chrome_counts_display_columns_not_utf8_bytes() {
+        let p = TuiPalette::morpheus();
+        let mut lines = Vec::new();
+        crate::tui::render_entry(
+            &mut lines,
+            &crate::tui::EntryKind::ReplayedUser {
+                text: "hello world\nsecond line".into(),
+                in_handoff: true,
+            },
+            &p,
+            false,
+            crate::tui::HistoryViewMode::Full,
+            80,
+        );
+        assert_eq!(select_all(lines, 80), "hello world\nsecond line");
     }
 }

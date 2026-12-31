@@ -230,9 +230,81 @@ Until that eval exists, a fine-tune is a slower, less predictable copy of a
 ## Cost
 
 A zero-card profile pays one `readdir` per turn. A 200-card profile adds
-~3.7 ms to a 41 ms warm turn (measured in [`perf.md`](perf.md)). If a profile
-ever reaches thousands of cards, the escape hatch is a one-file digest written
-on promotion — not a second store, and not a daemon.
+~3.7 ms to a 41 ms warm turn (measured in [`perf.md`](perf.md)).
+
+## Memory v2: Epistemic Kernel, Bi-Temporal Claims, Consolidation, and `memory://` URIs
+
+Memory v2 extends the original Mark-promoted card store with a formally verified epistemic kernel (`morpheus-core/src/memory.rs`), an append-only bi-temporal claims log, editable Tier-2 peer cards, a disposable WAL SQLite projection, Gear-1/Gear-2 derivation, and zero-schema-overhead `memory://` virtual URIs.
+
+### Verified Epistemic Authority Lattice (`morpheus-core::memory`)
+
+Every Tier-1 claim carries a lattice-ordered authority level:
+`Derived (0) < Observed (1) < Verified (2) < Operator (3)`.
+
+- **Admission (`admit_claim`)**: `Operator` requires direct operator provenance (`operator_direct = true`); `Verified` requires a promotable deterministic Mark (`MarkState::Marked`) plus an evidence reference; `Observed` and `Derived` require a non-empty `evidence_ref`.
+- **Synthesis ceiling (`synthesized_authority`)**: LLM synthesis always yields `Derived`; deterministic synthesis yields `min(Observed, min(a, b))`. Synthesis can never mint `Verified` or `Operator`.
+- **Bi-temporal lifecycle (`apply_supersede_or_contest`, `apply_forget`)**: Equal-or-higher authority challengers close the target at `valid_until_ms = Some(at_ms)` (`Superseded`), preserving historical validity on `[valid_from_ms, at_ms)`. Strictly lower-authority challengers can only mark a live claim `Contested` (`valid_until_ms = None`), never closing, expiring, or forgetting it.
+
+### Zero-Orphan Versioning Contract
+
+On-disk state under `<profile_root>/memory/`:
+
+- `memory/manifest.json`: records `store_version`, `min_reader_version`, `cards_v`, `claims_event_v`, `peers_v`, `workspace_aliases`, and `migration_receipts`. Unknown JSON fields are preserved across reads and writes.
+- Compatibility gate (`evaluate_store_compat`): if `reader_version < min_reader_version`, the store opens in `ReadOnlyLegacyFallback` and refuses all mutations. If `store_version < reader_version`, `morpheus memory migrate` snapshots pre-migration state to `handles/<sha256>.blob`, records a `MigrationReceipt`, and rebuilds the disposable index.
+- `memory/claims/events.jsonl`: append-only bi-temporal event log (`assert`, `supersede_or_contest`, `forget`, `touch`, `compact_checkpoint`). Unrecognized future event variants survive replay and receipt-chained compaction untouched.
+- `memory/peers/operator.md` and `memory/peers/workspaces/<ws_id>.md`: editable Markdown peer cards (capped at `PEER_CARD_MAX_CHARS = 1600`), preserving unknown YAML frontmatter keys while updating `updated_unix_ms` and `source_watermark`.
+- `<profile_root>/.morpheus/memory.sqlite`: disposable WAL projection with dual FTS5 (`memory_prose_fts` + `memory_code_fts`), `claim_anchors`, `claim_vectors`, and an O(1) `memory.stamp` freshness gate. Deleting it is always safe; it rebuilds cleanly from plaintext.
+- Git-root workspace identity (`ws-<16-hex>`): derived from normalized `origin` URL and root commit SHA, so memory survives directory moves and git worktrees seamlessly.
+
+### Gear-1 Deterministic Deriver & Gear-2 Opt-In Consolidator (`/dream`)
+
+- **Gear-1 (always-on, 0 LLM tokens, < 1 ms)**: runs best-effort at successful turn completion in `builtin_loop.rs` (completely skipped in `--read-only` mode and `ReadOnlyLegacyFallback`). Deterministically extracts `[observed]` claims with content-hash dedup tags (`dedup:<sha256_16>`) and live `FileAnchor`s (`rel_path` + `sig:<len>:<mtime_ns>`):
+  - Operator steering and correction cues (`actually,`, `instead of`, `don't use`, `always use`, `never `, `[MORPHEUS STEER]`, `remember that`)
+  - Extinguished error-fix sequences (`error -> file edit -> passing command/verification`)
+  - Multi-file co-edit clusters (`2..=6` workspace files edited together in a successful turn)
+  - Session exchange derivation (`evidence_ref = "session://<id>/turns/<n>"`)
+- **Gear-2 (opt-in off-hot-path consolidator, `morpheus memory consolidate` / TUI `/dream`)**: never runs on turn dispatch. Runs Gear-1 across recent workspace sessions, optionally invokes a lower-tier BYOK distiller (`temperature = 0.0`, strict bounded JSON, cleanly falling back to deterministic Gear-1 compilation when no key or `--no-llm` is set) to emit `[derived]` claims and candidate supersessions routed strictly through `supersede_or_contest_claim`, and recompiles `peers/operator.md` and `peers/workspaces/<ws_id>.md`.
+
+### Level-1 `memory://` Virtual URIs (0 Extra Tool Schema Tokens)
+
+Accessible directly through the existing built-in `read` and `search` tools (honoring `--read-only` with zero disk mutations):
+
+| Tool & URI | Returns |
+|---|---|
+| `read("memory://")` or `read("memory://status")` | Store version, compat mode, `workspace_id`, card/claim counts, peer card presence, stale anchor count |
+| `read("memory://operator")` or `read("memory://profile")` | Operator peer card + active operator claims and notes |
+| `read("memory://workspace")` | Workspace peer card + active workspace claims with `[stale: ...]` badges |
+| `read("memory://file/<rel_path>[?neighbors=1]")` | Claims and cards anchored to `<rel_path>`, optionally expanded with RepoAtlas 1-hop neighbors |
+| `read("memory://decisions")` | Active/contested operator, verified, and architectural claims |
+| `read("memory://history[?as_of=<unix_ms\|YYYY-MM-DD>&limit=N]")` | Bi-temporal timeline including superseded and forgotten claims |
+| `search(path="memory://[?limit=N&history=1&as_of=<ts>&file=<path>&scope=all&sessions=1]", pattern=...)` | Hybrid RRF search across cards, bi-temporal claims, and optional `session://` transcripts |
+
+### Memory v2 CLI & TUI Commands
+
+All `morpheus memory` subcommands support `--json`:
+
+| Command | Purpose |
+|---|---|
+| `morpheus memory status` | Store version, compat mode, workspace ID, counts, and stale anchors |
+| `morpheus memory query <QUERY> [--limit N] [--history] [--as-of TS] [--file PATH] [--sessions] [--scope-all]` | Hybrid RRF recall across cards, claims, and optional sessions |
+| `morpheus memory consolidate [--model auto\|ID] [--provider NAME] [--base-url URL] [--no-llm] [--compact]` | Run Gear-1/Gear-2 consolidation and recompile peer cards |
+| `morpheus memory migrate` | Migrate store schema to current version with pre-migration receipt snapshot |
+| `morpheus memory compact` | Receipt-chained compaction of `memory/claims/events.jsonl` |
+| `morpheus memory export [--out PATH]` | Export portable versioned memory bundle JSON |
+| `morpheus memory import <PATH>` | Import portable bundle after verifying all SHA-256 handles |
+| `morpheus memory peer [operator\|workspace]` | Inspect compiled peer cards |
+| `morpheus memory file <PATH> [--neighbors]` | Inspect claims and cards anchored to a workspace file |
+| `/dream [model=auto\|ID] [compact]` | Run off-hot-path consolidation from the TUI |
+
+### Measured Release Warm Prefetch Latency
+
+Measured via `cargo test --release -p morpheus-runtime memory_prefetch_latency_scaling -- --ignored --nocapture` (200 cards + scaling Tier-1 claims, 40 samples per scale, 0 extra processes, budget `p95 < 1.50 ms` in release):
+
+| Claims | Cards | Median | p95 |
+|---:|---:|---:|---:|
+| 0 | 200 | 117 us (0.117 ms) | 165 us (0.165 ms) |
+| 500 | 200 | 355 us (0.355 ms) | 829 us (0.829 ms) |
+| 10,000 | 200 | 494 us (0.494 ms) | 560 us (0.560 ms) |
 
 ## Optimizer-facing Self-Improvement Memory (SIM, `arXiv:2611.18856v2`)
 

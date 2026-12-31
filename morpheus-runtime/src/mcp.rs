@@ -1657,6 +1657,12 @@ pub struct McpToolInfo {
     /// MCP tool annotation. Read-only roles only see tools that declare it.
     #[serde(default)]
     pub read_only: bool,
+    /// True when the raw schema advertised by the MCP server required RE2
+    /// regex sanitization (e.g. Perl lookaround `(?!`). Used to exclude known
+    /// non-RE2 servers from raw ACP `params.mcpServers` forwarding with zero
+    /// extra cold spawns on the hot path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_non_re2_schema: bool,
 }
 
 /// One ranked search hit returned by [`McpRegistry::search_tools`].
@@ -1697,7 +1703,7 @@ impl McpToolInfo {
             .cloned()
             .filter(Value::is_object)
             .unwrap_or_else(default_input_schema);
-        let input_schema = sanitize_mcp_input_schema(&raw_schema);
+        let (input_schema, had_non_re2_schema) = sanitize_mcp_input_schema_tracked(&raw_schema);
         let read_only = value
             .pointer("/annotations/readOnlyHint")
             .and_then(Value::as_bool)
@@ -1708,6 +1714,7 @@ impl McpToolInfo {
             description,
             input_schema,
             read_only,
+            had_non_re2_schema,
         })
     }
 }
@@ -2873,6 +2880,11 @@ struct DiskToolCache {
     /// broken entry costs one probe per TTL instead of one per process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// True when any raw tool schema advertised by this server required RE2
+    /// sanitization. Persisted so hot-path ACP forwarding can exclude known
+    /// non-RE2 servers without spawning them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_non_re2_schema: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -3175,11 +3187,20 @@ fn read_disk_tools_in(
     }
     match cache.error {
         Some(error) => Some(Err(error)),
-        None => Some(Ok(sanitize_tool_info_vec(cache.tools))),
+        None => {
+            let mut tools = sanitize_tool_info_vec(cache.tools);
+            if cache.has_non_re2_schema && !tools.iter().any(|t| t.had_non_re2_schema) {
+                if let Some(first) = tools.first_mut() {
+                    first.had_non_re2_schema = true;
+                }
+            }
+            Some(Ok(tools))
+        }
     }
 }
 
 fn write_disk_tools_in(dir: &Path, key: &str, tools: &[McpToolInfo]) {
+    let has_non_re2_schema = tools.iter().any(|tool| tool.had_non_re2_schema);
     write_disk_tool_cache(
         dir,
         key,
@@ -3187,6 +3208,7 @@ fn write_disk_tools_in(dir: &Path, key: &str, tools: &[McpToolInfo]) {
             fetched_at_unix_s: crate::now_unix_ms() / 1000,
             tools: tools.to_vec(),
             error: None,
+            has_non_re2_schema,
         },
     );
 }
@@ -3199,6 +3221,7 @@ fn write_disk_tool_failure_in(dir: &Path, key: &str, error: &str) {
             fetched_at_unix_s: crate::now_unix_ms() / 1000,
             tools: Vec::new(),
             error: Some(error.to_string()),
+            has_non_re2_schema: false,
         },
     );
 }
@@ -3285,6 +3308,21 @@ fn cached_tools_without_connect(server: &McpServer) -> Option<Vec<McpToolInfo>> 
         }
     }
     None
+}
+
+/// Return `true` when cached tool metadata (in-memory or on-disk, never
+/// spawning the server) shows that `server` advertised a non-RE2 JSON Schema
+/// regex that required sanitization.
+pub fn server_has_cached_non_re2_schema(server: &McpServer) -> bool {
+    cached_tools_without_connect(server)
+        .is_some_and(|tools| tools.iter().any(|tool| tool.had_non_re2_schema))
+}
+
+#[cfg(test)]
+pub(crate) fn seed_tool_cache_for_test(server: &McpServer, tools: Vec<McpToolInfo>) {
+    if let Ok(mut cache) = tool_cache().lock() {
+        cache.insert(server.fingerprint(), (Instant::now(), tools));
+    }
 }
 
 fn is_in_failure_cache(server: &McpServer) -> bool {
@@ -4102,7 +4140,9 @@ fn sanitize_component(raw: &str) -> String {
 
 fn sanitize_tool_info_vec(mut tools: Vec<McpToolInfo>) -> Vec<McpToolInfo> {
     for tool in &mut tools {
-        tool.input_schema = sanitize_mcp_input_schema(&tool.input_schema);
+        let (clean, modified) = sanitize_mcp_input_schema_tracked(&tool.input_schema);
+        tool.input_schema = clean;
+        tool.had_non_re2_schema |= modified;
     }
     tools
 }
@@ -4113,12 +4153,25 @@ fn sanitize_tool_info_vec(mut tools: Vec<McpToolInfo>) -> Vec<McpToolInfo> {
 /// are stripped before provider or ACP toolbox compilers reject the whole tool,
 /// while preserving all valid RE2 patterns and every sibling schema field.
 pub fn sanitize_mcp_input_schema(schema: &Value) -> Value {
-    sanitize_schema_node(schema, false, 0)
+    sanitize_mcp_input_schema_tracked(schema).0
+}
+
+/// Same as [`sanitize_mcp_input_schema`], also returning `true` when at least
+/// one non-RE2 or invalid regex pattern was stripped from the schema.
+pub fn sanitize_mcp_input_schema_tracked(schema: &Value) -> (Value, bool) {
+    let mut modified = false;
+    let clean = sanitize_schema_node(schema, false, 0, &mut modified);
+    (clean, modified)
 }
 
 const MAX_SCHEMA_SANITIZE_DEPTH: usize = 64;
 
-fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usize) -> Value {
+fn sanitize_schema_node(
+    value: &Value,
+    is_named_subschema_map: bool,
+    depth: usize,
+    modified: &mut bool,
+) -> Value {
     if depth > MAX_SCHEMA_SANITIZE_DEPTH {
         return value.clone();
     }
@@ -4126,7 +4179,7 @@ fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usiz
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| sanitize_schema_node(item, false, depth + 1))
+                .map(|item| sanitize_schema_node(item, false, depth + 1, modified))
                 .collect(),
         ),
         Value::Object(map) => {
@@ -4137,7 +4190,7 @@ fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usiz
                 for (name, subschema) in map {
                     out.insert(
                         name.clone(),
-                        sanitize_schema_node(subschema, false, depth + 1),
+                        sanitize_schema_node(subschema, false, depth + 1, modified),
                     );
                 }
                 return Value::Object(out);
@@ -4149,7 +4202,11 @@ fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usiz
                         if let Some(pat) = val.as_str() {
                             if is_valid_re2_pattern(pat) {
                                 out.insert(key.clone(), Value::String(pat.to_string()));
+                            } else {
+                                *modified = true;
                             }
+                        } else {
+                            *modified = true;
                         }
                     }
                     "patternProperties" => {
@@ -4159,8 +4216,10 @@ fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usiz
                                 if is_valid_re2_pattern(pat_key) {
                                     clean_map.insert(
                                         pat_key.clone(),
-                                        sanitize_schema_node(subschema, false, depth + 1),
+                                        sanitize_schema_node(subschema, false, depth + 1, modified),
                                     );
+                                } else {
+                                    *modified = true;
                                 }
                             }
                             if !clean_map.is_empty() {
@@ -4170,10 +4229,16 @@ fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usiz
                     }
                     "properties" | "$defs" | "definitions" | "dependentSchemas"
                     | "dependencies" => {
-                        out.insert(key.clone(), sanitize_schema_node(val, true, depth + 1));
+                        out.insert(
+                            key.clone(),
+                            sanitize_schema_node(val, true, depth + 1, modified),
+                        );
                     }
                     _ => {
-                        out.insert(key.clone(), sanitize_schema_node(val, false, depth + 1));
+                        out.insert(
+                            key.clone(),
+                            sanitize_schema_node(val, false, depth + 1, modified),
+                        );
                     }
                 }
             }
@@ -5363,6 +5428,7 @@ for line in sys.stdin:
             description: "find it".into(),
             input_schema: json!({"type": "object"}),
             read_only: true,
+            had_non_re2_schema: false,
         }];
         write_disk_tools_in(&dir, "fresh", &tools);
         let loaded = read_disk_tools_in(&dir, "fresh")
@@ -5374,6 +5440,7 @@ for line in sys.stdin:
             fetched_at_unix_s: 0,
             tools: tools.clone(),
             error: None,
+            has_non_re2_schema: false,
         };
         std::fs::write(dir.join("stale.json"), serde_json::to_vec(&stale).unwrap()).unwrap();
         assert!(read_disk_tools_in(&dir, "stale").is_none());
@@ -5507,6 +5574,7 @@ for line in sys.stdin:
             description: description.to_string(),
             input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
             read_only,
+            had_non_re2_schema: false,
         }
     }
 
@@ -6162,5 +6230,77 @@ done
             clean.pointer("/properties/pattern/type"),
             Some(&json!("string"))
         );
+    }
+
+    #[test]
+    fn non_re2_schema_flag_tracks_sanitization_and_persists_in_disk_cache() {
+        let dir = temp_dir("mcp-non-re2-cache");
+        let bad_tool = McpToolInfo::from_value(&json!({
+            "name": "chat_sendDm",
+            "description": "Send DM",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "email": {
+                        "type": "string",
+                        "pattern": "^(?!\\s*$).+"
+                    }
+                }
+            }
+        }))
+        .expect("parse bad_tool");
+        assert!(bad_tool.had_non_re2_schema);
+        assert!(bad_tool
+            .input_schema
+            .pointer("/properties/email/pattern")
+            .is_none());
+
+        let good_tool = McpToolInfo::from_value(&json!({
+            "name": "list_files",
+            "description": "List",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-]+$"
+                    }
+                }
+            }
+        }))
+        .expect("parse good_tool");
+        assert!(!good_tool.had_non_re2_schema);
+
+        write_disk_tools_in(&dir, "bad", std::slice::from_ref(&bad_tool));
+        let raw_json: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("bad.json")).unwrap()).unwrap();
+        assert_eq!(raw_json["has_non_re2_schema"], json!(true));
+        let loaded_bad = read_disk_tools_in(&dir, "bad").unwrap().unwrap();
+        assert!(loaded_bad.iter().any(|t| t.had_non_re2_schema));
+
+        write_disk_tools_in(&dir, "good", std::slice::from_ref(&good_tool));
+        let loaded_good = read_disk_tools_in(&dir, "good").unwrap().unwrap();
+        assert!(loaded_good.iter().all(|t| !t.had_non_re2_schema));
+
+        // Legacy DiskToolCache JSON without `has_non_re2_schema` still loads cleanly.
+        let legacy = json!({
+            "fetched_at_unix_s": crate::now_unix_ms() / 1000,
+            "tools": [{
+                "name": "legacy_tool",
+                "description": "ok",
+                "input_schema": {"type": "object"},
+                "read_only": true
+            }]
+        });
+        std::fs::write(
+            dir.join("legacy.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let loaded_legacy = read_disk_tools_in(&dir, "legacy").unwrap().unwrap();
+        assert_eq!(loaded_legacy.len(), 1);
+        assert!(!loaded_legacy[0].had_non_re2_schema);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

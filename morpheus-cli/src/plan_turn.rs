@@ -3266,4 +3266,143 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
     }
+
+    #[test]
+    fn incremental_chain_runs_six_plus_actions_and_cancellation_stops_immediately() {
+        let dir = temp_dir("plan-turn-6plus");
+        let script = dir.join("fake-worker.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"verdict\":\"PASS\",\"findings\":[]}'\n",
+        );
+        let config = plan_test_config(Some(script));
+
+        // 1) Six distinct incremental actions run cleanly without any 4-action cap.
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: config.clone(),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: None,
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
+        };
+        let mut turn_idx = 0usize;
+        let res = run_plan_round_with_options(
+            "complete 6 incremental steps",
+            "complete 6 incremental steps",
+            &config,
+            |_, _| {
+                turn_idx += 1;
+                let text = if turn_idx <= 6 {
+                    let role = if turn_idx % 2 == 1 {
+                        "implementer"
+                    } else {
+                        "reviewer"
+                    };
+                    serde_json::json!({
+                        "action": "delegate",
+                        "role": role,
+                        "task": format!("step {turn_idx}")
+                    })
+                    .to_string()
+                } else {
+                    "All 6 incremental actions completed and verified.".to_string()
+                };
+                Ok(NativeTurn {
+                    request_id: format!("req-{turn_idx}"),
+                    status_code: Some(0),
+                    stdout: text.clone(),
+                    text,
+                    stderr: String::new(),
+                    metrics: ShapedMetrics {
+                        output_prefix_tokens: 0,
+                        elided_tokens: 0,
+                    },
+                })
+            },
+            &mut runner,
+            PlanRunOptions::default(),
+        )
+        .unwrap();
+        match res {
+            OrchestrationResult::Executed {
+                outcome, synthesis, ..
+            } => {
+                assert_eq!(outcome.steps.len(), 6, "all 6 actions must execute");
+                assert_eq!(synthesis.status_code, Some(0));
+                assert!(synthesis
+                    .text
+                    .contains("All 6 incremental actions completed"));
+            }
+            other => panic!("expected Executed with 6 steps, got {other:?}"),
+        }
+
+        // 2) Cancellation mid-chain stops immediately before dispatching further actions.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let mut cancel_runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: config.clone(),
+            progress: None,
+            cancel,
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: None,
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
+        };
+        let mut cancel_turns = 0usize;
+        let cancelled_res = run_plan_round_with_options(
+            "cancel after 2 actions",
+            "cancel after 2 actions",
+            &config,
+            |_, _| {
+                cancel_turns += 1;
+                if cancel_turns == 3 {
+                    cancel_trigger.store(true, Ordering::SeqCst);
+                }
+                let text = serde_json::json!({
+                    "action": "delegate",
+                    "role": "implementer",
+                    "task": format!("work item {cancel_turns}")
+                })
+                .to_string();
+                Ok(NativeTurn {
+                    request_id: format!("creq-{cancel_turns}"),
+                    status_code: Some(0),
+                    stdout: text.clone(),
+                    text,
+                    stderr: String::new(),
+                    metrics: ShapedMetrics {
+                        output_prefix_tokens: 0,
+                        elided_tokens: 0,
+                    },
+                })
+            },
+            &mut cancel_runner,
+            PlanRunOptions::default(),
+        )
+        .unwrap();
+        match cancelled_res {
+            OrchestrationResult::Executed {
+                outcome, synthesis, ..
+            } => {
+                assert_eq!(
+                    outcome.steps.len(),
+                    2,
+                    "cancellation must stop before dispatching action 3"
+                );
+                assert_eq!(synthesis.text, "[cancelled]");
+                assert_eq!(synthesis.status_code, Some(1));
+            }
+            other => panic!("expected cancelled Executed, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
