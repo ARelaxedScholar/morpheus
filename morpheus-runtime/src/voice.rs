@@ -7,22 +7,25 @@
 //!   `rec`, or `ffmpeg`) with stderr suppressed so TUI output is never corrupted.
 //! - Live audio metrics (RMS + 3 frequency bands) are published via a single
 //!   lock-free `AtomicU64` so the 60 fps 4D Pentachoron never blocks.
-//! - Free-first STT: one OpenAI-compatible HTTP multipart adapter over existing
-//!   `ureq` supports local `whisper-server` ($0 offline), Groq free tier
-//!   (`whisper-large-v3-turbo`), and OpenAI BYOK (`gpt-4o-transcribe`).
+//! - Free-first, one-process-first STT: in-process pure-Rust `tinyasr`
+//!   (`TelegramMessenger/TinyASR`) is the default local backend ($0 offline,
+//!   zero daemon, zero child processes), with local `whisper-server`, Groq
+//!   free tier (`whisper-large-v3-turbo`), OpenAI BYOK (`gpt-4o-transcribe`),
+//!   and `MORPHEUS_STT_URL` as clean fallbacks.
 
 use crate::error::{Result, RuntimeError};
 use crate::secrets::SecretStore;
 use crate::stash::{StashAction, StashTargetMode};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Standard PCM sample rate expected by Whisper/Groq/OpenAI/Deepgram.
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
@@ -1075,21 +1078,37 @@ pub fn snap_and_parse_intent(raw: &str, lexicon: &RepoLexicon) -> VoiceIntent {
         text = replace_case_insensitive(&text, bad, good);
     }
 
-    // 2. Spoken slash command at the start ("slash diff", "slash worktree foo").
+    // 2. Spoken slash command at the start ("slash diff", "Slash diff.", "Slash undo...",
+    //    "Slash swap codex.", "Slash worktree auth-fix!").
     let lower = text.to_ascii_lowercase();
     for cmd in [
         "worktree", "diff", "undo", "naked", "plan", "stash", "skills", "resume", "models", "swap",
         "status", "verify", "help",
     ] {
         let prefix = format!("slash {cmd}");
-        if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
-            let rest = text[prefix.len()..].trim_start();
-            text = if rest.is_empty() {
-                format!("/{cmd}")
-            } else {
-                format!("/{cmd} {rest}")
-            };
-            break;
+        if let Some(after_prefix) = lower.strip_prefix(&prefix) {
+            let boundary_ok = after_prefix.is_empty()
+                || after_prefix.starts_with(char::is_whitespace)
+                || after_prefix
+                    .trim_start_matches(['.', '?', '!', ','])
+                    .is_empty()
+                || (after_prefix.starts_with(',')
+                    && after_prefix[1..].starts_with(char::is_whitespace));
+            if boundary_ok {
+                let rest = text[prefix.len()..]
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '.' | '?' | '!' | ',')
+                    })
+                    .trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '.' | '?' | '!' | ',')
+                    });
+                text = if rest.is_empty() {
+                    format!("/{cmd}")
+                } else {
+                    format!("/{cmd} {rest}")
+                };
+                break;
+            }
         }
     }
 
@@ -1188,7 +1207,7 @@ fn snap_spoken_extensions(input: &str, file_index: &[String]) -> String {
     let mut i = 0;
     while i < tokens.len() {
         if i + 2 < tokens.len() && tokens[i + 1].eq_ignore_ascii_case("dot") {
-            let ext_raw = tokens[i + 2].trim_end_matches([',', '.', ';', '?']);
+            let ext_raw = tokens[i + 2].trim_end_matches([',', '.', ';', '?', '!']);
             let trailing = &tokens[i + 2][ext_raw.len()..];
             if matches!(
                 ext_raw.to_ascii_lowercase().as_str(),
@@ -1284,13 +1303,970 @@ fn extract_harness_directive(input: &str) -> Option<(String, String)> {
     None
 }
 
-/// Configuration for the OpenAI-compatible HTTP STT adapter.
+/// Configuration for an STT backend (in-process `tinyasr` or OpenAI-compatible HTTP).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SttEndpoint {
     pub label: String,
     pub url: String,
     pub model: String,
     pub api_key: Option<String>,
+}
+
+/// Default HuggingFace `TelegramMessenger/TinyASR` English model pack.
+pub const DEFAULT_TINYASR_PACK: &str = "en-es-it-pt";
+/// Required Silero VAD ONNX file name used by `tinyasr`.
+pub const TINYASR_SILERO_VAD_FILE: &str = "silero_vad.onnx";
+/// Endpoint label for the in-process pure-Rust TinyASR backend.
+pub const TINYASR_ENDPOINT_LABEL: &str = "local-tinyasr";
+/// Sentinel URL for the in-process pure-Rust TinyASR backend.
+pub const TINYASR_ENDPOINT_URL: &str = "in-process://tinyasr";
+
+const TINYASR_HF_MODELS_BASE_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
+const MAX_TINYASR_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TINYASR_DECOMPRESSED_ASR_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TINYASR_DECOMPRESSED_VAD_BYTES: u64 = 32 * 1024 * 1024;
+
+const TINYASR_STATE_IDLE: u8 = 0;
+const TINYASR_STATE_DOWNLOADING: u8 = 1;
+const TINYASR_STATE_LOADING: u8 = 2;
+const TINYASR_STATE_READY: u8 = 3;
+
+const TINYASR_MAX_REDIRECTS: usize = 5;
+const TINYASR_LEAD_SILENCE_SAMPLES: usize = 3_200; // ~200 ms at 16 kHz
+const TINYASR_TRAIL_SILENCE_SAMPLES: usize = 8_000; // ~500 ms at 16 kHz
+const TINYASR_SHORT_CLIP_MAX_SAMPLES: usize = 32_000; // 2.0 s at 16 kHz
+
+static TINYASR_LOAD_STATE: AtomicU8 = AtomicU8::new(TINYASR_STATE_IDLE);
+
+struct LoadStateGuard {
+    armed: bool,
+}
+
+impl LoadStateGuard {
+    fn enter(state: u8) -> Self {
+        TINYASR_LOAD_STATE.store(state, Ordering::Release);
+        Self { armed: true }
+    }
+
+    fn finish_ready(mut self) {
+        TINYASR_LOAD_STATE.store(TINYASR_STATE_READY, Ordering::Release);
+        self.armed = false;
+    }
+}
+
+impl Drop for LoadStateGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            TINYASR_LOAD_STATE.store(TINYASR_STATE_IDLE, Ordering::Release);
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileFingerprint {
+    fn capture(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            RuntimeError::Adapter(format!("stat TinyASR file {}: {e}", path.display()))
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn matches_disk(&self) -> bool {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return false;
+        };
+        meta.len() == self.len && meta.modified().ok() == self.modified
+    }
+}
+
+struct CachedTinyAsr {
+    asr: FileFingerprint,
+    vad: FileFingerprint,
+    models: Arc<tinyasr::Models>,
+}
+
+impl CachedTinyAsr {
+    fn matches_files(&self, asr: &FileFingerprint, vad: &FileFingerprint) -> bool {
+        &self.asr == asr && &self.vad == vad
+    }
+
+    fn matches_disk(&self) -> bool {
+        self.asr.matches_disk() && self.vad.matches_disk()
+    }
+}
+
+static TINYASR_CACHE: OnceLock<Mutex<Option<CachedTinyAsr>>> = OnceLock::new();
+static TINYASR_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Discovered local TinyASR model files (`asr` `.tzf`/`.tzf.gz` and Silero VAD `.onnx`/`.onnx.gz`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTinyAsrFiles {
+    pub asr: PathBuf,
+    pub vad: PathBuf,
+}
+
+/// Optional UI status hint while TinyASR is downloading or loading on first use.
+pub fn tinyasr_status_hint() -> Option<&'static str> {
+    match TINYASR_LOAD_STATE.load(Ordering::Acquire) {
+        TINYASR_STATE_DOWNLOADING => Some("downloading tinyasr model..."),
+        TINYASR_STATE_LOADING => Some("loading tinyasr model..."),
+        _ => None,
+    }
+}
+
+fn tinyasr_is_cached() -> bool {
+    TINYASR_CACHE.get().is_some_and(|m| {
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(CachedTinyAsr::matches_disk)
+    })
+}
+
+fn stt_backend_prefers_whisper() -> bool {
+    std::env::var("MORPHEUS_STT_BACKEND")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("whisper"))
+}
+
+fn tinyasr_downloads_allowed_with_env(allow_in_test: bool, no_download_val: Option<&str>) -> bool {
+    if !allow_in_test {
+        return false;
+    }
+    match no_download_val {
+        Some(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => true,
+    }
+}
+
+fn tinyasr_downloads_allowed() -> bool {
+    let no_download = std::env::var("MORPHEUS_TINYASR_NO_DOWNLOAD").ok();
+    tinyasr_downloads_allowed_with_env(!cfg!(test), no_download.as_deref())
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if !suffix.is_ascii() {
+        return None;
+    }
+    let s_bytes = s.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    if s_bytes.len() < suffix_bytes.len() {
+        return None;
+    }
+    let split = s_bytes.len() - suffix_bytes.len();
+    if s_bytes[split..].eq_ignore_ascii_case(suffix_bytes) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
+
+fn strip_tinyasr_extension(name: &str) -> Option<&str> {
+    strip_ascii_suffix_ignore_case(name, ".tzf.gz")
+        .or_else(|| strip_ascii_suffix_ignore_case(name, ".tzf"))
+}
+
+fn validate_tinyasr_pack_stem(stem: &str) -> Option<String> {
+    if stem.is_empty()
+        || stem.len() > 64
+        || stem.starts_with('-')
+        || stem.starts_with('.')
+        || stem.ends_with('.')
+        || stem.contains("..")
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+fn sanitize_tinyasr_pack(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stem = strip_tinyasr_extension(trimmed).unwrap_or(trimmed);
+    validate_tinyasr_pack_stem(stem)
+}
+
+fn tinyasr_pack_name_from_path(asr_path: &Path) -> Option<String> {
+    let name = asr_path.file_name()?.to_str()?;
+    let stem = strip_tinyasr_extension(name)?;
+    validate_tinyasr_pack_stem(stem)
+}
+
+fn active_tinyasr_pack() -> String {
+    std::env::var("MORPHEUS_TINYASR_PACK")
+        .ok()
+        .and_then(|v| sanitize_tinyasr_pack(&v))
+        .unwrap_or_else(|| DEFAULT_TINYASR_PACK.to_string())
+}
+
+fn tinyasr_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_data).join("morpheus/tinyasr"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        let local_share = home.join(".local/share/morpheus/tinyasr");
+        if !dirs.contains(&local_share) {
+            dirs.push(local_share);
+        }
+        let cache_dir = home.join(".cache/morpheus/tinyasr");
+        if !dirs.contains(&cache_dir) {
+            dirs.push(cache_dir);
+        }
+    }
+    dirs
+}
+
+fn default_tinyasr_install_dir() -> Result<PathBuf> {
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg_data).join("morpheus/tinyasr"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            RuntimeError::Adapter(
+                "cannot resolve TinyASR cache directory: HOME and XDG_DATA_HOME are unset".into(),
+            )
+        })?;
+    Ok(home.join(".local/share/morpheus/tinyasr"))
+}
+
+fn find_vad_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in ["silero_vad.onnx", "silero_vad.onnx.gz"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_asr_in_dirs(dirs: &[PathBuf], preferred_pack: &str, strict_pack: bool) -> Option<PathBuf> {
+    // 1. Fast O(1) exact lowercase stat check across all search directories (preferring uncompressed .tzf).
+    for dir in dirs {
+        for ext in [".tzf", ".tzf.gz"] {
+            let candidate = dir.join(format!("{preferred_pack}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Scan directory entries using canonical pack names (`tinyasr_pack_name_from_path`).
+    //    Entries whose filename cannot produce a valid pack stem are ignored so malformed
+    //    filenames cannot outrank valid packs or poison `resolve_stt_endpoint()`.
+    //    When `strict_pack == true`, only entries matching `preferred_pack` qualify (e.g.
+    //    uppercase extensions like `en-ru-uk.TZF.GZ`).
+    let mut found = Vec::new();
+    for (dir_idx, dir) in dirs.iter().enumerate() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(pack_name) = tinyasr_pack_name_from_path(&path) else {
+                continue;
+            };
+            if strict_pack && pack_name != preferred_pack {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let compressed_rank =
+                usize::from(strip_ascii_suffix_ignore_case(name, ".tzf.gz").is_some());
+            let rank = if pack_name == preferred_pack {
+                0
+            } else if pack_name == DEFAULT_TINYASR_PACK {
+                1
+            } else if pack_name.eq_ignore_ascii_case("en")
+                || pack_name
+                    .as_bytes()
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"en-"))
+            {
+                2
+            } else {
+                3
+            };
+            found.push((rank, compressed_rank, dir_idx, path));
+        }
+    }
+    found.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
+    found.into_iter().next().map(|(_, _, _, p)| p)
+}
+
+fn discover_local_tinyasr_models_for_pack(
+    pack_override: Option<&str>,
+) -> Option<LocalTinyAsrFiles> {
+    let mut dirs = tinyasr_search_dirs();
+    let override_exact = pack_override.and_then(|raw| validate_tinyasr_pack_stem(raw.trim()));
+    let override_sanitized = pack_override.and_then(sanitize_tinyasr_pack);
+    let env_pack = std::env::var("MORPHEUS_TINYASR_PACK")
+        .ok()
+        .and_then(|v| sanitize_tinyasr_pack(&v));
+    let explicit_pack = override_sanitized.as_deref().or(env_pack.as_deref());
+    let pack = explicit_pack.unwrap_or(DEFAULT_TINYASR_PACK);
+
+    let asr = if let Some(explicit) =
+        std::env::var_os("MORPHEUS_TINYASR_MODEL").filter(|v| !v.is_empty())
+    {
+        let p = PathBuf::from(explicit);
+        if !p.is_file() {
+            return None;
+        }
+        if let Some(parent) = p.parent() {
+            let parent_buf = parent.to_path_buf();
+            if !dirs.contains(&parent_buf) {
+                dirs.insert(0, parent_buf);
+            }
+        }
+        p
+    } else if let Some(exact) = override_exact
+        .as_deref()
+        .filter(|exact| Some(*exact) != override_sanitized.as_deref())
+    {
+        find_asr_in_dirs(&dirs, exact, true)
+            .or_else(|| find_asr_in_dirs(&dirs, pack, explicit_pack.is_some()))?
+    } else {
+        find_asr_in_dirs(&dirs, pack, explicit_pack.is_some())?
+    };
+
+    let vad = find_vad_in_dirs(&dirs)?;
+    Some(LocalTinyAsrFiles { asr, vad })
+}
+
+/// Discover local TinyASR ASR + Silero VAD files on disk without performing any
+/// network I/O.
+pub fn discover_local_tinyasr_models() -> Option<LocalTinyAsrFiles> {
+    discover_local_tinyasr_models_for_pack(None)
+}
+
+fn resolve_redirect_location(
+    current_url: &str,
+    location: &str,
+    require_https: bool,
+) -> Result<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(RuntimeError::Adapter(format!(
+            "download TinyASR asset {current_url} failed: empty redirect Location header"
+        )));
+    }
+    let resolved = if loc.starts_with("https://") {
+        loc.to_string()
+    } else if loc.starts_with("http://") {
+        if require_https {
+            return Err(RuntimeError::Adapter(format!(
+                "refusing insecure HTTP redirect for TinyASR asset: {loc}"
+            )));
+        }
+        loc.to_string()
+    } else if loc.starts_with("//") {
+        let scheme = if current_url.starts_with("https://") {
+            "https:"
+        } else if !require_https && current_url.starts_with("http://") {
+            "http:"
+        } else {
+            return Err(RuntimeError::Adapter(format!(
+                "refusing insecure redirect scheme for TinyASR asset: {loc}"
+            )));
+        };
+        format!("{scheme}{loc}")
+    } else if loc.starts_with('/') {
+        let scheme_end = current_url.find("://").ok_or_else(|| {
+            RuntimeError::Adapter(format!("invalid TinyASR download URL: {current_url}"))
+        })?;
+        let authority_start = scheme_end + 3;
+        let authority_end = current_url[authority_start..]
+            .find('/')
+            .map(|idx| authority_start + idx)
+            .unwrap_or(current_url.len());
+        let origin = &current_url[..authority_end];
+        if require_https && !origin.starts_with("https://") {
+            return Err(RuntimeError::Adapter(format!(
+                "refusing non-HTTPS TinyASR download origin: {origin}"
+            )));
+        }
+        format!("{origin}{loc}")
+    } else {
+        return Err(RuntimeError::Adapter(format!(
+            "unsupported TinyASR redirect target: {loc}"
+        )));
+    };
+
+    if require_https && !resolved.starts_with("https://") {
+        return Err(RuntimeError::Adapter(format!(
+            "refusing non-HTTPS TinyASR redirect target: {resolved}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn download_file_atomic(url: &str, dest: &Path, max_bytes: u64, expect_gzip: bool) -> Result<()> {
+    download_file_atomic_with_policy(url, dest, max_bytes, expect_gzip, true)
+}
+
+fn download_file_atomic_with_policy(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    expect_gzip: bool,
+    require_https: bool,
+) -> Result<()> {
+    if require_https && !url.starts_with("https://") {
+        return Err(RuntimeError::Adapter(format!(
+            "refusing non-HTTPS TinyASR download URL: {url}"
+        )));
+    }
+    let parent = dest.parent().ok_or_else(|| {
+        RuntimeError::Adapter(format!("invalid download destination: {}", dest.display()))
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        RuntimeError::Adapter(format!("create TinyASR dir {}: {e}", parent.display()))
+    })?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let agent: ureq::Agent = crate::http::hardened_agent_config()
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into();
+
+    let mut current_url = url.to_string();
+    let resp = {
+        let mut final_resp = None;
+        for hop in 0..=TINYASR_MAX_REDIRECTS {
+            let req = agent.get(&current_url).header(
+                "User-Agent",
+                &format!("morpheus/{}", env!("CARGO_PKG_VERSION")),
+            );
+            let resp = match crate::http::call_ureq(req) {
+                Ok(resp) => resp,
+                Err(crate::http::SafeUreqError::Status(code, _)) => {
+                    return Err(RuntimeError::Adapter(format!(
+                        "download TinyASR asset {current_url} failed: HTTP {code}"
+                    )));
+                }
+                Err(crate::http::SafeUreqError::Transport(e)) => {
+                    return Err(RuntimeError::Adapter(format!(
+                        "download TinyASR asset {current_url} failed: {e}"
+                    )));
+                }
+                Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                    return Err(RuntimeError::Adapter(format!(
+                        "download TinyASR asset {current_url} failed: {reason}"
+                    )));
+                }
+            };
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == TINYASR_MAX_REDIRECTS {
+                    return Err(RuntimeError::Adapter(format!(
+                        "download TinyASR asset {url} failed: too many redirects (>{TINYASR_MAX_REDIRECTS})"
+                    )));
+                }
+                let loc = crate::http::response_header(&resp, "location").ok_or_else(|| {
+                    RuntimeError::Adapter(format!(
+                        "download TinyASR asset {current_url} failed: HTTP {status} missing Location header"
+                    ))
+                })?;
+                current_url = resolve_redirect_location(&current_url, loc, require_https)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(RuntimeError::Adapter(format!(
+                    "download TinyASR asset {current_url} failed: HTTP {status}"
+                )));
+            }
+            final_resp = Some(resp);
+            break;
+        }
+        final_resp.ok_or_else(|| {
+            RuntimeError::Adapter(format!(
+                "download TinyASR asset {url} failed: redirect loop terminated without response"
+            ))
+        })?
+    };
+
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take(max_bytes.saturating_add(1));
+    let mut file = std::fs::File::create(&tmp_path).map_err(|e| {
+        RuntimeError::Adapter(format!("create temp file {}: {e}", tmp_path.display()))
+    })?;
+    let mut buf = [0u8; 32 * 1024];
+    let mut total: u64 = 0;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            RuntimeError::Adapter(format!("read TinyASR asset {current_url} failed: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if magic_len < 2 {
+            let take = (2 - magic_len).min(n);
+            magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+            magic_len += take;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(RuntimeError::Adapter(format!(
+                "TinyASR asset {current_url} exceeded size limit ({max_bytes} bytes)"
+            )));
+        }
+        file.write_all(&buf[..n]).map_err(|e| {
+            RuntimeError::Adapter(format!("write temp file {}: {e}", tmp_path.display()))
+        })?;
+    }
+    if total == 0 {
+        return Err(RuntimeError::Adapter(format!(
+            "TinyASR asset {current_url} was empty"
+        )));
+    }
+    if expect_gzip && (magic_len < 2 || magic != [0x1f, 0x8b]) {
+        return Err(RuntimeError::Adapter(format!(
+            "TinyASR asset {current_url} is not a valid gzip archive"
+        )));
+    }
+    file.flush().map_err(|e| {
+        RuntimeError::Adapter(format!("flush temp file {}: {e}", tmp_path.display()))
+    })?;
+    let _ = file.sync_all();
+    drop(file);
+
+    std::fs::rename(&tmp_path, dest).map_err(|e| {
+        RuntimeError::Adapter(format!("finalize TinyASR asset {}: {e}", dest.display()))
+    })?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+fn ensure_tinyasr_files(pack_override: Option<&str>) -> Result<LocalTinyAsrFiles> {
+    if let Some(files) = discover_local_tinyasr_models_for_pack(pack_override) {
+        return Ok(files);
+    }
+    if !tinyasr_downloads_allowed() {
+        return Err(RuntimeError::Adapter(
+            "no local TinyASR model found and downloads are disabled (MORPHEUS_TINYASR_NO_DOWNLOAD=1); place en-es-it-pt.tzf.gz and silero_vad.onnx.gz in ~/.local/share/morpheus/tinyasr/ or set MORPHEUS_TINYASR_MODEL".into(),
+        ));
+    }
+
+    let pack = pack_override
+        .and_then(sanitize_tinyasr_pack)
+        .unwrap_or_else(active_tinyasr_pack);
+    let install_dir = default_tinyasr_install_dir()?;
+    let mut dirs = tinyasr_search_dirs();
+    if !dirs.contains(&install_dir) {
+        dirs.insert(0, install_dir.clone());
+    }
+
+    let _download_guard = LoadStateGuard::enter(TINYASR_STATE_DOWNLOADING);
+
+    let asr = if let Some(explicit) =
+        std::env::var_os("MORPHEUS_TINYASR_MODEL").filter(|v| !v.is_empty())
+    {
+        let p = PathBuf::from(explicit);
+        if !p.is_file() {
+            return Err(RuntimeError::Adapter(format!(
+                "MORPHEUS_TINYASR_MODEL does not exist: {}",
+                p.display()
+            )));
+        }
+        if let Some(parent) = p.parent() {
+            let parent_buf = parent.to_path_buf();
+            if !dirs.contains(&parent_buf) {
+                dirs.insert(0, parent_buf);
+            }
+        }
+        p
+    } else if let Some(existing) = find_asr_in_dirs(&dirs, &pack, true) {
+        existing
+    } else {
+        let filename = format!("{pack}.tzf.gz");
+        let dest = install_dir.join(&filename);
+        let url = format!("{TINYASR_HF_MODELS_BASE_URL}/{filename}");
+        download_file_atomic(&url, &dest, MAX_TINYASR_DOWNLOAD_BYTES, true)?;
+        dest
+    };
+
+    let vad = if let Some(existing) = find_vad_in_dirs(&dirs) {
+        existing
+    } else {
+        let filename = format!("{TINYASR_SILERO_VAD_FILE}.gz");
+        let dest = install_dir.join(&filename);
+        let url = format!("{TINYASR_HF_MODELS_BASE_URL}/{filename}");
+        download_file_atomic(&url, &dest, MAX_TINYASR_DOWNLOAD_BYTES, true)?;
+        dest
+    };
+
+    Ok(LocalTinyAsrFiles { asr, vad })
+}
+
+fn read_maybe_gzip_bounded(path: &Path, max_decompressed: u64) -> Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| RuntimeError::Adapter(format!("open TinyASR file {}: {e}", path.display())))?;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+    while magic_len < 2 {
+        let n = file.read(&mut magic[magic_len..]).map_err(|e| {
+            RuntimeError::Adapter(format!("read TinyASR file {}: {e}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        magic_len += n;
+    }
+    let is_gzip = magic_len == 2 && magic == [0x1f, 0x8b];
+    if !is_gzip {
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > max_decompressed {
+                return Err(RuntimeError::Adapter(format!(
+                    "TinyASR file {} exceeds size limit ({max_decompressed} bytes)",
+                    path.display()
+                )));
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&magic[..magic_len]);
+        let remaining_limit = max_decompressed
+            .saturating_sub(magic_len as u64)
+            .saturating_add(1);
+        file.take(remaining_limit)
+            .read_to_end(&mut out)
+            .map_err(|e| {
+                RuntimeError::Adapter(format!("read TinyASR file {}: {e}", path.display()))
+            })?;
+        if out.len() as u64 > max_decompressed {
+            return Err(RuntimeError::Adapter(format!(
+                "TinyASR file {} exceeds size limit ({max_decompressed} bytes)",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
+    let max_compressed = max_decompressed
+        .saturating_add(max_decompressed / 10)
+        .saturating_add(64 * 1024);
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_compressed {
+            return Err(RuntimeError::Adapter(format!(
+                "TinyASR file {} exceeds compressed size limit ({max_compressed} bytes)",
+                path.display()
+            )));
+        }
+    }
+    let chained = std::io::Cursor::new(magic).chain(file.take(max_compressed));
+    let mut decoder = GzDecoder::new(chained).take(max_decompressed.saturating_add(1));
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|e| {
+        RuntimeError::Adapter(format!("decompress TinyASR file {}: {e}", path.display()))
+    })?;
+    if out.len() as u64 > max_decompressed {
+        return Err(RuntimeError::Adapter(format!(
+            "decompressed TinyASR file {} exceeds size limit ({max_decompressed} bytes)",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+fn ensure_tinyasr_loaded(pack_override: Option<&str>) -> Result<Arc<tinyasr::Models>> {
+    let _init_guard = TINYASR_INIT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let files = ensure_tinyasr_files(pack_override)?;
+    let asr_fp = FileFingerprint::capture(&files.asr)?;
+    let vad_fp = FileFingerprint::capture(&files.vad)?;
+
+    let cache = TINYASR_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            if cached.matches_files(&asr_fp, &vad_fp) {
+                TINYASR_LOAD_STATE.store(TINYASR_STATE_READY, Ordering::Release);
+                return Ok(Arc::clone(&cached.models));
+            }
+        }
+    }
+
+    let load_guard = LoadStateGuard::enter(TINYASR_STATE_LOADING);
+    let asr_bytes = read_maybe_gzip_bounded(&files.asr, MAX_TINYASR_DECOMPRESSED_ASR_BYTES)?;
+    let vad_bytes = read_maybe_gzip_bounded(&files.vad, MAX_TINYASR_DECOMPRESSED_VAD_BYTES)?;
+    let mut models = tinyasr::Models::load(tinyasr::Files {
+        asr: &asr_bytes,
+        vad: &vad_bytes,
+    })
+    .map_err(|e| RuntimeError::Adapter(format!("load TinyASR models failed: {e}")))?;
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    models.set_threads(threads);
+    let models = Arc::new(models);
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedTinyAsr {
+            asr: asr_fp,
+            vad: vad_fp,
+            models: Arc::clone(&models),
+        });
+    }
+    load_guard.finish_ready();
+    Ok(models)
+}
+
+/// Decode a 16-bit PCM RIFF/WAVE buffer into mono `f32` samples in `[-1.0, 1.0]`.
+pub fn wav_s16le_to_f32(wav_bytes: &[u8]) -> Result<Vec<f32>> {
+    if !is_valid_wav_header(wav_bytes) {
+        return Err(RuntimeError::Adapter("invalid RIFF/WAVE header".into()));
+    }
+    let mut offset = 12usize;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut saw_fmt = false;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while let Some(payload_start) = offset.checked_add(8) {
+        if payload_start > wav_bytes.len() {
+            break;
+        }
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_len = usize::try_from(u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]))
+        .map_err(|_| RuntimeError::Adapter("WAV chunk length overflows usize".into()))?;
+        let payload_end = payload_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| RuntimeError::Adapter("WAV chunk length overflow".into()))?
+            .min(wav_bytes.len());
+        let payload = &wav_bytes[payload_start..payload_end];
+
+        if chunk_id == b"fmt " {
+            if chunk_len < 16 || payload.len() < 16 {
+                return Err(RuntimeError::Adapter(
+                    "truncated WAV fmt chunk (expected at least 16 bytes)".into(),
+                ));
+            }
+            let audio_format = u16::from_le_bytes([payload[0], payload[1]]);
+            if audio_format != 1 {
+                return Err(RuntimeError::Adapter(format!(
+                    "unsupported WAV audio format {audio_format} (expected PCM = 1)"
+                )));
+            }
+            channels = u16::from_le_bytes([payload[2], payload[3]]);
+            if channels == 0 {
+                return Err(RuntimeError::Adapter(
+                    "invalid WAV channel count 0 (expected >= 1)".into(),
+                ));
+            }
+            sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            saw_fmt = true;
+        } else if chunk_id == b"data" {
+            data_slice = Some(payload);
+        }
+
+        if saw_fmt && data_slice.is_some() {
+            break;
+        }
+
+        // RIFF chunks are word-aligned (padded by 1 byte when odd).
+        let padded = chunk_len
+            .checked_add(chunk_len & 1)
+            .ok_or_else(|| RuntimeError::Adapter("WAV chunk padding overflow".into()))?;
+        offset = payload_start
+            .checked_add(padded)
+            .ok_or_else(|| RuntimeError::Adapter("WAV chunk offset overflow".into()))?;
+    }
+
+    if !saw_fmt {
+        return Err(RuntimeError::Adapter(
+            "WAV missing required fmt chunk".into(),
+        ));
+    }
+    if bits_per_sample != 16 {
+        return Err(RuntimeError::Adapter(format!(
+            "unsupported WAV bit depth {bits_per_sample} (expected 16-bit s16le)"
+        )));
+    }
+    if sample_rate != VOICE_SAMPLE_RATE {
+        return Err(RuntimeError::Adapter(format!(
+            "unsupported WAV sample rate {sample_rate} Hz (expected {VOICE_SAMPLE_RATE} Hz)"
+        )));
+    }
+
+    let pcm = data_slice
+        .ok_or_else(|| RuntimeError::Adapter("WAV missing required data chunk".into()))?;
+    let ch = channels as usize;
+    if ch == 1 {
+        let pairs = pcm.as_chunks::<2>().0;
+        let mut out = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            out.push(i16::from_le_bytes(*pair) as f32 / 32768.0);
+        }
+        Ok(out)
+    } else {
+        let frame_bytes = ch.saturating_mul(2);
+        let frames = pcm.len() / frame_bytes;
+        let mut out = Vec::with_capacity(frames);
+        let inv_ch = 1.0 / (ch as f32);
+        for frame in pcm.chunks_exact(frame_bytes) {
+            let mut sum = 0.0f32;
+            for pair in frame.as_chunks::<2>().0 {
+                sum += i16::from_le_bytes(*pair) as f32 / 32768.0;
+            }
+            out.push(sum * inv_ch);
+        }
+        Ok(out)
+    }
+}
+
+fn pad_tinyasr_samples(samples: &[f32]) -> Vec<f32> {
+    let mut padded = Vec::with_capacity(
+        TINYASR_LEAD_SILENCE_SAMPLES
+            .saturating_add(samples.len())
+            .saturating_add(TINYASR_TRAIL_SILENCE_SAMPLES),
+    );
+    padded.resize(TINYASR_LEAD_SILENCE_SAMPLES, 0.0);
+    padded.extend_from_slice(samples);
+    padded.resize(
+        padded.len().saturating_add(TINYASR_TRAIL_SILENCE_SAMPLES),
+        0.0,
+    );
+    padded
+}
+
+fn parse_tinyasr_langs(raw: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parsed.is_empty() {
+        vec!["en".to_string()]
+    } else {
+        parsed
+    }
+}
+
+fn append_tinyasr_words(raw: &mut String, words: &[tinyasr::Word]) {
+    for word in words {
+        let text = word.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !raw.is_empty() && !word.join {
+            raw.push(' ');
+        }
+        raw.push_str(text);
+    }
+}
+
+fn transcribe_with_tinyasr(endpoint: &SttEndpoint, wav_bytes: &[u8]) -> Result<(String, String)> {
+    let samples = wav_s16le_to_f32(wav_bytes)?;
+    if samples.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let pack = if endpoint.model.is_empty() {
+        None
+    } else {
+        Some(endpoint.model.as_str())
+    };
+    let models = ensure_tinyasr_loaded(pack)?;
+    let lang_env = std::env::var("MORPHEUS_TINYASR_LANG").ok();
+    let lang_owned = parse_tinyasr_langs(lang_env.as_deref());
+    let langs: Vec<&str> = lang_owned.iter().map(String::as_str).collect();
+
+    let padded = pad_tinyasr_samples(&samples);
+    let mut raw = String::new();
+    for piece in tinyasr::Transcription::new(&models, &padded, &langs, tinyasr::DEFAULT_BEAM) {
+        append_tinyasr_words(&mut raw, &piece);
+    }
+
+    // Short utterances (<= 2.0 s) can occasionally miss Transcription's VAD
+    // chunking; fall back cleanly to Session push+finish on the padded audio.
+    if raw.trim().is_empty() && samples.len() <= TINYASR_SHORT_CLIP_MAX_SAMPLES {
+        let mut session = tinyasr::Session::new(&models, &langs, tinyasr::Options::default());
+        for ev in session.push(&padded).into_iter().chain(session.finish()) {
+            match ev {
+                tinyasr::Event::Commit(words) => append_tinyasr_words(&mut raw, &words),
+                tinyasr::Event::Replace(words) => {
+                    raw.clear();
+                    append_tinyasr_words(&mut raw, &words);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok((sanitize_stt_transcript(&raw), raw.trim().to_string()))
 }
 
 /// Discover a local ggml whisper model file on disk, preferring higher-accuracy
@@ -1402,23 +2378,69 @@ fn spawn_local_whisper_server() -> bool {
 }
 
 /// Fire-and-forget prewarm called the instant `Ctrl+Space` opens the Pentachoron,
-/// so local `whisper-server` loads its model *while* the user is speaking.
+/// so the local STT backend (in-process `tinyasr` by default, or `whisper-server`
+/// when `MORPHEUS_STT_BACKEND=whisper`) loads its model *while* the user is speaking.
 pub fn prewarm_local_stt() {
-    if std::env::var_os("MORPHEUS_STT_URL").is_some() || whisper_server_reachable() {
+    if std::env::var_os("MORPHEUS_STT_URL").is_some() {
+        return;
+    }
+    if stt_backend_prefers_whisper() {
+        if whisper_server_reachable() {
+            return;
+        }
+        let _ = thread::Builder::new()
+            .name("morpheus-stt-prewarm".into())
+            .spawn(|| {
+                let _ = spawn_local_whisper_server();
+            });
+        return;
+    }
+    if tinyasr_is_cached() {
+        return;
+    }
+    if discover_local_tinyasr_models().is_none() && !tinyasr_downloads_allowed() {
         return;
     }
     let _ = thread::Builder::new()
         .name("morpheus-stt-prewarm".into())
         .spawn(|| {
-            let _ = spawn_local_whisper_server();
+            let _ = ensure_tinyasr_loaded(None);
         });
 }
 
-/// Resolve the best available free-first STT endpoint:
+fn resolve_tinyasr_endpoint_model(downloads_allowed: bool) -> Option<String> {
+    let local_models = discover_local_tinyasr_models();
+    let explicit_model_missing = std::env::var_os("MORPHEUS_TINYASR_MODEL")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|p| !Path::new(&p).is_file());
+    if local_models.is_none() && (explicit_model_missing || !downloads_allowed) {
+        return None;
+    }
+    let explicit_pack = std::env::var("MORPHEUS_TINYASR_PACK")
+        .ok()
+        .and_then(|v| sanitize_tinyasr_pack(&v));
+    let model = explicit_pack
+        .or_else(|| {
+            local_models
+                .as_ref()
+                .and_then(|files| tinyasr_pack_name_from_path(&files.asr))
+        })
+        .unwrap_or_else(active_tinyasr_pack);
+    Some(model)
+}
+
+#[cfg(test)]
+fn tinyasr_endpoint_available(downloads_allowed: bool) -> bool {
+    resolve_tinyasr_endpoint_model(downloads_allowed).is_some()
+}
+
+/// Resolve the best available free-first, one-process-first STT endpoint:
 /// 1. Explicit `MORPHEUS_STT_URL` env override.
-/// 2. Local `whisper-server` at `http://127.0.0.1:8178/inference` (auto-spawned on demand if installed + model found).
-/// 3. Groq free tier (`GROQ_API_KEY`) -> `whisper-large-v3-turbo`.
-/// 4. OpenAI BYOK (`OPENAI_API_KEY`) -> `gpt-4o-transcribe`.
+/// 2. Local in-process `tinyasr` (`label: "local-tinyasr"`) unless
+///    `MORPHEUS_STT_BACKEND=whisper` is set or TinyASR is unavailable offline.
+/// 3. Local `whisper-server` at `http://127.0.0.1:8178/inference` (auto-spawned on demand if installed + model found).
+/// 4. Groq free tier (`GROQ_API_KEY`) -> `whisper-large-v3-turbo`.
+/// 5. OpenAI BYOK (`OPENAI_API_KEY`) -> `gpt-4o-transcribe`.
 pub fn resolve_stt_endpoint() -> Result<SttEndpoint> {
     if let Some(url) = std::env::var_os("MORPHEUS_STT_URL").filter(|v| !v.is_empty()) {
         let model = std::env::var("MORPHEUS_STT_MODEL")
@@ -1436,7 +2458,18 @@ pub fn resolve_stt_endpoint() -> Result<SttEndpoint> {
         });
     }
 
-    // Check if local whisper-server is already listening, or auto-spawn it on demand.
+    if !stt_backend_prefers_whisper() {
+        if let Some(model) = resolve_tinyasr_endpoint_model(tinyasr_downloads_allowed()) {
+            return Ok(SttEndpoint {
+                label: TINYASR_ENDPOINT_LABEL.into(),
+                url: TINYASR_ENDPOINT_URL.into(),
+                model,
+                api_key: None,
+            });
+        }
+    }
+
+    // Fallback: local whisper-server if already listening or explicitly requested / available.
     if whisper_server_reachable() {
         return Ok(SttEndpoint {
             label: "local-whisper".into(),
@@ -1493,13 +2526,14 @@ pub fn resolve_stt_endpoint() -> Result<SttEndpoint> {
     }
 
     Err(RuntimeError::Adapter(
-        "no STT backend configured: start local `whisper-server --port 8178`, set GROQ_API_KEY (free tier), set OPENAI_API_KEY, or set MORPHEUS_STT_URL".into(),
+        "no STT backend configured: enable local TinyASR downloads (or place en-es-it-pt.tzf.gz + silero_vad.onnx.gz in ~/.local/share/morpheus/tinyasr/), start local `whisper-server --port 8178`, set GROQ_API_KEY (free tier), set OPENAI_API_KEY, or set MORPHEUS_STT_URL".into(),
     ))
 }
 
-/// Transcribe a WAV buffer via an OpenAI-compatible `/v1/audio/transcriptions`
-/// (or local `whisper-server` `/inference`) endpoint using `ureq`, returning
-/// `(sanitized_text, raw_text)` for actionable diagnostics when no speech is found.
+/// Transcribe a WAV buffer via in-process `tinyasr` (`local-tinyasr`) or an
+/// OpenAI-compatible `/v1/audio/transcriptions` (or local `whisper-server`
+/// `/inference`) endpoint using `ureq`, returning `(sanitized_text, raw_text)`
+/// for actionable diagnostics when no speech is found.
 pub fn transcribe_wav_with_raw(
     endpoint: &SttEndpoint,
     wav_bytes: &[u8],
@@ -1507,6 +2541,9 @@ pub fn transcribe_wav_with_raw(
 ) -> Result<(String, String)> {
     if !wav_has_audible_signal(wav_bytes) {
         return Ok((String::new(), String::new()));
+    }
+    if endpoint.label == TINYASR_ENDPOINT_LABEL || endpoint.url == TINYASR_ENDPOINT_URL {
+        return transcribe_with_tinyasr(endpoint, wav_bytes);
     }
     let boundary = "----MorpheusVoiceBoundary7MA4YWxkTrZu0gW";
     // Local whisper.cpp base/small models slow down ~2-3x and emit punctuation
@@ -2287,5 +3324,948 @@ mod tests {
                 "STT error must scrub API key: {msg}"
             );
         }
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+
+        fn set(&self, key: &str, val: impl AsRef<std::ffi::OsStr>) {
+            unsafe {
+                std::env::set_var(key, val);
+            }
+        }
+
+        fn remove(&self, key: &str) {
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tinyasr_model_discovery_honors_env_xdg_home_and_pack_priority() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "XDG_DATA_HOME",
+            "HOME",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+        ]);
+        let dir = crate::test_support::temp_dir("tinyasr-discovery");
+        let xdg = dir.join("xdg");
+        let home = dir.join("home");
+        let xdg_tinyasr = xdg.join("morpheus/tinyasr");
+        let home_tinyasr = home.join(".local/share/morpheus/tinyasr");
+        std::fs::create_dir_all(&xdg_tinyasr).unwrap();
+        std::fs::create_dir_all(&home_tinyasr).unwrap();
+
+        guard.set("XDG_DATA_HOME", &xdg);
+        guard.set("HOME", &home);
+        guard.remove("MORPHEUS_TINYASR_MODEL");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+
+        // Empty dirs -> None.
+        assert!(discover_local_tinyasr_models().is_none());
+
+        // ASR without Silero VAD -> None (both are required by tinyasr::Files).
+        let asr_xdg = xdg_tinyasr.join("en-es-it-pt.tzf.gz");
+        std::fs::write(&asr_xdg, b"dummy-asr").unwrap();
+        assert!(discover_local_tinyasr_models().is_none());
+
+        // Adding Silero VAD completes discovery.
+        let vad_xdg = xdg_tinyasr.join("silero_vad.onnx.gz");
+        std::fs::write(&vad_xdg, b"dummy-vad").unwrap();
+        let found = discover_local_tinyasr_models().expect("discover xdg pair");
+        assert_eq!(found.asr, asr_xdg);
+        assert_eq!(found.vad, vad_xdg);
+
+        // Explicit pack selects that pack strictly.
+        guard.set("MORPHEUS_TINYASR_PACK", "en-ru-uk");
+        assert!(discover_local_tinyasr_models().is_none());
+        let ru_pack = home_tinyasr.join("en-ru-uk.tzf.gz");
+        std::fs::write(&ru_pack, b"dummy-ru").unwrap();
+        let found_ru = discover_local_tinyasr_models().expect("discover explicit pack");
+        assert_eq!(found_ru.asr, ru_pack);
+        assert_eq!(found_ru.vad, vad_xdg);
+
+        // Path traversal pack names are rejected and fall back to default.
+        assert_eq!(sanitize_tinyasr_pack("../etc/passwd"), None);
+        assert_eq!(sanitize_tinyasr_pack("-bad"), None);
+        assert_eq!(
+            sanitize_tinyasr_pack("en-es-it-pt.tzf.gz").as_deref(),
+            Some("en-es-it-pt")
+        );
+
+        // Explicit MORPHEUS_TINYASR_MODEL with sibling VAD overrides search dirs.
+        let custom_dir = dir.join("custom");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_asr = custom_dir.join("my-model.tzf");
+        let custom_vad = custom_dir.join("silero_vad.onnx");
+        std::fs::write(&custom_asr, b"dummy-custom-asr").unwrap();
+        std::fs::write(&custom_vad, b"dummy-custom-vad").unwrap();
+        guard.set("MORPHEUS_TINYASR_MODEL", &custom_asr);
+        let found_custom = discover_local_tinyasr_models().expect("discover explicit model");
+        assert_eq!(found_custom.asr, custom_asr);
+        assert_eq!(found_custom.vad, custom_vad);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_stt_endpoint_priority_and_whisper_fallback() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "MORPHEUS_STT_URL",
+            "MORPHEUS_STT_MODEL",
+            "MORPHEUS_STT_API_KEY",
+            "MORPHEUS_STT_BACKEND",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+            "MORPHEUS_WHISPER_MODEL",
+            "WHISPER_MODEL",
+            "XDG_DATA_HOME",
+            "HOME",
+            "GROQ_API_KEY",
+            "OPENAI_API_KEY",
+        ]);
+        let dir = crate::test_support::temp_dir("stt-resolve-priority");
+        let xdg = dir.join("xdg");
+        let home = dir.join("home");
+        let tinyasr_dir = xdg.join("morpheus/tinyasr");
+        std::fs::create_dir_all(&tinyasr_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        guard.set("XDG_DATA_HOME", &xdg);
+        guard.set("HOME", &home);
+        guard.remove("MORPHEUS_STT_URL");
+        guard.remove("MORPHEUS_STT_BACKEND");
+        guard.remove("MORPHEUS_TINYASR_MODEL");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+        guard.remove("MORPHEUS_WHISPER_MODEL");
+        guard.remove("WHISPER_MODEL");
+        guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+        guard.set("GROQ_API_KEY", "gsk_test_key");
+        guard.set("OPENAI_API_KEY", "sk_test_key");
+
+        // 1. Offline with no local TinyASR files -> falls through to Groq (unless whisper-server is already running).
+        if !whisper_server_reachable() {
+            let ep = resolve_stt_endpoint().expect("fallback to groq");
+            assert_eq!(ep.label, "groq-whisper-turbo");
+        }
+
+        // 2. With local TinyASR model files present -> local-tinyasr wins over Groq/OpenAI.
+        std::fs::write(tinyasr_dir.join("en-es-it-pt.tzf.gz"), b"dummy-asr").unwrap();
+        std::fs::write(tinyasr_dir.join("silero_vad.onnx.gz"), b"dummy-vad").unwrap();
+        let ep = resolve_stt_endpoint().expect("resolve local-tinyasr");
+        assert_eq!(ep.label, TINYASR_ENDPOINT_LABEL);
+        assert_eq!(ep.url, TINYASR_ENDPOINT_URL);
+        assert_eq!(ep.model, DEFAULT_TINYASR_PACK);
+        assert!(ep.api_key.is_none());
+
+        // 3. Explicit MORPHEUS_STT_BACKEND=whisper bypasses local-tinyasr.
+        guard.set("MORPHEUS_STT_BACKEND", "whisper");
+        let ep_whisper = resolve_stt_endpoint().expect("whisper fallback");
+        assert_ne!(ep_whisper.label, TINYASR_ENDPOINT_LABEL);
+        if !whisper_server_reachable() {
+            assert_eq!(ep_whisper.label, "groq-whisper-turbo");
+        }
+
+        // 4. Explicit MORPHEUS_STT_URL always wins (priority 1).
+        guard.remove("MORPHEUS_STT_BACKEND");
+        guard.set(
+            "MORPHEUS_STT_URL",
+            "http://127.0.0.1:9999/v1/audio/transcriptions",
+        );
+        let ep_custom = resolve_stt_endpoint().expect("custom url wins");
+        assert_eq!(ep_custom.label, "custom-stt");
+        assert_eq!(
+            ep_custom.url,
+            "http://127.0.0.1:9999/v1/audio/transcriptions"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_s16le_to_f32_decodes_mono_stereo_and_rejects_invalid_wav() {
+        // Mono round-trip.
+        let mut mono_pcm = Vec::new();
+        for s in [0i16, 16_384, -16_384, 32_767, -32_768] {
+            mono_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = pcm_s16le_to_wav(&mono_pcm, VOICE_SAMPLE_RATE, 1);
+        let decoded = wav_s16le_to_f32(&wav).expect("decode mono wav");
+        assert_eq!(decoded.len(), 5);
+        assert!((decoded[0] - 0.0).abs() < 1e-6);
+        assert!((decoded[1] - 0.5).abs() < 1e-5);
+        assert!((decoded[2] + 0.5).abs() < 1e-5);
+        assert!((decoded[4] + 1.0).abs() < 1e-6);
+
+        // Stereo downmix averages L + R.
+        let mut stereo_pcm = Vec::new();
+        stereo_pcm.extend_from_slice(&16_384i16.to_le_bytes());
+        stereo_pcm.extend_from_slice(&0i16.to_le_bytes());
+        let stereo_wav = pcm_s16le_to_wav(&stereo_pcm, VOICE_SAMPLE_RATE, 2);
+        let downmixed = wav_s16le_to_f32(&stereo_wav).expect("decode stereo wav");
+        assert_eq!(downmixed.len(), 1);
+        assert!((downmixed[0] - 0.25).abs() < 1e-5);
+
+        // Invalid header and wrong sample rate fail closed.
+        assert!(wav_s16le_to_f32(b"not-a-wav").is_err());
+        let bad_rate = pcm_s16le_to_wav(&mono_pcm, 44_100, 1);
+        assert!(wav_s16le_to_f32(&bad_rate).is_err());
+    }
+
+    #[test]
+    fn transcribe_wav_tinyasr_handles_silence_offline_and_corrupt_files() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "XDG_DATA_HOME",
+            "HOME",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+        ]);
+        let dir = crate::test_support::temp_dir("tinyasr-errors");
+        guard.set("XDG_DATA_HOME", dir.join("xdg"));
+        guard.set("HOME", dir.join("home"));
+        guard.remove("MORPHEUS_TINYASR_MODEL");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+        guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+        let ep = SttEndpoint {
+            label: TINYASR_ENDPOINT_LABEL.into(),
+            url: TINYASR_ENDPOINT_URL.into(),
+            model: DEFAULT_TINYASR_PACK.into(),
+            api_key: None,
+        };
+        let lex = RepoLexicon::default();
+
+        // Digital silence returns empty without loading any model.
+        let silent_wav = pcm_s16le_to_wav(&vec![0u8; 6_400], VOICE_SAMPLE_RATE, 1);
+        assert_eq!(
+            transcribe_wav_with_raw(&ep, &silent_wav, &lex).unwrap(),
+            (String::new(), String::new())
+        );
+
+        // Audible WAV with missing local models + NO_DOWNLOAD fails cleanly.
+        let mut audible_pcm = Vec::with_capacity(6_400);
+        for i in 0..3_200i32 {
+            let s = if i % 2 == 0 { 4000i16 } else { -4000i16 };
+            audible_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let audible_wav = pcm_s16le_to_wav(&audible_pcm, VOICE_SAMPLE_RATE, 1);
+        let err = transcribe_wav_with_raw(&ep, &audible_wav, &lex)
+            .expect_err("missing offline TinyASR models must return Err");
+        assert!(err.to_string().contains("no local TinyASR model found"));
+
+        // Corrupt model files fail cleanly without panicking.
+        let tinyasr_dir = dir.join("xdg/morpheus/tinyasr");
+        std::fs::create_dir_all(&tinyasr_dir).unwrap();
+        std::fs::write(tinyasr_dir.join("en-es-it-pt.tzf.gz"), b"\x1f\x8bcorrupt").unwrap();
+        std::fs::write(tinyasr_dir.join("silero_vad.onnx.gz"), b"\x1f\x8bcorrupt").unwrap();
+        let corrupt_err = transcribe_wav_with_raw(&ep, &audible_wav, &lex)
+            .expect_err("corrupt gzip TinyASR model must fail cleanly");
+        assert!(corrupt_err.to_string().contains("decompress TinyASR"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_real_inference_when_local_pack_installed() {
+        let _lock = crate::test_support::env_lock();
+        let Some(files) = discover_local_tinyasr_models() else {
+            return;
+        };
+        if std::fs::metadata(&files.asr).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+            return;
+        }
+        let ep = SttEndpoint {
+            label: TINYASR_ENDPOINT_LABEL.into(),
+            url: TINYASR_ENDPOINT_URL.into(),
+            model: DEFAULT_TINYASR_PACK.into(),
+            api_key: None,
+        };
+        // 1 second of 440 Hz tone at 16 kHz (passes audible gate, exercises full TinyASR pipeline).
+        let mut pcm = Vec::with_capacity(VOICE_SAMPLE_RATE as usize * 2);
+        for i in 0..VOICE_SAMPLE_RATE {
+            let t = i as f32 / VOICE_SAMPLE_RATE as f32;
+            let sample = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 8000.0) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let wav = pcm_s16le_to_wav(&pcm, VOICE_SAMPLE_RATE, 1);
+        let (clean, _raw) = transcribe_wav_with_raw(&ep, &wav, &RepoLexicon::default())
+            .expect("real TinyASR inference should succeed");
+        assert!(clean.len() < 1024);
+    }
+
+    #[test]
+    fn download_file_atomic_follows_redirects_enforces_https_and_cleans_temp_files() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. HTTPS redirect policy rejects HTTP downgrades and allows HTTPS / relative redirects.
+        assert!(
+            resolve_redirect_location(
+                "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+                "http://cdn.example.com/file.gz",
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_redirect_location(
+                "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+                "https://us.aws.cdn.hf.co/blobs/abc",
+                true,
+            )
+            .unwrap(),
+            "https://us.aws.cdn.hf.co/blobs/abc"
+        );
+        assert_eq!(
+            resolve_redirect_location("https://huggingface.co/old/path", "/new/path", true,)
+                .unwrap(),
+            "https://huggingface.co/new/path"
+        );
+
+        let dir = crate::test_support::temp_dir("tinyasr-download-redirect");
+        let dest = dir.join("en-es-it-pt.tzf.gz");
+
+        // Reject non-HTTPS initial URL when require_https = true.
+        assert!(
+            download_file_atomic("http://127.0.0.1:1/model.tzf.gz", &dest, 1024, true).is_err()
+        );
+
+        // 2. Follow 302 redirect on loopback server and write destination atomically.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let addr = listener.local_addr().unwrap();
+        let gzip_bytes: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04];
+        let payload_ok = gzip_bytes.clone();
+        let server = thread::spawn(move || {
+            // Hop 1: 302 redirect to /cdn/model.tzf.gz
+            let (mut s1, _) = listener.accept().expect("accept hop 1");
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /cdn/model.tzf.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = s1.flush();
+
+            // Hop 2: 200 OK with gzip magic bytes
+            let (mut s2, _) = listener.accept().expect("accept hop 2");
+            let _ = s2.read(&mut buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_ok.len()
+            );
+            let _ = s2.write_all(hdr.as_bytes());
+            let _ = s2.write_all(&payload_ok);
+            let _ = s2.flush();
+
+            // Hop 3: 200 OK with invalid (non-gzip) payload to test TempFileGuard cleanup
+            let (mut s3, _) = listener.accept().expect("accept hop 3");
+            let _ = s3.read(&mut buf);
+            let _ = s3.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot-a-gzip",
+            );
+            let _ = s3.flush();
+        });
+
+        let url = format!("http://{addr}/resolve/main/models/en-es-it-pt.tzf.gz");
+        download_file_atomic_with_policy(&url, &dest, 1024, true, false)
+            .expect("302 redirect download should succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), gzip_bytes);
+
+        // 3. Invalid gzip download fails and leaves zero leftover .tmp files.
+        let bad_dest = dir.join("bad.tzf.gz");
+        let bad_url = format!("http://{addr}/bad");
+        let err = download_file_atomic_with_policy(&bad_url, &bad_dest, 1024, true, false)
+            .expect_err("non-gzip body must fail when expect_gzip = true");
+        assert!(err.to_string().contains("not a valid gzip"));
+        assert!(!bad_dest.exists());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file leaked after failed download: {leftovers:?}"
+        );
+
+        // 4. TempFileGuard cleans up on drop unless disarmed.
+        let tmp_guarded = dir.join("guarded.tmp");
+        std::fs::write(&tmp_guarded, b"temp").unwrap();
+        {
+            let _guard = TempFileGuard::new(tmp_guarded.clone());
+        }
+        assert!(!tmp_guarded.exists());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_and_parse_intent_handles_tinyasr_capitalization_and_punctuation() {
+        let lex = RepoLexicon {
+            workspace: PathBuf::from("/tmp/morpheus"),
+            terms: vec!["voice.rs".into()],
+            file_index: vec!["morpheus-runtime/src/voice.rs".into()],
+        };
+
+        assert_eq!(
+            snap_and_parse_intent("Slash diff.", &lex).cleaned_text,
+            "/diff"
+        );
+        assert_eq!(
+            snap_and_parse_intent("Slash undo...", &lex).cleaned_text,
+            "/undo"
+        );
+        assert_eq!(
+            snap_and_parse_intent("Slash diff?", &lex).cleaned_text,
+            "/diff"
+        );
+        assert_eq!(
+            snap_and_parse_intent("Slash diff,", &lex).cleaned_text,
+            "/diff"
+        );
+        assert_eq!(
+            snap_and_parse_intent("Slash swap codex.", &lex).cleaned_text,
+            "/swap codex"
+        );
+        assert_eq!(
+            snap_and_parse_intent("Slash worktree auth-fix!", &lex).cleaned_text,
+            "/worktree auth-fix"
+        );
+        // Must not falsely match words starting with a command prefix.
+        assert_eq!(
+            snap_and_parse_intent("Slash diffing", &lex).cleaned_text,
+            "Slash diffing"
+        );
+        // Exclamation mark after spoken extension snaps cleanly.
+        assert_eq!(
+            snap_and_parse_intent("Fix voice dot rs!", &lex).cleaned_text,
+            "Fix @morpheus-runtime/src/voice.rs!"
+        );
+    }
+
+    #[test]
+    fn tinyasr_silence_padding_and_comma_separated_langs() {
+        let clip = vec![0.25f32, -0.5f32, 0.75f32];
+        let padded = pad_tinyasr_samples(&clip);
+        assert_eq!(
+            padded.len(),
+            TINYASR_LEAD_SILENCE_SAMPLES + clip.len() + TINYASR_TRAIL_SILENCE_SAMPLES
+        );
+        assert!(padded[..TINYASR_LEAD_SILENCE_SAMPLES]
+            .iter()
+            .all(|&s| s == 0.0));
+        assert_eq!(
+            &padded[TINYASR_LEAD_SILENCE_SAMPLES..TINYASR_LEAD_SILENCE_SAMPLES + clip.len()],
+            clip.as_slice()
+        );
+        assert!(padded[TINYASR_LEAD_SILENCE_SAMPLES + clip.len()..]
+            .iter()
+            .all(|&s| s == 0.0));
+
+        assert_eq!(parse_tinyasr_langs(None), vec!["en"]);
+        assert_eq!(parse_tinyasr_langs(Some("")), vec!["en"]);
+        assert_eq!(parse_tinyasr_langs(Some(" , , ")), vec!["en"]);
+        assert_eq!(parse_tinyasr_langs(Some("en,es")), vec!["en", "es"]);
+        assert_eq!(
+            parse_tinyasr_langs(Some(" en , , uk , fr ")),
+            vec!["en", "uk", "fr"]
+        );
+    }
+
+    #[test]
+    fn wav_s16le_to_f32_strict_chunk_validation_and_ordering() {
+        fn build_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() & 1 == 1 {
+                out.push(0);
+            }
+            out
+        }
+
+        fn build_fmt(audio_format: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+            let mut fmt = Vec::with_capacity(16);
+            fmt.extend_from_slice(&audio_format.to_le_bytes());
+            fmt.extend_from_slice(&channels.to_le_bytes());
+            fmt.extend_from_slice(&sample_rate.to_le_bytes());
+            let byte_rate = sample_rate
+                .saturating_mul(u32::from(channels))
+                .saturating_mul(u32::from(bits / 8));
+            let block_align = channels.saturating_mul(bits / 8);
+            fmt.extend_from_slice(&byte_rate.to_le_bytes());
+            fmt.extend_from_slice(&block_align.to_le_bytes());
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            fmt
+        }
+
+        fn wrap_riff(body: &[u8]) -> Vec<u8> {
+            let mut wav = Vec::with_capacity(12 + body.len());
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(body);
+            wav
+        }
+
+        let mut pcm = Vec::new();
+        pcm.extend_from_slice(&16_384i16.to_le_bytes());
+        pcm.extend_from_slice(&(-16_384i16).to_le_bytes());
+        let valid_fmt = build_chunk(b"fmt ", &build_fmt(1, 1, VOICE_SAMPLE_RATE, 16));
+        let valid_data = build_chunk(b"data", &pcm);
+
+        // 1. `data` before `fmt ` chunk succeeds and decodes accurately.
+        let mut reversed_body = Vec::new();
+        reversed_body.extend_from_slice(&valid_data);
+        reversed_body.extend_from_slice(&valid_fmt);
+        let reversed_wav = wrap_riff(&reversed_body);
+        let decoded = wav_s16le_to_f32(&reversed_wav).expect("data-before-fmt WAV should decode");
+        assert_eq!(decoded.len(), 2);
+        assert!((decoded[0] - 0.5).abs() < 1e-5);
+        assert!((decoded[1] + 0.5).abs() < 1e-5);
+
+        // 2. Missing `fmt ` chunk fails closed (no unsafe 44-byte fallback).
+        let no_fmt = wrap_riff(&valid_data);
+        assert!(wav_s16le_to_f32(&no_fmt).is_err());
+
+        // 3. Missing `data` chunk fails closed.
+        let no_data = wrap_riff(&valid_fmt);
+        assert!(wav_s16le_to_f32(&no_data).is_err());
+
+        // 4. `channels == 0` is rejected.
+        let mut zero_ch_body = Vec::new();
+        zero_ch_body.extend_from_slice(&build_chunk(
+            b"fmt ",
+            &build_fmt(1, 0, VOICE_SAMPLE_RATE, 16),
+        ));
+        zero_ch_body.extend_from_slice(&valid_data);
+        let zero_ch_wav = wrap_riff(&zero_ch_body);
+        assert!(wav_s16le_to_f32(&zero_ch_wav).is_err());
+
+        // 5. `u32::MAX` chunk length fails cleanly with zero overflow/panic.
+        let mut max_len_body = Vec::new();
+        max_len_body.extend_from_slice(b"JUNK");
+        max_len_body.extend_from_slice(&u32::MAX.to_le_bytes());
+        max_len_body.extend_from_slice(&valid_fmt);
+        max_len_body.extend_from_slice(&valid_data);
+        let max_len_wav = wrap_riff(&max_len_body);
+        assert!(wav_s16le_to_f32(&max_len_wav).is_err());
+    }
+
+    #[test]
+    fn tinyasr_load_state_guard_resets_on_drop_and_panic() {
+        let _lock = crate::test_support::env_lock();
+        TINYASR_LOAD_STATE.store(TINYASR_STATE_IDLE, Ordering::Release);
+        assert_eq!(tinyasr_status_hint(), None);
+
+        {
+            let _guard = LoadStateGuard::enter(TINYASR_STATE_DOWNLOADING);
+            assert_eq!(tinyasr_status_hint(), Some("downloading tinyasr model..."));
+        }
+        assert_eq!(tinyasr_status_hint(), None);
+        assert_eq!(
+            TINYASR_LOAD_STATE.load(Ordering::Acquire),
+            TINYASR_STATE_IDLE
+        );
+
+        // Panic unwind resets TINYASR_LOAD_STATE to IDLE.
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = LoadStateGuard::enter(TINYASR_STATE_LOADING);
+            assert_eq!(tinyasr_status_hint(), Some("loading tinyasr model..."));
+            panic!("simulated model loader panic");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(tinyasr_status_hint(), None);
+        assert_eq!(
+            TINYASR_LOAD_STATE.load(Ordering::Acquire),
+            TINYASR_STATE_IDLE
+        );
+
+        // Explicit finish_ready transitions to READY and stays READY after drop.
+        {
+            let guard = LoadStateGuard::enter(TINYASR_STATE_LOADING);
+            guard.finish_ready();
+        }
+        assert_eq!(
+            TINYASR_LOAD_STATE.load(Ordering::Acquire),
+            TINYASR_STATE_READY
+        );
+        assert_eq!(tinyasr_status_hint(), None);
+        TINYASR_LOAD_STATE.store(TINYASR_STATE_IDLE, Ordering::Release);
+    }
+
+    #[test]
+    fn tinyasr_pack_override_cache_fingerprint_bounded_read_and_vad_autodownload() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "XDG_DATA_HOME",
+            "HOME",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+        ]);
+        let dir = crate::test_support::temp_dir("tinyasr-finding7");
+        let xdg = dir.join("xdg");
+        let home = dir.join("home");
+        let tinyasr_dir = xdg.join("morpheus/tinyasr");
+        std::fs::create_dir_all(&tinyasr_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        guard.set("XDG_DATA_HOME", &xdg);
+        guard.set("HOME", &home);
+        guard.remove("MORPHEUS_TINYASR_MODEL");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+        guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+        // 1. pack_override isolation: installed en-es-it-pt must NOT satisfy en-ru-uk.
+        let default_asr = tinyasr_dir.join("en-es-it-pt.tzf.gz");
+        let vad = tinyasr_dir.join("silero_vad.onnx.gz");
+        std::fs::write(&default_asr, b"dummy-en-asr").unwrap();
+        std::fs::write(&vad, b"dummy-vad").unwrap();
+
+        assert!(discover_local_tinyasr_models_for_pack(None).is_some());
+        assert!(discover_local_tinyasr_models_for_pack(Some("en-ru-uk")).is_none());
+        assert!(ensure_tinyasr_files(Some("en-ru-uk")).is_err());
+
+        // 2. Cache file fingerprint invalidates when a model file is replaced in-place.
+        let fp1 = FileFingerprint::capture(&default_asr).unwrap();
+        assert!(fp1.matches_disk());
+        std::fs::write(&default_asr, b"replaced-larger-en-asr-payload").unwrap();
+        assert!(!fp1.matches_disk());
+        let fp2 = FileFingerprint::capture(&default_asr).unwrap();
+        assert_ne!(fp1, fp2);
+
+        // 3. read_maybe_gzip_bounded enforces size cap via bounded File read.
+        let bounded_file = dir.join("oversize.tzf");
+        std::fs::write(&bounded_file, vec![b'A'; 64]).unwrap();
+        assert_eq!(
+            read_maybe_gzip_bounded(&bounded_file, 64).unwrap().len(),
+            64
+        );
+        assert!(read_maybe_gzip_bounded(&bounded_file, 63).is_err());
+
+        // 4. MORPHEUS_TINYASR_MODEL pointing to an existing file with missing VAD still
+        //    allows local-tinyasr when downloads are enabled so VAD auto-downloads.
+        let _ = std::fs::remove_file(&vad);
+        let custom_asr = dir.join("custom.tzf");
+        std::fs::write(&custom_asr, b"custom-asr").unwrap();
+        guard.set("MORPHEUS_TINYASR_MODEL", &custom_asr);
+        assert!(discover_local_tinyasr_models().is_none());
+        assert!(tinyasr_endpoint_available(true));
+        assert!(!tinyasr_endpoint_available(false));
+
+        // Non-existent MORPHEUS_TINYASR_MODEL must NOT allow local-tinyasr.
+        guard.set("MORPHEUS_TINYASR_MODEL", dir.join("does-not-exist.tzf"));
+        assert!(!tinyasr_endpoint_available(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_downloads_allowed_env_parsing_and_test_gate() {
+        // Under cfg!(test), downloads are always disabled.
+        assert!(!tinyasr_downloads_allowed());
+        assert!(!tinyasr_downloads_allowed_with_env(false, None));
+        assert!(!tinyasr_downloads_allowed_with_env(false, Some("0")));
+
+        // Outside test builds, env var parsing disables downloads for truthy flags.
+        assert!(tinyasr_downloads_allowed_with_env(true, None));
+        assert!(tinyasr_downloads_allowed_with_env(true, Some("")));
+        assert!(tinyasr_downloads_allowed_with_env(true, Some("0")));
+        assert!(tinyasr_downloads_allowed_with_env(true, Some("false")));
+        assert!(!tinyasr_downloads_allowed_with_env(true, Some("1")));
+        assert!(!tinyasr_downloads_allowed_with_env(true, Some("true")));
+        assert!(!tinyasr_downloads_allowed_with_env(true, Some("YES")));
+        assert!(!tinyasr_downloads_allowed_with_env(true, Some(" on ")));
+    }
+
+    #[test]
+    fn resolve_stt_endpoint_preserves_discovered_non_default_pack() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "MORPHEUS_STT_URL",
+            "MORPHEUS_STT_BACKEND",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+            "XDG_DATA_HOME",
+            "HOME",
+        ]);
+
+        for (filename, expected_pack) in [
+            ("en-ru-uk.tzf.gz", "en-ru-uk"),
+            ("custom.v1.tzf", "custom.v1"),
+        ] {
+            let dir = crate::test_support::temp_dir(&format!("tinyasr-pack-{expected_pack}"));
+            let xdg = dir.join("xdg");
+            let home = dir.join("home");
+            let tinyasr_dir = xdg.join("morpheus/tinyasr");
+            std::fs::create_dir_all(&tinyasr_dir).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+
+            guard.set("XDG_DATA_HOME", &xdg);
+            guard.set("HOME", &home);
+            guard.remove("MORPHEUS_STT_URL");
+            guard.remove("MORPHEUS_STT_BACKEND");
+            guard.remove("MORPHEUS_TINYASR_MODEL");
+            guard.remove("MORPHEUS_TINYASR_PACK");
+            guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+            let asr_path = tinyasr_dir.join(filename);
+            let vad_path = tinyasr_dir.join("silero_vad.onnx.gz");
+            std::fs::write(&asr_path, b"dummy-asr").unwrap();
+            std::fs::write(&vad_path, b"dummy-vad").unwrap();
+
+            let ep = resolve_stt_endpoint().expect("resolve local non-default tinyasr pack");
+            assert_eq!(ep.label, TINYASR_ENDPOINT_LABEL);
+            assert_eq!(ep.url, TINYASR_ENDPOINT_URL);
+            assert_eq!(ep.model, expected_pack);
+
+            let discovered = discover_local_tinyasr_models_for_pack(Some(&ep.model))
+                .expect("strict pack lookup should find discovered non-default pack");
+            assert_eq!(discovered.asr, asr_path);
+            assert_eq!(discovered.vad, vad_path);
+
+            let ensured = ensure_tinyasr_files(Some(&ep.model))
+                .expect("ensure_tinyasr_files should resolve discovered non-default pack");
+            assert_eq!(ensured.asr, asr_path);
+            assert_eq!(ensured.vad, vad_path);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Dot-containing pack names are sanitized safely while rejecting traversal.
+        assert_eq!(
+            sanitize_tinyasr_pack("custom.v1.tzf").as_deref(),
+            Some("custom.v1")
+        );
+        assert_eq!(sanitize_tinyasr_pack(".hidden"), None);
+        assert_eq!(sanitize_tinyasr_pack("bad..pack"), None);
+        assert_eq!(sanitize_tinyasr_pack("trailing."), None);
+    }
+
+    #[test]
+    fn read_maybe_gzip_bounded_allows_gzip_framing_and_caps_decompressed_output() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = crate::test_support::temp_dir("tinyasr-gzip-framing");
+
+        // 64 incompressible pseudo-random bytes expand beyond 64 bytes when gzip-framed.
+        let mut payload_64 = Vec::with_capacity(64);
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..64 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload_64.push((state >> 24) as u8);
+        }
+        let mut enc_64 = GzEncoder::new(Vec::new(), Compression::default());
+        enc_64.write_all(&payload_64).unwrap();
+        let gz_64 = enc_64.finish().unwrap();
+        assert!(
+            gz_64.len() > 64,
+            "expected gzip framing overhead to exceed 64 bytes, got {}",
+            gz_64.len()
+        );
+        let gz_64_path = dir.join("exact64.tzf.gz");
+        std::fs::write(&gz_64_path, &gz_64).unwrap();
+
+        let decoded = read_maybe_gzip_bounded(&gz_64_path, 64)
+            .expect("64-byte payload with gzip framing overhead must succeed");
+        assert_eq!(decoded, payload_64);
+
+        // 65 decompressed bytes must still be rejected by the strict decompressed size cap.
+        let mut payload_65 = payload_64;
+        payload_65.push(0xAB);
+        let mut enc_65 = GzEncoder::new(Vec::new(), Compression::default());
+        enc_65.write_all(&payload_65).unwrap();
+        let gz_65 = enc_65.finish().unwrap();
+        let gz_65_path = dir.join("over65.tzf.gz");
+        std::fs::write(&gz_65_path, &gz_65).unwrap();
+
+        let err = read_maybe_gzip_bounded(&gz_65_path, 64)
+            .expect_err("65-byte decompressed gzip payload must fail size limit");
+        assert!(
+            err.to_string().contains("exceeds size limit (64 bytes)"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_pack_name_utf8_multibyte_filenames_never_panic() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "MORPHEUS_STT_URL",
+            "MORPHEUS_STT_BACKEND",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+            "XDG_DATA_HOME",
+            "HOME",
+        ]);
+
+        for sample in ["/tmp/модель", "/tmp/語.rs", "/tmp/éab"] {
+            assert_eq!(tinyasr_pack_name_from_path(Path::new(sample)), None);
+        }
+
+        let dir = crate::test_support::temp_dir("tinyasr-utf8-filenames");
+        let xdg = dir.join("xdg");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(dir.join("silero_vad.onnx"), b"dummy-vad").unwrap();
+
+        guard.set("XDG_DATA_HOME", &xdg);
+        guard.set("HOME", &home);
+        guard.remove("MORPHEUS_STT_URL");
+        guard.remove("MORPHEUS_STT_BACKEND");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+        guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+        for filename in ["модель", "語.rs", "éab"] {
+            let model_path = dir.join(filename);
+            std::fs::write(&model_path, b"dummy-asr").unwrap();
+            guard.set("MORPHEUS_TINYASR_MODEL", &model_path);
+
+            let ep = resolve_stt_endpoint()
+                .expect("UTF-8 MORPHEUS_TINYASR_MODEL with silero_vad.onnx must not panic");
+            assert_eq!(ep.label, TINYASR_ENDPOINT_LABEL);
+            assert_eq!(ep.url, TINYASR_ENDPOINT_URL);
+            assert_eq!(ep.model, DEFAULT_TINYASR_PACK);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_uppercase_and_double_suffix_packs_round_trip_strict() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "MORPHEUS_STT_URL",
+            "MORPHEUS_STT_BACKEND",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+            "XDG_DATA_HOME",
+            "HOME",
+        ]);
+
+        assert_eq!(
+            sanitize_tinyasr_pack("en-ru-uk.TZF.GZ").as_deref(),
+            Some("en-ru-uk")
+        );
+        assert_eq!(
+            tinyasr_pack_name_from_path(Path::new("/tmp/foo.tzf.tzf")).as_deref(),
+            Some("foo.tzf")
+        );
+
+        for (filename, expected_pack) in
+            [("en-ru-uk.TZF.GZ", "en-ru-uk"), ("foo.tzf.tzf", "foo.tzf")]
+        {
+            let dir = crate::test_support::temp_dir(&format!("tinyasr-strict-{expected_pack}"));
+            let xdg = dir.join("xdg");
+            let home = dir.join("home");
+            let tinyasr_dir = xdg.join("morpheus/tinyasr");
+            std::fs::create_dir_all(&tinyasr_dir).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+
+            guard.set("XDG_DATA_HOME", &xdg);
+            guard.set("HOME", &home);
+            guard.remove("MORPHEUS_STT_URL");
+            guard.remove("MORPHEUS_STT_BACKEND");
+            guard.remove("MORPHEUS_TINYASR_MODEL");
+            guard.remove("MORPHEUS_TINYASR_PACK");
+            guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+            let asr_path = tinyasr_dir.join(filename);
+            let vad_path = tinyasr_dir.join("silero_vad.onnx.gz");
+            std::fs::write(&asr_path, b"dummy-asr").unwrap();
+            std::fs::write(&vad_path, b"dummy-vad").unwrap();
+
+            let ep = resolve_stt_endpoint().expect("resolve local tinyasr pack");
+            assert_eq!(ep.label, TINYASR_ENDPOINT_LABEL);
+            assert_eq!(ep.model, expected_pack);
+
+            let discovered = discover_local_tinyasr_models_for_pack(Some(&ep.model))
+                .expect("strict pack lookup should round-trip discovered pack");
+            assert_eq!(discovered.asr, asr_path);
+            assert_eq!(discovered.vad, vad_path);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn tinyasr_discovery_ignores_unsanitizable_filenames_and_round_trips_valid_pack() {
+        let _lock = crate::test_support::env_lock();
+        let guard = EnvGuard::capture(&[
+            "MORPHEUS_STT_URL",
+            "MORPHEUS_STT_BACKEND",
+            "MORPHEUS_TINYASR_MODEL",
+            "MORPHEUS_TINYASR_PACK",
+            "MORPHEUS_TINYASR_NO_DOWNLOAD",
+            "XDG_DATA_HOME",
+            "HOME",
+        ]);
+
+        let dir = crate::test_support::temp_dir("tinyasr-unsanitizable");
+        let xdg = dir.join("xdg");
+        let home = dir.join("home");
+        let tinyasr_dir = xdg.join("morpheus/tinyasr");
+        std::fs::create_dir_all(&tinyasr_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        guard.set("XDG_DATA_HOME", &xdg);
+        guard.set("HOME", &home);
+        guard.remove("MORPHEUS_STT_URL");
+        guard.remove("MORPHEUS_STT_BACKEND");
+        guard.remove("MORPHEUS_TINYASR_MODEL");
+        guard.remove("MORPHEUS_TINYASR_PACK");
+        guard.set("MORPHEUS_TINYASR_NO_DOWNLOAD", "1");
+
+        let bad_asr = tinyasr_dir.join("en-es-it-pt (1).tzf.gz");
+        let valid_asr = tinyasr_dir.join("en-ru-uk.tzf.gz");
+        let vad_path = tinyasr_dir.join("silero_vad.onnx.gz");
+        std::fs::write(&bad_asr, b"bad-asr").unwrap();
+        std::fs::write(&valid_asr, b"valid-asr").unwrap();
+        std::fs::write(&vad_path, b"dummy-vad").unwrap();
+
+        let ep = resolve_stt_endpoint().expect("should ignore unsanitizable filename");
+        assert_eq!(ep.label, TINYASR_ENDPOINT_LABEL);
+        assert_eq!(ep.model, "en-ru-uk");
+
+        let discovered = discover_local_tinyasr_models_for_pack(Some(&ep.model))
+            .expect("strict lookup should find en-ru-uk");
+        assert_eq!(discovered.asr, valid_asr);
+        assert_eq!(discovered.vad, vad_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

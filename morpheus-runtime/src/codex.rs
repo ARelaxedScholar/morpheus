@@ -545,15 +545,23 @@ impl CodexSession {
                             );
                         }
                         if let Some((name, title)) = tool_item(item) {
-                            on_event(AcpEvent::ToolStart { name, title });
+                            let call_id =
+                                item.get("id").and_then(Value::as_str).map(str::to_string);
+                            on_event(AcpEvent::ToolStart {
+                                call_id,
+                                name,
+                                title,
+                            });
                         }
                     }
                 }
                 "item/completed" => {
                     if let Some(item) = params.get("item") {
                         if let Some((name, _)) = tool_item(item) {
+                            let call_id =
+                                item.get("id").and_then(Value::as_str).map(str::to_string);
                             let ok = item.get("status").and_then(Value::as_str) != Some("failed");
-                            on_event(AcpEvent::ToolEnd { name, ok });
+                            on_event(AcpEvent::ToolEnd { call_id, name, ok });
                         }
                         if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                             reply.complete(

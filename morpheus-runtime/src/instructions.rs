@@ -254,6 +254,29 @@ fn parse_rule_frontmatter(raw: &str) -> RuleFrontmatter {
     out
 }
 
+fn normalized_dedup_hash(trimmed_raw: &str) -> String {
+    let mut normalized = String::with_capacity(trimmed_raw.len());
+    for (idx, line) in trimmed_raw.lines().enumerate() {
+        if idx > 0 {
+            normalized.push('\n');
+        }
+        let mut prev_hws = false;
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        for ch in trimmed_end.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_hws {
+                    normalized.push(' ');
+                    prev_hws = true;
+                }
+            } else {
+                normalized.push(ch);
+                prev_hws = false;
+            }
+        }
+    }
+    sha256_hex(normalized.as_bytes())
+}
+
 fn load_rule_file(
     canon_file: PathBuf,
     relative_path: String,
@@ -271,7 +294,8 @@ fn load_rule_file(
         return None;
     }
     let hash = sha256_hex(trimmed_raw.as_bytes());
-    if !seen_hashes.insert(hash.clone()) {
+    let dedup_key = normalized_dedup_hash(trimmed_raw);
+    if !seen_hashes.insert(dedup_key) {
         return None;
     }
 
@@ -406,16 +430,25 @@ fn collect_md_dir(
 /// identical content (e.g., `CLAUDE.md` symlinked to `AGENTS.md`) are
 /// deduplicated.
 pub fn discover_project_instructions(workspace: &Path) -> Vec<ProjectInstruction> {
+    let mut out = Vec::new();
+    let mut seen_hashes = HashSet::new();
+    discover_project_instructions_into(workspace, &mut seen_hashes, &mut out);
+    out
+}
+
+fn discover_project_instructions_into(
+    workspace: &Path,
+    seen_hashes: &mut HashSet<String>,
+    out: &mut Vec<ProjectInstruction>,
+) {
     let Ok(canon_ws) = std::fs::canonicalize(workspace) else {
-        return Vec::new();
+        return;
     };
     let ancestors = workspace_ancestors(&canon_ws);
     let canon_repo_root = ancestors
         .last()
         .cloned()
         .unwrap_or_else(|| canon_ws.clone());
-    let mut out = Vec::new();
-    let mut seen_hashes = HashSet::new();
 
     for dir in &ancestors {
         for &(rel, source) in CANDIDATES {
@@ -427,8 +460,7 @@ pub fn discover_project_instructions(workspace: &Path) -> Vec<ProjectInstruction
                 continue;
             }
             let display_rel = format_workspace_rel(&canon_ws, dir, rel);
-            if let Some(rule) =
-                load_rule_file(canon_file, display_rel, source, false, &mut seen_hashes)
+            if let Some(rule) = load_rule_file(canon_file, display_rel, source, false, seen_hashes)
             {
                 out.push(rule);
             }
@@ -445,12 +477,11 @@ pub fn discover_project_instructions(workspace: &Path) -> Vec<ProjectInstruction
                     confined_root: Some(&canon_repo_root),
                     is_global: false,
                 },
-                &mut seen_hashes,
-                &mut out,
+                seen_hashes,
+                out,
             );
         }
     }
-    out
 }
 
 /// Discover global user rules from `~/.config/morpheus/AGENTS.md`,
@@ -526,11 +557,7 @@ pub fn discover_all_instructions(
 
     if workspace_trusted {
         if let Some(ws) = workspace {
-            for rule in discover_project_instructions(ws) {
-                if seen_hashes.insert(rule.sha256.clone()) {
-                    out.push(rule);
-                }
-            }
+            discover_project_instructions_into(ws, &mut seen_hashes, &mut out);
         }
     }
     if let Some(home) = home {
@@ -985,5 +1012,22 @@ mod tests {
         assert_eq!(untrusted_compiled[0].pattern, "FORBIDDEN_OMP_TOKEN");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deduplicates_files_differing_only_in_inline_horizontal_spacing() {
+        let dir = temp_dir("instructions-ws-dedup");
+        let agents_raw = "npx hyperframes check        # lint + runtime\n";
+        let claude_raw = "npx hyperframes check  # lint + runtime\n";
+        std::fs::write(dir.join("AGENTS.md"), agents_raw).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), claude_raw).unwrap();
+
+        let found = discover_project_instructions(&dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].relative_path, "AGENTS.md");
+        // Exact raw sha256 of trimmed AGENTS.md is preserved.
+        assert_eq!(found[0].sha256, sha256_hex(agents_raw.trim().as_bytes()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

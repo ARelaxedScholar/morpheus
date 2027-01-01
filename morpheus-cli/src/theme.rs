@@ -460,12 +460,23 @@ pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
 
 /// Parse final `result` usage statistics using the harness's explicit input
 /// token accounting semantics (e.g. `claude` uses `UncachedOnly`).
+///
+/// For `opencode` JSONL streams that emit per-step `step_finish` envelopes
+/// (`part.tokens.{input, output, reasoning, cache.{read, write}}`), sums usage
+/// across every step in the turn.
 pub fn parse_run_stats_for_harness(harness: &str, raw: &str) -> Option<RunStats> {
     let harness_known = !harness.trim().is_empty();
     let default_accounting = morpheus_runtime::input_accounting_for_harness(harness);
     // Scan backwards: the `result` event is normally the last line, so this
     // parses one or two lines instead of the whole multi-megabyte stream.
+    // Meanwhile accumulate any `opencode` `step_finish` per-step token blocks.
     let mut fallback = None;
+    let mut step_finish_count = 0usize;
+    let mut step_input: u64 = 0;
+    let mut step_output: u64 = 0;
+    let mut step_cache_read: u64 = 0;
+    let mut step_cache_write: u64 = 0;
+
     for line in raw.lines().rev() {
         let line = line.trim();
         if line.is_empty() || !line.starts_with('{') {
@@ -477,15 +488,54 @@ pub fn parse_run_stats_for_harness(harness: &str, raw: &str) -> Option<RunStats>
         let Some(object) = value.as_object() else {
             continue;
         };
+        let kind = object.get("type").and_then(Value::as_str);
+        if kind == Some("step_finish") {
+            if let Some(tokens) = object
+                .get("part")
+                .and_then(|p| p.get("tokens"))
+                .and_then(Value::as_object)
+            {
+                let input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                let reasoning = tokens.get("reasoning").and_then(Value::as_u64).unwrap_or(0);
+                let cache = tokens.get("cache").and_then(Value::as_object);
+                let cache_read = cache
+                    .and_then(|c| c.get("read"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_write = cache
+                    .and_then(|c| c.get("write"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if input > 0 || output > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0 {
+                    step_finish_count += 1;
+                    step_input = step_input.saturating_add(input);
+                    step_output = step_output.saturating_add(output).saturating_add(reasoning);
+                    step_cache_read = step_cache_read.saturating_add(cache_read);
+                    step_cache_write = step_cache_write.saturating_add(cache_write);
+                }
+            }
+            continue;
+        }
         let Some(stats) = stats_from_object(object, default_accounting, harness_known) else {
             continue;
         };
-        if object.get("type").and_then(Value::as_str) == Some("result") {
+        if kind == Some("result") {
             return Some(stats);
         }
         if fallback.is_none() {
             fallback = Some(stats);
         }
+    }
+    if step_finish_count > 0 {
+        return Some(RunStats {
+            duration_ms: None,
+            input_tokens: Some(step_input),
+            output_tokens: Some(step_output),
+            cache_read_input_tokens: (step_cache_read > 0).then_some(step_cache_read),
+            cache_creation_input_tokens: (step_cache_write > 0).then_some(step_cache_write),
+            input_accounting: morpheus_runtime::InputTokenAccounting::UncachedOnly,
+        });
     }
     fallback
 }
@@ -1038,8 +1088,142 @@ pub fn native_artifact(raw: &str) -> Option<String> {
 
 /// Normalize streaming/JSONL/text output from any harness into one coherent
 /// Morpheus presentation: final assistant prose, with tool activity compressed
-/// to `· tool …` lines.
+/// to `· tool …` lines. Used for headless plain-text CLI output.
 pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
+    normalize_harness_inner(raw, true)
+}
+
+/// Normalize streaming/JSONL/text output from any harness into clean assistant
+/// prose for TUI rendering: omits `Piece::Tool` blocks (which the TUI renders
+/// as native tool pills), ignores reasoning/thinking parts, strips ANSI escape
+/// sequences from plain fallback text, and joins distinct multi-step prose
+/// blocks with `"\n\n"` when not already newline-delimited.
+pub fn normalize_harness_prose(_harness: &str, raw: &str) -> String {
+    normalize_harness_inner(raw, false)
+}
+
+/// Extract a human-readable error message from structured JSONL error envelopes
+/// (such as `opencode`'s `{"type":"error","error":{"message":...}}` or
+/// `{"type":"error","error":{"data":{"message":...}}}`).
+pub fn extract_structured_error(raw: &str) -> Option<String> {
+    let mut last_error: Option<String> = None;
+    let mut fence: Option<(char, usize)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((open_ch, open_len)) = fence {
+            let close_len = trimmed.bytes().take_while(|&b| b == open_ch as u8).count();
+            if close_len >= open_len && trimmed[close_len..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(ch @ ('`' | '~')) = trimmed.chars().next() {
+            let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if len >= 3 {
+                let info = &trimmed[len..];
+                if ch == '~' || !info.contains('`') {
+                    fence = Some((ch, len));
+                    continue;
+                }
+            }
+        }
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_error_envelope = matches!(kind, "error" | "turn.failed" | "api_error")
+            || (kind == "result" && result_envelope_is_error(object));
+        if !is_error_envelope {
+            let recovered = match kind {
+                "text" | "agent_message" | "assistant" | "turn.completed" => true,
+                "step_finish" => {
+                    let reason = object
+                        .get("part")
+                        .and_then(|p| p.get("reason"))
+                        .or_else(|| object.get("reason"))
+                        .and_then(Value::as_str);
+                    !reason.is_some_and(|r| r == "error" || r.starts_with("error"))
+                }
+                "result" => !result_envelope_is_error(object),
+                "item.completed" => object
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "agent_message"),
+                "stream_event" => object
+                    .get("event")
+                    .and_then(|ev| {
+                        (ev.get("type").and_then(Value::as_str) == Some("content_block_delta"))
+                            .then(|| {
+                                ev.get("delta")
+                                    .and_then(|d| d.get("type"))
+                                    .and_then(Value::as_str)
+                                    == Some("text_delta")
+                            })
+                    })
+                    .unwrap_or(false),
+                "message_update" => object
+                    .get("assistantMessageEvent")
+                    .and_then(|ev| ev.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "text_delta"),
+                _ => false,
+            };
+            if recovered {
+                last_error = None;
+            }
+            continue;
+        }
+        let msg = object
+            .get("error")
+            .and_then(|err| match err {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(map) => map
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        map.get("data")
+                            .and_then(|d| d.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| map.get("name").and_then(Value::as_str)),
+                _ => None,
+            })
+            .or_else(|| object.get("message").and_then(Value::as_str))
+            .or_else(|| object.get("detail").and_then(Value::as_str))
+            .or_else(|| {
+                (kind == "result")
+                    .then(|| object.get("result").and_then(Value::as_str))
+                    .flatten()
+            })
+            .or_else(|| {
+                (kind == "result")
+                    .then(|| {
+                        object
+                            .get("errors")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.iter().find_map(Value::as_str))
+                    })
+                    .flatten()
+            });
+        if let Some(m) = msg {
+            let clean = morpheus_runtime::advisor::strip_ansi_sequences(m);
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                last_error = Some(clean.to_string());
+            }
+        }
+    }
+    last_error
+}
+
+fn normalize_harness_inner(raw: &str, include_tools: bool) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
@@ -1048,7 +1232,10 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
     // not transport envelopes. Preserve every line inside a plan fence.
     let mut plan_fence: Option<(char, usize)> = None;
     let mut saw_json = false;
-    let mut blocks: Vec<String> = Vec::new();
+    // Each entry is `(text, is_prose_block)` so prose mode can join distinct
+    // multi-step text blocks with `"\n\n"` while keeping consecutive raw/plan
+    // lines joined with `"\n"`.
+    let mut blocks: Vec<(String, bool)> = Vec::new();
     let mut stream = String::new();
     let mut last_streamed: Option<String> = None;
 
@@ -1061,7 +1248,7 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
             if trimmed.len() >= width && trimmed.chars().all(|c| c == ch) {
                 plan_fence = None;
             }
-            push_block(&mut blocks, line.to_owned());
+            push_tagged_block(&mut blocks, line.to_owned(), false);
             continue;
         }
         if let Some(ch @ ('`' | '~')) = trimmed.chars().next() {
@@ -1083,8 +1270,8 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                         .get("verdict")
                         .is_some_and(|v| v == "PASS" || v == "NEEDS_FIX")
                 {
-                    let _ = flush_stream(&mut stream, &mut blocks);
-                    push_block(&mut blocks, trimmed.to_owned());
+                    let _ = flush_tagged_stream(&mut stream, &mut blocks);
+                    push_tagged_block(&mut blocks, trimmed.to_owned(), false);
                     continue;
                 }
                 saw_json = true;
@@ -1092,24 +1279,26 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                     match piece {
                         Piece::Delta(text) => stream.push_str(&text),
                         Piece::Text(text) => {
-                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                            if let Some(flushed) = flush_tagged_stream(&mut stream, &mut blocks) {
                                 last_streamed = Some(flushed);
                             }
                             if last_streamed.as_deref() == Some(text.trim()) {
                                 last_streamed = None;
                             } else {
                                 last_streamed = None;
-                                push_block(&mut blocks, text);
+                                push_tagged_block(&mut blocks, text, true);
                             }
                         }
                         Piece::Tool(description) => {
-                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                            if let Some(flushed) = flush_tagged_stream(&mut stream, &mut blocks) {
                                 last_streamed = Some(flushed);
                             }
-                            push_block(&mut blocks, format!("· {description}"));
+                            if include_tools {
+                                push_tagged_block(&mut blocks, format!("· {description}"), false);
+                            }
                         }
                         Piece::Final(text) => {
-                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                            if let Some(flushed) = flush_tagged_stream(&mut stream, &mut blocks) {
                                 last_streamed = Some(flushed);
                             }
                             // A partial stream can end mid-fence (a dropped
@@ -1119,14 +1308,14 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                             // only complete plan in the reply.
                             if replace_truncated_plan_stream(&mut blocks, &text) {
                                 last_streamed = None;
-                            } else if !blocks.iter().any(|block| !block.starts_with("· "))
+                            } else if !blocks.iter().any(|(block, _)| !block.starts_with("· "))
                                 || (text.contains("morpheus-plan")
-                                    && !blocks.iter().any(|b| b.contains("morpheus-plan")))
+                                    && !blocks.iter().any(|(b, _)| b.contains("morpheus-plan")))
                             {
                                 // A streaming harness often repeats the final
                                 // answer in a `result` event; never print it
                                 // twice.
-                                push_block(&mut blocks, text);
+                                push_tagged_block(&mut blocks, text, true);
                             }
                         }
                         Piece::StructuredFinal(text) => {
@@ -1137,22 +1326,23 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                             stream.clear();
                             last_streamed = None;
                             blocks.clear();
-                            push_block(&mut blocks, text);
+                            push_tagged_block(&mut blocks, text, false);
                         }
                     }
                 }
             }
             None => {
-                let _ = flush_stream(&mut stream, &mut blocks);
+                let _ = flush_tagged_stream(&mut stream, &mut blocks);
                 last_streamed = None;
-                push_block(&mut blocks, trimmed.to_string());
+                let clean = morpheus_runtime::advisor::strip_ansi_sequences(trimmed);
+                push_tagged_block(&mut blocks, clean, false);
             }
         }
     }
     if !saw_json {
-        return raw.trim().to_string();
+        return morpheus_runtime::advisor::strip_ansi_sequences(raw.trim());
     }
-    let _ = flush_stream(&mut stream, &mut blocks);
+    let _ = flush_tagged_stream(&mut stream, &mut blocks);
 
     if blocks.is_empty() {
         // Every line was structured JSON but carried no assistant text (for
@@ -1160,7 +1350,28 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
         // lines into the human terminal; stay silent instead.
         return String::new();
     }
-    blocks.join("\n")
+    if include_tools {
+        blocks
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let mut out = String::new();
+        let mut prev_was_prose = false;
+        for (text, is_prose) in blocks {
+            if !out.is_empty() {
+                if (prev_was_prose || is_prose) && !out.ends_with('\n') && !text.starts_with('\n') {
+                    out.push_str("\n\n");
+                } else if !out.ends_with('\n') && !text.starts_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out.push_str(&text);
+            prev_was_prose = is_prose;
+        }
+        out
+    }
 }
 
 /// Stateful per-line normalizer for live CLI streaming in the TUI.
@@ -1392,16 +1603,17 @@ impl StreamNormalizer {
     }
 
     pub fn push_plain_line(&mut self, line: &str) -> Option<String> {
-        if line.trim().is_empty() {
+        let stripped = morpheus_runtime::advisor::strip_ansi_sequences(line);
+        if stripped.trim().is_empty() {
             return None;
         }
         self.active_stream.reset();
         self.last_streamed = None;
-        let mut out = String::with_capacity(line.len() + 2);
+        let mut out = String::with_capacity(stripped.len() + 2);
         if self.emitted_prose && !self.ends_with_newline {
             out.push('\n');
         }
-        out.push_str(line);
+        out.push_str(&stripped);
         out.push('\n');
         self.emitted_prose = true;
         self.ends_with_newline = true;
@@ -1409,10 +1621,10 @@ impl StreamNormalizer {
     }
 }
 
-fn push_block(blocks: &mut Vec<String>, text: String) {
+fn push_tagged_block(blocks: &mut Vec<(String, bool)>, text: String, is_prose: bool) {
     let text = text.trim_end();
     if !text.trim().is_empty() {
-        blocks.push(text.to_string());
+        blocks.push((text.to_string(), is_prose));
     }
 }
 
@@ -1460,22 +1672,22 @@ fn has_complete_plan_fence(text: &str) -> bool {
 
 /// If the last block is a truncated streamed plan and the terminal result is a
 /// complete plan, replace the prefix with the authoritative result.
-fn replace_truncated_plan_stream(blocks: &mut [String], final_text: &str) -> bool {
-    let replaced = blocks
-        .last()
-        .is_some_and(|last| has_unclosed_plan_fence(last) && has_complete_plan_fence(final_text));
+fn replace_truncated_plan_stream(blocks: &mut [(String, bool)], final_text: &str) -> bool {
+    let replaced = blocks.last().is_some_and(|(last, _)| {
+        has_unclosed_plan_fence(last) && has_complete_plan_fence(final_text)
+    });
     if replaced {
-        if let Some(last) = blocks.last_mut() {
+        if let Some((last, _)) = blocks.last_mut() {
             *last = final_text.trim_end().to_string();
         }
     }
     replaced
 }
 
-fn flush_stream(stream: &mut String, blocks: &mut Vec<String>) -> Option<String> {
+fn flush_tagged_stream(stream: &mut String, blocks: &mut Vec<(String, bool)>) -> Option<String> {
     let flushed = if !stream.trim().is_empty() {
         let clean = stream.trim().to_string();
-        blocks.push(clean.clone());
+        blocks.push((clean.clone(), true));
         Some(clean)
     } else {
         None
@@ -1553,16 +1765,24 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
         // opencode JSON mode: `{"type":"text","part":{...}}`.
         "text" => {
             if let Some(part) = object.get("part") {
-                if part.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        return vec![Piece::Text(text.to_string())];
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            return vec![Piece::Text(text.to_string())];
+                        }
+                        return Vec::new();
                     }
+                    Some("reasoning" | "thinking") => return Vec::new(),
+                    _ => {}
                 }
             }
             if let Some(text) = object.get("text").and_then(Value::as_str) {
                 return vec![Piece::Text(text.to_string())];
             }
             return extract_generic(object);
+        }
+        "reasoning" | "thinking" | "error" => {
+            return Vec::new();
         }
         // opencode JSON mode: `{"type":"tool_use","part":{"type":"tool",...}}`.
         "tool_use" => {
@@ -1709,7 +1929,7 @@ fn extract_content(content: &Value) -> Vec<Piece> {
             Some("tool_use") => tool_piece(object)
                 .map(|piece| vec![piece])
                 .unwrap_or_default(),
-            Some("tool_result") => Vec::new(),
+            Some("tool_result") | Some("reasoning") | Some("thinking") => Vec::new(),
             _ => object
                 .get("text")
                 .and_then(Value::as_str)
@@ -2923,5 +3143,221 @@ mod tests {
         assert!(normalizer2.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
         assert!(normalizer2.push_line(&delta_40k).is_some());
         assert!(normalizer2.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+    }
+
+    #[test]
+    fn normalize_harness_prose_omits_tools_reasoning_and_joins_multistep_text() {
+        let raw = [
+            serde_json::json!({
+                "type": "reasoning",
+                "part": {"type": "reasoning", "text": "private scratchpad"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": "Step 1: checking Cargo.toml."}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_use",
+                "part": {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/tmp/Cargo.toml"}
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": "Step 2: all dependencies look good."}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let prose = normalize_harness_prose("opencode", &raw);
+        assert_eq!(
+            prose,
+            "Step 1: checking Cargo.toml.\n\nStep 2: all dependencies look good."
+        );
+        assert!(!prose.contains("· tool"));
+        assert!(!prose.contains("private scratchpad"));
+
+        // Headless normalize_harness_output still preserves `· tool ...` lines.
+        let headless = normalize_harness_output("opencode", &raw);
+        assert!(headless.contains("· tool read"));
+        assert!(!headless.contains("private scratchpad"));
+
+        // Plain fallback strips ANSI CSI/OSC sequences.
+        let ansi_plain = "\x1b[31mError:\x1b[0m \x1b]0;title\x07boom";
+        assert_eq!(
+            normalize_harness_prose("opencode", ansi_plain),
+            "Error: boom"
+        );
+        assert_eq!(
+            normalize_harness_output("opencode", ansi_plain),
+            "Error: boom"
+        );
+        let mut sn = StreamNormalizer::new();
+        assert_eq!(
+            sn.push_plain_line(ansi_plain).as_deref(),
+            Some("Error: boom\n")
+        );
+    }
+
+    #[test]
+    fn opencode_structured_error_and_multistep_step_finish_stats() {
+        let err_stream = [
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#,
+            r#"{"type":"error","error":{"name":"APIError","message":"\u001b[31m401 Unauthorized: invalid API key\u001b[0m"}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&err_stream).as_deref(),
+            Some("401 Unauthorized: invalid API key")
+        );
+        assert_eq!(normalize_harness_prose("opencode", &err_stream), "");
+
+        let usage_stream = [
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#,
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls","tokens":{"input":120,"output":45,"reasoning":30,"cache":{"read":1000,"write":200}}}}"#,
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#,
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"stop","tokens":{"input":80,"output":55,"reasoning":20,"cache":{"read":1500,"write":50}}}}"#,
+        ]
+        .join("\n");
+        let stats = parse_run_stats_for_harness("opencode", &usage_stream)
+            .expect("opencode multi-step stats");
+        assert_eq!(stats.input_tokens, Some(200));
+        assert_eq!(stats.output_tokens, Some(150)); // (45+30) + (55+20)
+        assert_eq!(stats.cache_read_input_tokens, Some(2500));
+        assert_eq!(stats.cache_creation_input_tokens, Some(250));
+    }
+
+    #[test]
+    fn opencode_step_finish_is_uncached_only_even_with_zero_cache_write() {
+        let usage_stream = r#"{"type":"step_finish","part":{"type":"step-finish","reason":"stop","tokens":{"input":1500,"output":50,"reasoning":10,"cache":{"read":1000,"write":0}}}}"#;
+        let stats = parse_run_stats_for_harness("opencode", usage_stream)
+            .expect("opencode step_finish stats");
+        assert_eq!(
+            stats.input_accounting,
+            morpheus_runtime::InputTokenAccounting::UncachedOnly
+        );
+        assert_eq!(stats.effective_input_tokens(), Some(2500));
+        assert_eq!(stats.cached_percent(), Some(40));
+        assert_eq!(stats.output_tokens, Some(60));
+    }
+
+    #[test]
+    fn extract_structured_error_skips_fenced_code_blocks_and_clears_recovered_errors() {
+        // (a) Plain Markdown containing JSON error envelopes inside ``` and ~~~ fences.
+        let md = concat!(
+            "Here is an example error payload:\n",
+            "```json\n",
+            "{\"type\":\"error\",\"error\":{\"message\":\"example inside backticks\"}}\n",
+            "```\n",
+            "And another:\n",
+            "~~~json\n",
+            "{\"type\":\"turn.failed\",\"message\":\"example inside tildes\"}\n",
+            "~~~\n",
+            "All good."
+        );
+        assert_eq!(extract_structured_error(md), None);
+
+        // (b) Transient error followed by assistant prose or non-error completion clears last_error.
+        let recovered_text = [
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"text","part":{"type":"text","text":"Recovered answer"}}"#,
+        ]
+        .join("\n");
+        assert_eq!(extract_structured_error(&recovered_text), None);
+
+        let recovered_completed = [
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}"#,
+        ]
+        .join("\n");
+        assert_eq!(extract_structured_error(&recovered_completed), None);
+
+        let recovered_result = [
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"result","is_error":false,"result":"ok"}"#,
+        ]
+        .join("\n");
+        assert_eq!(extract_structured_error(&recovered_result), None);
+
+        // Error result (`is_error: true`) must NOT clear last_error.
+        let failed_result = [
+            r#"{"type":"error","message":"Fatal API error"}"#,
+            r#"{"type":"result","is_error":true,"result":"Fatal API error"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&failed_result).as_deref(),
+            Some("Fatal API error")
+        );
+
+        // Multi-step prose followed by a fatal error still returns the fatal error.
+        let prose_then_error = [
+            r#"{"type":"text","part":{"type":"text","text":"Step 1 prose"}}"#,
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls"}}"#,
+            r#"{"type":"error","error":{"message":"429 Too Many Requests"}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&prose_then_error).as_deref(),
+            Some("429 Too Many Requests")
+        );
+
+        // List-indented Markdown fenced code block (4+ leading spaces) is skipped.
+        let list_indented_md = concat!(
+            "1. Example:\n",
+            "    ```json\n",
+            "    {\"type\":\"error\",\"message\":\"example\"}\n",
+            "    ```\n"
+        );
+        assert_eq!(extract_structured_error(list_indented_md), None);
+
+        // Claude multi-step prose followed by terminal error `result` envelope extracts the error.
+        let claude_result_err = [
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Step 1 prose."}]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 Overloaded"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&claude_result_err).as_deref(),
+            Some("API Error: 529 Overloaded")
+        );
+
+        // `api_error` envelope extracts the error message.
+        let api_err = r#"{"type":"api_error","error":{"message":"529 Overloaded"}}"#;
+        assert_eq!(
+            extract_structured_error(api_err).as_deref(),
+            Some("529 Overloaded")
+        );
+
+        // Non-success `result` (`subtype: error_max_turns`, `is_error: false`) and error `step_finish`
+        // must NEVER clear `last_error` as recovery.
+        let max_turns_after_err = [
+            r#"{"type":"error","message":"Rate limit hit"}"#,
+            r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&max_turns_after_err).as_deref(),
+            Some("Rate limit hit")
+        );
+
+        let error_step_finish_after_err = [
+            r#"{"type":"error","message":"Rate limit hit"}"#,
+            r#"{"type":"step_finish","part":{"reason":"error"}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_structured_error(&error_step_finish_after_err).as_deref(),
+            Some("Rate limit hit")
+        );
     }
 }

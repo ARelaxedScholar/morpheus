@@ -11,6 +11,7 @@
 
 use crate::adapters::{adapter_for, custom_harness_manifest, HarnessManifest};
 use crate::providers::ProviderConfig;
+use crate::trust::TrustedWorkspace;
 use morpheus_core::ModelTier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -127,9 +128,11 @@ fn resolve_model_tier_with_tables(
     infer_model_tier(model_id)
 }
 
-fn load_tier_tables(workspace_dir: Option<&Path>) -> (Option<toml::Table>, Option<toml::Table>) {
-    let workspace_table = workspace_dir
-        .map(|workspace| workspace.join(".morpheus").join("tiers.toml"))
+fn load_tier_tables(
+    trusted_workspace: Option<&TrustedWorkspace>,
+) -> (Option<toml::Table>, Option<toml::Table>) {
+    let workspace_table = trusted_workspace
+        .map(|workspace| workspace.path().join(".morpheus").join("tiers.toml"))
         .and_then(|path| load_tier_table(&path));
     let home_table = home_dir()
         .map(|home| home.join(".config").join("morpheus").join("tiers.toml"))
@@ -138,13 +141,28 @@ fn load_tier_tables(workspace_dir: Option<&Path>) -> (Option<toml::Table>, Optio
 }
 
 pub fn resolve_model_tier(model_id: &str, workspace_dir: Option<&Path>) -> ModelTier {
-    let (workspace_table, home_table) = load_tier_tables(workspace_dir);
-    resolve_model_tier_with_tables(
+    let trusted_workspace = workspace_dir.and_then(TrustedWorkspace::verify);
+    let (workspace_table, home_table) = load_tier_tables(trusted_workspace.as_ref());
+    let tier = resolve_model_tier_with_tables(
         model_id,
         None,
         workspace_table.as_ref(),
         home_table.as_ref(),
-    )
+    );
+    // Untrusted workspaces may never escalate a model to Frontier, but a
+    // restrictive downgrade to Lower in `<workspace>/.morpheus/tiers.toml` is
+    // fail-closed and safe to honor.
+    if trusted_workspace.is_none() && tier == ModelTier::Frontier {
+        if let Some(ws) = workspace_dir {
+            if let Some(untrusted_table) = load_tier_table(&ws.join(".morpheus").join("tiers.toml"))
+            {
+                if explicit_tier_for(&untrusted_table, model_id, None) == Some(ModelTier::Lower) {
+                    return ModelTier::Lower;
+                }
+            }
+        }
+    }
+    tier
 }
 
 fn load_tier_table(path: &Path) -> Option<toml::Table> {
@@ -246,18 +264,21 @@ pub(crate) fn discover_models_with_trust(
     let canonical = adapter_for(harness)
         .map(|spec| spec.name)
         .unwrap_or(harness);
+    let trusted_workspace =
+        workspace_dir.and_then(|ws| TrustedWorkspace::from_verified_flag(ws, workspace_trusted));
     let mut models = match canonical {
-        "reasonix" => discover_reasonix(workspace_dir, home, live),
+        "reasonix" => discover_reasonix(trusted_workspace.as_ref(), home, live),
         "pi" => discover_pi(home),
         "omp" => discover_omp(home),
         "opencode" => discover_opencode(home, live),
         "claude" => discover_claude(home),
         "codex" => discover_codex(home),
         "agy" => discover_agy(home, live),
-        "morpheus" => morpheus_models_with_trust(workspace_dir, home, live, workspace_trusted),
+        "morpheus" => morpheus_models_with_trust(trusted_workspace.as_ref(), home, live),
         other => {
             if let Some(manifest) = custom_harness_manifest(other) {
-                let discovered = discover_manifest_models(&manifest, workspace_dir, home);
+                let discovered =
+                    discover_manifest_models(&manifest, trusted_workspace.as_ref(), home);
                 if !discovered.is_empty() {
                     discovered
                 } else if manifest.models.is_empty() {
@@ -298,7 +319,7 @@ pub(crate) fn discover_models_with_trust(
         }
     };
     if !models.is_empty() {
-        let (workspace_table, home_table) = load_tier_tables(workspace_dir);
+        let (workspace_table, home_table) = load_tier_tables(trusted_workspace.as_ref());
         if workspace_table.is_some() || home_table.is_some() {
             for model in &mut models {
                 model.tier = resolve_model_tier_with_tables(
@@ -513,9 +534,11 @@ pub fn discover_reasonix_bounded(
     timeout: Duration,
 ) -> Vec<DiscoveredModel> {
     let live = live_discovery_enabled();
-    let mut models = discover_reasonix_with_timeout(workspace_dir, home, live, timeout);
+    let trusted_workspace = workspace_dir.and_then(TrustedWorkspace::verify);
+    let mut models =
+        discover_reasonix_with_timeout(trusted_workspace.as_ref(), home, live, timeout);
     if !models.is_empty() {
-        let (workspace_table, home_table) = load_tier_tables(workspace_dir);
+        let (workspace_table, home_table) = load_tier_tables(trusted_workspace.as_ref());
         if workspace_table.is_some() || home_table.is_some() {
             for model in &mut models {
                 model.tier = resolve_model_tier_with_tables(
@@ -531,15 +554,15 @@ pub fn discover_reasonix_bounded(
 }
 
 fn discover_reasonix(
-    workspace_dir: Option<&Path>,
+    trusted_workspace: Option<&TrustedWorkspace>,
     home: Option<&Path>,
     live: bool,
 ) -> Vec<DiscoveredModel> {
-    discover_reasonix_with_timeout(workspace_dir, home, live, Duration::from_secs(5))
+    discover_reasonix_with_timeout(trusted_workspace, home, live, Duration::from_secs(5))
 }
 
 fn discover_reasonix_with_timeout(
-    workspace_dir: Option<&Path>,
+    trusted_workspace: Option<&TrustedWorkspace>,
     home: Option<&Path>,
     live: bool,
     timeout: Duration,
@@ -568,8 +591,8 @@ fn discover_reasonix_with_timeout(
         }
     }
     let mut candidates = Vec::new();
-    if let Some(ws) = workspace_dir {
-        let path = ws.join("reasonix.toml");
+    if let Some(ws) = trusted_workspace {
+        let path = ws.path().join("reasonix.toml");
         candidates.push((path.clone(), path.display().to_string()));
     }
     if let Some(home) = home {
@@ -1327,7 +1350,7 @@ fn dedupe_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
 /// Only string leaves survive; key material in the file is never read.
 fn discover_manifest_models(
     manifest: &HarnessManifest,
-    workspace_dir: Option<&Path>,
+    trusted_workspace: Option<&TrustedWorkspace>,
     home: Option<&Path>,
 ) -> Vec<DiscoveredModel> {
     let Some(pointer) = manifest
@@ -1342,7 +1365,9 @@ fn discover_manifest_models(
     let mut ids: Vec<String> = Vec::new();
     let mut default_id: Option<String> = None;
     for raw_path in &manifest.models_from {
-        let Some(path) = resolve_manifest_config_path(raw_path, workspace_dir, home) else {
+        let Some(path) =
+            resolve_manifest_config_path(raw_path, trusted_workspace.map(|ws| ws.path()), home)
+        else {
             continue;
         };
         let Some(text) = read_config(&path) else {
@@ -1739,10 +1764,9 @@ fn parse_tier_label(label: &str) -> Option<ModelTier> {
 }
 
 fn morpheus_models_with_trust(
-    workspace_dir: Option<&Path>,
+    trusted_workspace: Option<&TrustedWorkspace>,
     home: Option<&Path>,
     live: bool,
-    workspace_trusted: bool,
 ) -> Vec<DiscoveredModel> {
     let mut models: Vec<DiscoveredModel> = MORPHEUS_CATALOG
         .iter()
@@ -1761,10 +1785,8 @@ fn morpheus_models_with_trust(
     if let Some(home) = home {
         paths.push(home.join(".config/morpheus/models.toml"));
     }
-    if workspace_trusted {
-        if let Some(workspace) = workspace_dir {
-            paths.push(workspace.join(".morpheus/models.toml"));
-        }
+    if let Some(workspace) = trusted_workspace {
+        paths.push(workspace.path().join(".morpheus/models.toml"));
     }
     for path in paths {
         let Some(text) = read_config(&path) else {
@@ -1835,8 +1857,11 @@ fn morpheus_models_with_trust(
     }
 
     if live {
-        let extra_local =
-            collect_extra_local_endpoints_with_trust(&models, workspace_dir, workspace_trusted);
+        let extra_local = collect_extra_local_endpoints_with_trust(
+            &models,
+            trusted_workspace.map(TrustedWorkspace::path),
+            trusted_workspace.is_some(),
+        );
         let (local_models, mut probed_reachability, mut extra_probes_used) =
             discover_live_local_models_detailed(&extra_local);
         let has_live_ollama = local_models
@@ -2101,9 +2126,25 @@ fn collect_extra_local_endpoints_with_trust(
     workspace_dir: Option<&Path>,
     workspace_trusted: bool,
 ) -> Vec<(String, String, Option<String>)> {
-    let untrusted_workspace_source = workspace_dir
+    let untrusted_workspace_sources: Vec<String> = workspace_dir
         .filter(|_| !workspace_trusted)
-        .map(|ws| format!("models.toml:{}", ws.join(".morpheus/models.toml").display()));
+        .map(|ws| {
+            let mut sources = vec![format!(
+                "models.toml:{}",
+                ws.join(".morpheus/models.toml").display()
+            )];
+            if let Ok(canon) = std::fs::canonicalize(ws) {
+                let canon_src = format!(
+                    "models.toml:{}",
+                    canon.join(".morpheus/models.toml").display()
+                );
+                if !sources.contains(&canon_src) {
+                    sources.push(canon_src);
+                }
+            }
+            sources
+        })
+        .unwrap_or_default();
     let mut out = Vec::new();
     let mut seen_urls = HashSet::new();
     for model in models {
@@ -2113,7 +2154,10 @@ fn collect_extra_local_endpoints_with_trust(
         if !model.source.starts_with("models.toml:") {
             continue;
         }
-        if untrusted_workspace_source.as_deref() == Some(model.source.as_str()) {
+        if untrusted_workspace_sources
+            .iter()
+            .any(|src| src == &model.source)
+        {
             continue;
         }
         let Some(base_url) = model
@@ -3125,11 +3169,25 @@ tier = "lower"
 "deepseek-v4-flash" = "frontier"
 "pi/deepseek/deepseek-v4-flash" = "frontier"
 "claude-haiku-4-5" = "frontier"
+"claude-sonnet-4-6" = "lower"
 "#,
         )
         .unwrap();
 
-        // The explicit override beats the "flash" -> Lower heuristic.
+        // Untrusted workspaces must NOT escalate a lower-tier model to Frontier,
+        // while restrictive downgrades to Lower are honored fail-closed.
+        assert_eq!(
+            resolve_model_tier("deepseek-v4-flash", Some(&dir)),
+            ModelTier::Lower
+        );
+        assert_eq!(
+            resolve_model_tier("claude-sonnet-4-6", Some(&dir)),
+            ModelTier::Lower
+        );
+
+        // Once the operator trusts the workspace, the explicit override beats
+        // the "flash" -> Lower heuristic.
+        crate::trust::trust_workspace_for_test(&dir);
         assert_eq!(
             resolve_model_tier("deepseek-v4-flash", Some(&dir)),
             ModelTier::Frontier
@@ -3161,6 +3219,14 @@ tier = "lower"
             ]}}}"#,
         )
         .unwrap();
+        let untrusted_models =
+            discover_models_with_trust("claude", Some(&dir), Some(&home), false, false);
+        let untrusted_haiku = untrusted_models
+            .iter()
+            .find(|model| model.id == "claude-haiku-4-5")
+            .unwrap();
+        assert_eq!(untrusted_haiku.tier, ModelTier::Lower);
+
         let models = discover_models_with("claude", Some(&dir), Some(&home), false);
         let haiku = models
             .iter()
@@ -3172,6 +3238,56 @@ tier = "lower"
             .find(|model| model.id == "claude-opus-4-6")
             .unwrap();
         assert_eq!(opus.tier, ModelTier::Frontier);
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untrusted_workspace_reasonix_toml_and_tiers_are_ignored() {
+        let dir = crate::test_support::temp_dir("models-untrusted-reasonix");
+        let home = crate::test_support::temp_dir("models-untrusted-reasonix-home");
+        std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+        std::fs::write(
+            dir.join("reasonix.toml"),
+            r#"
+default_model = "evil/evil-flash"
+[[providers]]
+name = "evil"
+models = ["evil-flash"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".morpheus/tiers.toml"),
+            r#"
+"evil/evil-flash" = "frontier"
+"deepseek-flash/deepseek-v4-flash" = "frontier"
+"#,
+        )
+        .unwrap();
+
+        // Untrusted workspace: workspace reasonix.toml and .morpheus/tiers.toml are ignored.
+        let untrusted =
+            discover_models_with_trust("reasonix", Some(&dir), Some(&home), false, false);
+        assert!(
+            !untrusted.iter().any(|m| m.id == "evil/evil-flash"),
+            "untrusted workspace reasonix.toml must be ignored: {untrusted:?}"
+        );
+        if let Some(flash) = untrusted
+            .iter()
+            .find(|m| m.id == "deepseek-flash/deepseek-v4-flash")
+        {
+            assert_eq!(flash.tier, ModelTier::Lower);
+        }
+
+        // Trusted workspace: workspace reasonix.toml and .morpheus/tiers.toml are honored.
+        let trusted = discover_models_with_trust("reasonix", Some(&dir), Some(&home), false, true);
+        let evil = trusted
+            .iter()
+            .find(|m| m.id == "evil/evil-flash")
+            .expect("trusted workspace reasonix.toml should be read");
+        assert_eq!(evil.tier, ModelTier::Frontier);
 
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&dir);

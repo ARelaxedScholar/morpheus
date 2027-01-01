@@ -16,15 +16,63 @@ const SECRETS_FILE: &str = "secrets.toml";
 /// Secrets are small; a huge file is a mistake or an attack, not data.
 const MAX_SECRETS_BYTES: u64 = 256 * 1024;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Secret string wrapper whose `Debug` and `Display` implementations always
+/// emit `"[REDACTED]"`, preventing accidental leakage into logs, panics, or
+/// diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl std::fmt::Display for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct SecretsFile {
     #[serde(default)]
     keys: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SecretStore {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, SecretString>,
+}
+
+impl std::fmt::Debug for SecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretStore")
+            .field("keys", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl SecretStore {
@@ -47,11 +95,17 @@ impl SecretStore {
         let file: SecretsFile = toml::from_str(&text).map_err(|error| {
             RuntimeError::InvalidProfile(format!("secrets: {}: {error}", path.display()))
         })?;
-        Ok(Self { values: file.keys })
+        Ok(Self {
+            values: file
+                .keys
+                .into_iter()
+                .map(|(k, v)| (k, SecretString::new(v)))
+                .collect(),
+        })
     }
 
     pub fn get(&self, env: &str) -> Option<&str> {
-        self.values.get(env).map(String::as_str)
+        self.values.get(env).map(SecretString::expose_secret)
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -65,7 +119,8 @@ impl SecretStore {
                 "secret value must not be empty".into(),
             ));
         }
-        self.values.insert(env.to_string(), value.to_string());
+        self.values
+            .insert(env.to_string(), SecretString::new(value));
         Ok(())
     }
 
@@ -86,7 +141,11 @@ impl SecretStore {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let file = SecretsFile {
-            keys: self.values.clone(),
+            keys: self
+                .values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
+                .collect(),
         };
         let text = toml::to_string_pretty(&file)
             .map_err(|error| RuntimeError::InvalidProfile(format!("secrets: {error}")))?;
@@ -305,7 +364,11 @@ mod tests {
         // Save uses the global path, so write the same file shape directly for
         // this path-level test.
         let file = SecretsFile {
-            keys: store.values.clone(),
+            keys: store
+                .values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
+                .collect(),
         };
         std::fs::write(&path, toml::to_string_pretty(&file).unwrap()).unwrap();
 
@@ -433,5 +496,27 @@ mod tests {
             assert!(matches!(err, RuntimeError::Io(_)));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_string_and_store_debug_display_never_leak_values() {
+        let secret = SecretString::new("sk-live-super-secret-value-999");
+        assert_eq!(secret.expose_secret(), "sk-live-super-secret-value-999");
+        let formatted = format!("{secret:?} {secret}");
+        assert_eq!(formatted, "[REDACTED] [REDACTED]");
+        assert!(!formatted.contains("sk-live-super-secret-value-999"));
+
+        let mut store = SecretStore::default();
+        store
+            .set("OPENAI_API_KEY", "sk-openai-do-not-leak-12345")
+            .unwrap();
+        store
+            .set("ANTHROPIC_API_KEY", "sk-ant-do-not-leak-67890")
+            .unwrap();
+        let store_debug = format!("{store:?}");
+        assert!(store_debug.contains("OPENAI_API_KEY"));
+        assert!(store_debug.contains("ANTHROPIC_API_KEY"));
+        assert!(!store_debug.contains("sk-openai-do-not-leak-12345"));
+        assert!(!store_debug.contains("sk-ant-do-not-leak-67890"));
     }
 }

@@ -133,11 +133,15 @@ fn line_chrome(line: &Line<'_>) -> usize {
     }
 }
 
-/// Separator carried by a pre-wrapped list or blockquote continuation row.
+/// Separator carried by a pre-wrapped list, blockquote, or code continuation row.
 ///
-/// `wrap_item` and `wrap_quote` emit `[prefix, "", contents]`; a second empty
-/// span means the wrap split a long token, so the rows must be glued without a space.
-fn continuation_separator(line: &Line<'_>) -> Option<&'static str> {
+/// `wrap_item`, `wrap_quote`, and `wrap_code_line` emit non-painting empty spans
+/// right after the chrome prefix:
+/// - 1 empty span -> `" "` (1 space)
+/// - 2 empty spans -> `""` (mid-token, 0 spaces)
+/// - `n + 1` empty spans (`n >= 2`) -> `n` spaces (preserves multi-space runs
+///   and leading indentation across soft-wrapped code chunks)
+fn continuation_separator(line: &Line<'_>) -> Option<String> {
     let spans = &line.spans;
     let first = spans.first()?.content.as_ref();
     let is_prefix = !first.is_empty()
@@ -146,16 +150,17 @@ fn continuation_separator(line: &Line<'_>) -> Option<&'static str> {
     if !is_prefix {
         return None;
     }
-    if !spans.get(1)?.content.is_empty() {
-        return None;
+    let empty_count = spans
+        .iter()
+        .skip(1)
+        .take_while(|span| span.content.is_empty())
+        .count();
+    match empty_count {
+        0 => None,
+        1 => Some(" ".to_owned()),
+        2 => Some(String::new()),
+        n => Some(" ".repeat(n - 1)),
     }
-    Some(
-        if spans.get(2).is_some_and(|span| span.content.is_empty()) {
-            ""
-        } else {
-            " "
-        },
-    )
 }
 
 /// Byte offset of the first grapheme after `columns` display columns.
@@ -234,14 +239,16 @@ impl TextSelection {
         }
         let mut out = String::new();
         for index in anchor.0..=end {
-            if index > anchor.0 && !out.is_empty() {
+            if index > anchor.0 {
                 // Missing rows (never painted, e.g. skipped between scroll
                 // steps) read as blank lines rather than failing the copy.
-                out.push_str(
-                    self.rows
-                        .get(&index)
-                        .map_or("\n", |row| row.before.as_str()),
-                );
+                let before = self
+                    .rows
+                    .get(&index)
+                    .map_or("\n", |row| row.before.as_str());
+                if !out.is_empty() || before != "\n" {
+                    out.push_str(before);
+                }
             }
             let Some(row) = self.rows.get(&index) else {
                 continue;
@@ -288,7 +295,7 @@ impl TextSelection {
                 "transcript rows must be tab-free before capture: {display:?}"
             );
             let chrome_end = chrome_end(&display, line_chrome(line));
-            let separator = continuation_separator(line).unwrap_or("\n");
+            let separator = continuation_separator(line).unwrap_or_else(|| "\n".to_owned());
             for part in first..count {
                 let relative = offset + part - skip;
                 if relative >= height {
@@ -950,5 +957,53 @@ mod tests {
             80,
         );
         assert_eq!(select_all(lines, 80), "hello world\nsecond line");
+    }
+
+    #[test]
+    fn soft_wrapped_code_preserves_exact_interior_indent_and_tab_spaces() {
+        // (a) Interior multiple spaces crossing a soft-wrap boundary.
+        let py = markdown("```python\nx = \"hello    world\"\n```", 18);
+        assert_eq!(select_all(py, 18), "python\nx = \"hello    world\"");
+
+        // (b) Leading indentation filling an entire soft-wrapped row.
+        let rs = markdown("```rust\n        foo();\n```", 12);
+        assert_eq!(select_all(rs, 12), "rust\n        foo();");
+
+        // (c) Tab-expanded spaces landing on a soft-wrap boundary.
+        let tsv = markdown("```text\nana\t31\tlisbon\n```", 12);
+        assert_eq!(select_all(tsv, 12), "text\nana 31  lisbon");
+
+        // Multibyte characters + multiple spaces at narrow widths never panic.
+        let mb = markdown("```text\nαβγ    δεζ\n```", 11);
+        assert_eq!(select_all(mb, 11), "text\nαβγ    δεζ");
+    }
+
+    #[test]
+    fn soft_wrapped_whitespace_only_code_continuations_preserve_spaces_without_newlines() {
+        // (a) Multi-row leading indentation spanning whitespace-only continuation chunk.
+        let rs = markdown("```rust\n                foo();\n```", 12);
+        assert_eq!(select_all(rs, 12), "rust\n                foo();");
+
+        // (b) Interior whitespace-only continuation chunk between tokens.
+        let spaces = markdown("```text\nabcdefgh        z\n```", 12);
+        assert_eq!(select_all(spaces, 12), "text\nabcdefgh        z");
+
+        // (c) Tab-expanded whitespace-only continuation chunk between tokens.
+        let tabs = markdown("```text\nabcdefgh\t\tz\n```", 12);
+        assert_eq!(select_all(tabs, 12), "text\nabcdefgh        z");
+
+        // Consecutive deeply-indented lines preserve both indentation and the real newline between them.
+        let multi = markdown(
+            "```rust\n                foo();\n                bar();\n```",
+            12,
+        );
+        assert_eq!(
+            select_all(multi, 12),
+            "rust\n                foo();\n                bar();"
+        );
+
+        // Genuine empty line inside a code block still produces a newline.
+        let blank = markdown("```rust\nlet a = 1;\n\nlet b = 2;\n```", 12);
+        assert_eq!(select_all(blank, 12), "rust\nlet a = 1;\n\nlet b = 2;");
     }
 }

@@ -187,6 +187,7 @@ fn allow_posture_surfaces_ask_questions_but_auto_approves_tools() {
 #[test]
 fn tree_rows_include_replayed_history_tools_and_branch_previews() {
     let bash = ToolPill {
+        call_id: None,
         tool: "bash".into(),
         summary: "cargo test".into(),
         elided: None,
@@ -322,6 +323,7 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
         "rambling context ".repeat(20)
     );
     let bash = ToolPill {
+        call_id: None,
         tool: "bash".into(),
         summary: "cargo test --workspace".into(),
         elided: None,
@@ -913,6 +915,7 @@ fn pasted_image_paths_and_clipboard_persistence_work() {
 #[test]
 fn bounded_live_tool_window_and_post_turn_folding_work() {
     let mk = |tool: &str, running: bool, is_error: bool, ms: Option<u64>| ToolPill {
+        call_id: None,
         tool: tool.into(),
         summary: "arg".into(),
         elided: None,
@@ -1116,6 +1119,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
     let p = TuiPalette::morpheus();
     let tools = vec![
         ToolPill {
+            call_id: None,
             tool: "Read".into(),
             summary: "morpheus-cli/src/tui.rs".into(),
             elided: None,
@@ -1125,6 +1129,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
             duration_ms: Some(45),
         },
         ToolPill {
+            call_id: None,
             tool: "Bash".into(),
             summary: "cargo test".into(),
             elided: None,
@@ -1134,6 +1139,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
             duration_ms: Some(1200),
         },
         ToolPill {
+            call_id: None,
             tool: "Edit".into(),
             summary: "morpheus-runtime/src/sessions.rs".into(),
             elided: None,
@@ -8974,6 +8980,7 @@ fn compact_uses_structured_llm_provider_and_preserves_marks_handles_and_focus() 
             harness: "morpheus".into(),
             text: format!("Edited src/auth/jwt.rs and archived test output under {handle}."),
             tools: vec![ToolPill {
+                call_id: None,
                 tool: "edit".into(),
                 summary: "src/auth/jwt.rs".into(),
                 elided: Some(handle.into()),
@@ -9066,6 +9073,7 @@ fn compact_deterministic_fallback_and_compact_continue_syntax() {
             text: "Updated src/auth.rs and hit one failing integration test.".into(),
             tools: vec![
                 ToolPill {
+                    call_id: None,
                     tool: "edit".into(),
                     summary: "src/auth.rs".into(),
                     elided: None,
@@ -9075,6 +9083,7 @@ fn compact_deterministic_fallback_and_compact_continue_syntax() {
                     duration_ms: Some(10),
                 },
                 ToolPill {
+                    call_id: None,
                     tool: "bash".into(),
                     summary: "cargo test auth_refresh failed: exit status 101".into(),
                     elided: Some(handle.into()),
@@ -9539,6 +9548,7 @@ fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue(
             text: "Updated token validation in src/auth.rs and ran tests.".into(),
             tools: vec![
                 ToolPill {
+                    call_id: None,
                     tool: "edit".into(),
                     summary: "src/auth.rs".into(),
                     elided: None,
@@ -9548,6 +9558,7 @@ fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue(
                     duration_ms: Some(15),
                 },
                 ToolPill {
+                    call_id: None,
                     tool: "bash".into(),
                     summary: "cargo test auth_refresh_failed".into(),
                     elided: Some(handle.into()),
@@ -10063,6 +10074,7 @@ fn compact_uses_deterministic_zero_llm_blackhole_by_default_with_stats_and_llm_o
                 "scratch ".repeat(60)
             ),
             tools: vec![ToolPill {
+                call_id: None,
                 tool: "read".into(),
                 summary: "src/parser.rs".into(),
                 elided: Some(handle.into()),
@@ -10083,6 +10095,7 @@ fn compact_uses_deterministic_zero_llm_blackhole_by_default_with_stats_and_llm_o
             text: "Edited src/parser.rs and hit one remaining parse_token_failed error.".into(),
             tools: vec![
                 ToolPill {
+                    call_id: None,
                     tool: "edit".into(),
                     summary: "src/parser.rs".into(),
                     elided: None,
@@ -10092,6 +10105,7 @@ fn compact_uses_deterministic_zero_llm_blackhole_by_default_with_stats_and_llm_o
                     duration_ms: Some(9),
                 },
                 ToolPill {
+                    call_id: None,
                     tool: "bash".into(),
                     summary: "cargo test parse_token_failed".into(),
                     elided: Some(handle.into()),
@@ -14984,6 +14998,7 @@ fn worker_reset_stream_invalidates_live_markdown_cache_for_multibyte_utf8() {
     tx.send(WorkerMsg::ThoughtChunk("attempt-1 thought".into()))
         .unwrap();
     tx.send(WorkerMsg::ToolStart {
+        call_id: None,
         tool: "attempt1_tool".into(),
         summary: "stale".into(),
     })
@@ -15398,6 +15413,7 @@ fn derive_live_activity_covers_blocked_busy_delegating_and_idle_states() {
 
     // Busy with running tool pill in live_tools beats live_status.
     state.live_tools.push(ToolPill {
+        call_id: None,
         tool: "edit".into(),
         summary: "morpheus-cli/src/tui/mod.rs".into(),
         elided: None,
@@ -16282,4 +16298,306 @@ fn clear_command_resets_tab_triage_for_focus_bar_and_inbox() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opencode_v2_tool_use_events_correlate_call_id_summaries_durations_and_zero_zombies() {
+    // Real opencode v2.5.1 tool_use envelopes: completed read with camelCase filePath,
+    // completed bash with command, error code tool with code, and apply_patch with patchText.
+    let read_line = serde_json::json!({
+        "type": "tool_use",
+        "part": {
+            "id": "prt_read_1",
+            "callID": "call_read_1",
+            "type": "tool",
+            "tool": "read",
+            "state": {
+                "status": "completed",
+                "title": "read",
+                "input": {"filePath": "/home/user/repo/src/lib.rs"},
+                "time": {"start": 1000, "end": 1042}
+            }
+        }
+    })
+    .to_string();
+
+    let read_evs = extract_cli_live_events(&read_line);
+    assert_eq!(
+        read_evs.len(),
+        2,
+        "must emit ToolStart then ToolEnd, no zombie"
+    );
+    assert!(matches!(
+        &read_evs[0],
+        WorkerMsg::ToolStart { call_id: Some(cid), tool, summary }
+            if cid == "call_read_1" && tool == "read" && summary == "src/lib.rs"
+    ));
+    assert!(matches!(
+        &read_evs[1],
+        WorkerMsg::ToolEnd { call_id: Some(cid), tool, is_error: false, duration_ms: Some(42) }
+            if cid == "call_read_1" && tool == "read"
+    ));
+
+    let bash_err_line = serde_json::json!({
+        "type": "tool_use",
+        "part": {
+            "id": "prt_bash_2",
+            "callID": "call_bash_2",
+            "type": "tool",
+            "tool": "bash",
+            "state": {
+                "status": "error",
+                "input": {"command": "cargo test --locked"},
+                "time": {"start": 2000, "end": 2350}
+            }
+        }
+    })
+    .to_string();
+
+    let bash_evs = extract_cli_live_events(&bash_err_line);
+    assert_eq!(bash_evs.len(), 2);
+    assert!(matches!(
+        &bash_evs[0],
+        WorkerMsg::ToolStart { call_id: Some(cid), tool, summary }
+            if cid == "call_bash_2" && tool == "bash" && summary == "cargo test --locked"
+    ));
+    assert!(matches!(
+        &bash_evs[1],
+        WorkerMsg::ToolEnd { call_id: Some(cid), tool, is_error: true, duration_ms: Some(350) }
+            if cid == "call_bash_2" && tool == "bash"
+    ));
+
+    let code_line = serde_json::json!({
+        "type": "tool_use",
+        "part": {
+            "id": "prt_code_3",
+            "type": "tool",
+            "tool": "python",
+            "state": {
+                "status": "completed",
+                "input": {"code": "print(42)\nprint(43)"},
+                "time": {"start": 500, "end": 515}
+            }
+        }
+    })
+    .to_string();
+    let code_evs = extract_cli_live_events(&code_line);
+    assert!(matches!(
+        &code_evs[0],
+        WorkerMsg::ToolStart { call_id: Some(cid), tool, summary }
+            if cid == "prt_code_3" && tool == "python" && summary == "print(42)"
+    ));
+
+    let patch_line = serde_json::json!({
+        "type": "tool_use",
+        "part": {
+            "id": "prt_patch_4",
+            "type": "tool",
+            "tool": "apply_patch",
+            "state": {
+                "status": "completed",
+                "input": {"patchText": "*** Begin Patch\n*** Update File: morpheus-cli/src/theme.rs\n@@\n-a\n+b"},
+                "time": {"start": 100, "end": 125}
+            }
+        }
+    })
+    .to_string();
+    let patch_evs = extract_cli_live_events(&patch_line);
+    assert!(matches!(
+        &patch_evs[0],
+        WorkerMsg::ToolStart { tool, summary, .. }
+            if tool == "apply_patch" && summary == "src/theme.rs"
+    ));
+
+    // Verify TuiState processes all events with exact durations and zero zombie "tool" pills.
+    let dir = std::env::temp_dir().join(format!("morpheus-opencode-pills-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_dir = dir.join("state");
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+        hashlines: false,
+        lsp: false,
+    };
+    let engine = MorpheusEngine::open_with_state_dir(&dir, &state_dir, "testhost", "main").unwrap();
+    let mut state = TuiState::new(&app, &engine, None, None, None, None).unwrap();
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    for ev in read_evs
+        .into_iter()
+        .chain(bash_evs)
+        .chain(code_evs)
+        .chain(patch_evs)
+    {
+        tx.send(ev).unwrap();
+    }
+    state.poll_worker();
+    assert_eq!(state.live_tools.len(), 4);
+    assert!(
+        state
+            .live_tools
+            .iter()
+            .all(|p| p.tool != "tool" && !p.running),
+        "must have zero zombie or nameless 'tool' pills: {:?}",
+        state.live_tools
+    );
+    assert_eq!(state.live_tools[0].duration_ms, Some(42));
+    assert!(!state.live_tools[0].is_error);
+    assert_eq!(state.live_tools[1].duration_ms, Some(350));
+    assert!(state.live_tools[1].is_error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markdown_nested_fences_tilde_fences_and_wrapped_code_rail() {
+    let palette = TuiPalette::morpheus();
+    let md = Markdown {
+        palette: &palette,
+        width: 24,
+        details: false,
+    };
+
+    // 1. Nested 4-backtick markdown fence containing a 3-backtick rust fence.
+    let nested = "````markdown\n```rust\nfn main() {}\n```\n````\nAfter fence";
+    let mut lines = Vec::new();
+    md.render(&mut lines, nested);
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(texts[0], "  ▎ markdown");
+    assert_eq!(texts[1], "  ▎ ```rust");
+    assert_eq!(texts[2], "  ▎ fn main() {}");
+    assert_eq!(texts[3], "  ▎ ```");
+    assert_eq!(texts[4], "  After fence");
+
+    // 2. Tilde fence (`~~~`).
+    let tilde = "~~~toml\nkey = \"val\"\n~~~\nOutside";
+    let mut tilde_lines = Vec::new();
+    md.render(&mut tilde_lines, tilde);
+    let tilde_texts: Vec<String> = tilde_lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(tilde_texts[0], "  ▎ toml");
+    assert_eq!(tilde_texts[1], "  ▎ key = \"val\"");
+    assert_eq!(tilde_texts[2], "  Outside");
+
+    // 3. Long code line wraps at width (24 -> 20 cols of code after "  ▎ ") keeping "  ▎ " rail.
+    let long_code = "```txt\n0123456789abcdefghijKLMNO\n```";
+    let mut wrap_lines = Vec::new();
+    md.render(&mut wrap_lines, long_code);
+    let wrap_texts: Vec<String> = wrap_lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        wrap_texts.len(),
+        3,
+        "header + 2 wrapped code rows: {wrap_texts:?}"
+    );
+    assert_eq!(wrap_texts[0], "  ▎ txt");
+    assert_eq!(wrap_texts[1], "  ▎ 0123456789abcdefghij");
+    assert_eq!(wrap_texts[2], "  ▎ KLMNO");
+}
+
+#[test]
+fn cli_events_handles_tool_execution_update_and_preserves_call_ids() {
+    let start = cli_events::extract_cli_live_events(
+        r#"{"type":"tool_execution_start","toolCallId":"tc_9","name":"bash","title":"cargo check"}"#,
+    );
+    assert_eq!(start.len(), 1);
+    match &start[0] {
+        WorkerMsg::ToolStart {
+            call_id,
+            tool,
+            summary,
+        } => {
+            assert_eq!(call_id.as_deref(), Some("tc_9"));
+            assert_eq!(tool, "bash");
+            assert_eq!(summary, "cargo check");
+        }
+        _ => panic!("expected ToolStart"),
+    }
+
+    let upd = cli_events::extract_cli_live_events(
+        r#"{"type":"tool_execution_update","toolCallId":"tc_9","name":"bash","title":"Running cargo check"}"#,
+    );
+    assert_eq!(upd.len(), 1);
+    match &upd[0] {
+        WorkerMsg::ToolUpdate {
+            call_id,
+            tool,
+            summary,
+        } => {
+            assert_eq!(call_id.as_deref(), Some("tc_9"));
+            assert_eq!(tool, "bash");
+            assert_eq!(summary, "Running cargo check");
+        }
+        _ => panic!("expected ToolUpdate"),
+    }
+
+    let end = cli_events::extract_cli_live_events(
+        r#"{"type":"tool_execution_end","toolCallId":"tc_9","name":"bash","is_error":true}"#,
+    );
+    assert_eq!(end.len(), 1);
+    match &end[0] {
+        WorkerMsg::ToolEnd {
+            call_id,
+            tool,
+            is_error,
+            ..
+        } => {
+            assert_eq!(call_id.as_deref(), Some("tc_9"));
+            assert_eq!(tool, "bash");
+            assert!(*is_error);
+        }
+        _ => panic!("expected ToolEnd"),
+    }
+}
+
+#[test]
+fn compose_cli_turn_text_surfaces_structured_error_with_multistep_prose() {
+    let combined = compose_cli_turn_text(
+        "Step 1: inspected files.",
+        Some("429 Too Many Requests"),
+        "",
+        false,
+    );
+    assert_eq!(
+        combined,
+        "Step 1: inspected files.\n\n⚠ 429 Too Many Requests"
+    );
+
+    // Does not duplicate when error text is already present in prose.
+    let dedup = compose_cli_turn_text(
+        "Hit 429 Too Many Requests during step 2.",
+        Some("429 Too Many Requests"),
+        "",
+        false,
+    );
+    assert_eq!(dedup, "Hit 429 Too Many Requests during step 2.");
+
+    // Empty prose falls back directly to the structured error.
+    let err_only = compose_cli_turn_text("", Some("401 Unauthorized"), "", false);
+    assert_eq!(err_only, "401 Unauthorized");
 }

@@ -139,7 +139,7 @@ fn consume_st_terminated_body(chars: &mut std::iter::Peekable<std::str::Chars<'_
     }
 }
 
-pub(crate) fn strip_ansi_sequences(raw: &str) -> String {
+pub fn strip_ansi_sequences(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {

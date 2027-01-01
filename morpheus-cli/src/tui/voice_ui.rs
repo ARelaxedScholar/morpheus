@@ -81,7 +81,8 @@ pub(super) enum VoiceCommit {
 
 impl VoiceOverlay {
     pub(super) fn open(current_repo: &Path) -> Self {
-        // Warm local whisper-server in the background while the user speaks.
+        // Warm local STT (in-process TinyASR by default) in the background while the user speaks.
+        #[cfg(not(test))]
         morpheus_runtime::prewarm_local_stt();
         let mut repos = Vec::new();
         let canonical =
@@ -409,6 +410,9 @@ pub(super) fn draw_voice_overlay(
             } else {
                 p.accent
             };
+            let stt_hint = morpheus_runtime::tinyasr_status_hint()
+                .map(|h| format!(" · {h}"))
+                .unwrap_or_default();
             Line::from(vec![
                 Span::styled(
                     format!(" ● {state_label} "),
@@ -418,18 +422,27 @@ pub(super) fn draw_voice_overlay(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("  {meter}  {secs:.1}s · {}", overlay.backend_label),
+                    format!(
+                        "  {meter}  {secs:.1}s · {}{stt_hint}",
+                        overlay.backend_label
+                    ),
                     Style::default().fg(p.text_dim),
                 ),
             ])
         }
-        VoicePhase::Transcribing => Line::from(vec![Span::styled(
-            " ◐ TRANSCRIBING WITH REPO LEXICON... ",
-            Style::default()
-                .fg(p.bg)
-                .bg(p.accent_alt)
-                .add_modifier(Modifier::BOLD),
-        )]),
+        VoicePhase::Transcribing => {
+            let label = match morpheus_runtime::tinyasr_status_hint() {
+                Some(hint) => format!(" ◐ {} ", hint.to_ascii_uppercase()),
+                None => " ◐ TRANSCRIBING WITH REPO LEXICON... ".to_string(),
+            };
+            Line::from(vec![Span::styled(
+                label,
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            )])
+        }
         VoicePhase::Review => Line::from(vec![Span::styled(
             format!(" ✓ READY ({}) ", overlay.backend_label),
             Style::default()
@@ -590,19 +603,23 @@ fn voice_stream_worker(
     let empty_lexicon = RepoLexicon::default();
     let mut committed = String::new();
     let mut last_raw = String::new();
+    let mut last_err: Option<String> = None;
 
     let process_segment = |mut pcm: Vec<u8>,
                            endpoint_cache: &mut Option<morpheus_runtime::SttEndpoint>,
                            committed: &mut String,
-                           last_raw: &mut String| {
+                           last_raw: &mut String,
+                           last_err: &mut Option<String>| {
         if cancel.load(Ordering::Acquire) {
             return;
         }
         if endpoint_cache.is_none() {
-            if let Ok(ep) = resolve_stt_endpoint() {
-                *endpoint_cache = Some(ep);
-            } else {
-                return;
+            match resolve_stt_endpoint() {
+                Ok(ep) => *endpoint_cache = Some(ep),
+                Err(e) => {
+                    *last_err = Some(e.to_string());
+                    return;
+                }
             }
         }
         let Some(ref ep) = *endpoint_cache else {
@@ -610,18 +627,66 @@ fn voice_stream_worker(
         };
         normalize_pcm_s16le(&mut pcm);
         let wav = pcm_s16le_to_wav(&pcm, VOICE_SAMPLE_RATE, 1);
-        if let Ok((clean, raw)) = transcribe_wav_with_raw(ep, &wav, &empty_lexicon) {
-            if !raw.is_empty() {
-                *last_raw = raw;
+        match transcribe_wav_with_raw(ep, &wav, &empty_lexicon) {
+            Ok((clean, raw)) => {
+                if !raw.is_empty() {
+                    *last_raw = raw;
+                }
+                if !clean.is_empty() {
+                    append_transcript_chunk(committed, &clean);
+                    let _ = ev_tx.send(VoiceStreamEvent::Partial {
+                        text: committed.clone(),
+                        backend: ep.label.clone(),
+                    });
+                }
             }
-            if !clean.is_empty() {
-                append_transcript_chunk(committed, &clean);
-                let _ = ev_tx.send(VoiceStreamEvent::Partial {
-                    text: committed.clone(),
-                    backend: ep.label.clone(),
-                });
+            Err(e) => {
+                *last_err = Some(e.to_string());
             }
         }
+    };
+
+    let finalize_stream = |req: FinalizeReq,
+                           endpoint_cache: &mut Option<morpheus_runtime::SttEndpoint>,
+                           committed: &mut String,
+                           last_raw: &mut String,
+                           last_err: &mut Option<String>|
+     -> Result<(VoiceIntent, String), String> {
+        let endpoint = match endpoint_cache.take() {
+            Some(ep) => ep,
+            None => resolve_stt_endpoint().map_err(|e| e.to_string())?,
+        };
+        let lexicon = RepoLexicon::build(&req.target_repo, &req.recent_terms);
+        let (tail_clean, tail_raw) = transcribe_wav_with_raw(&endpoint, &req.tail_wav, &lexicon)
+            .map_err(|e| e.to_string())?;
+        if !tail_raw.is_empty() {
+            *last_raw = tail_raw;
+        }
+        append_transcript_chunk(committed, &tail_clean);
+        if committed.trim().is_empty() {
+            if let Some(err) = last_err.take() {
+                return Err(err);
+            }
+            let detail = if req.total_dur < 0.15 {
+                format!(
+                    "no speech detected ({:.1}s · clip too short · {})",
+                    req.total_dur, req.capture_backend
+                )
+            } else if !last_raw.is_empty() {
+                format!(
+                    "no speech detected ({:.1}s · mic {:.0} dB · {} · stt: {})",
+                    req.total_dur, req.peak_db, req.capture_backend, last_raw
+                )
+            } else {
+                format!(
+                    "no speech detected ({:.1}s · mic {:.0} dB · {})",
+                    req.total_dur, req.peak_db, req.capture_backend
+                )
+            };
+            return Err(detail);
+        }
+        let intent = snap_and_parse_intent(committed, &lexicon);
+        Ok((intent, endpoint.label))
     };
 
     loop {
@@ -631,88 +696,44 @@ fn voice_stream_worker(
         if let Ok(req) = fin_rx.try_recv() {
             // Drain any completed clauses already queued before finalizing the tail.
             while let Ok(seg) = seg_rx.try_recv() {
-                process_segment(seg, &mut endpoint_cache, &mut committed, &mut last_raw);
+                process_segment(
+                    seg,
+                    &mut endpoint_cache,
+                    &mut committed,
+                    &mut last_raw,
+                    &mut last_err,
+                );
             }
-            let res = (|| -> Result<(VoiceIntent, String), String> {
-                let endpoint = match endpoint_cache.take() {
-                    Some(ep) => ep,
-                    None => resolve_stt_endpoint().map_err(|e| e.to_string())?,
-                };
-                let lexicon = RepoLexicon::build(&req.target_repo, &req.recent_terms);
-                let (tail_clean, tail_raw) =
-                    transcribe_wav_with_raw(&endpoint, &req.tail_wav, &lexicon)
-                        .map_err(|e| e.to_string())?;
-                if !tail_raw.is_empty() {
-                    last_raw = tail_raw;
-                }
-                append_transcript_chunk(&mut committed, &tail_clean);
-                if committed.trim().is_empty() {
-                    let detail = if req.total_dur < 0.15 {
-                        format!(
-                            "no speech detected ({:.1}s · clip too short · {})",
-                            req.total_dur, req.capture_backend
-                        )
-                    } else if !last_raw.is_empty() {
-                        format!(
-                            "no speech detected ({:.1}s · mic {:.0} dB · {} · stt: {})",
-                            req.total_dur, req.peak_db, req.capture_backend, last_raw
-                        )
-                    } else {
-                        format!(
-                            "no speech detected ({:.1}s · mic {:.0} dB · {})",
-                            req.total_dur, req.peak_db, req.capture_backend
-                        )
-                    };
-                    return Err(detail);
-                }
-                let intent = snap_and_parse_intent(&committed, &lexicon);
-                Ok((intent, endpoint.label))
-            })();
+            let res = finalize_stream(
+                req,
+                &mut endpoint_cache,
+                &mut committed,
+                &mut last_raw,
+                &mut last_err,
+            );
             let _ = ev_tx.send(VoiceStreamEvent::Final(res));
             return;
         }
 
         match seg_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(seg) => process_segment(seg, &mut endpoint_cache, &mut committed, &mut last_raw),
+            Ok(seg) => process_segment(
+                seg,
+                &mut endpoint_cache,
+                &mut committed,
+                &mut last_raw,
+                &mut last_err,
+            ),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Capture stopped; wait briefly for FinalizeReq (or exit on cancel/disconnect).
                 if let Ok(req) = fin_rx.recv_timeout(Duration::from_millis(500)) {
-                    let res = (|| -> Result<(VoiceIntent, String), String> {
-                        let endpoint = match endpoint_cache.take() {
-                            Some(ep) => ep,
-                            None => resolve_stt_endpoint().map_err(|e| e.to_string())?,
-                        };
-                        let lexicon = RepoLexicon::build(&req.target_repo, &req.recent_terms);
-                        let (tail_clean, tail_raw) =
-                            transcribe_wav_with_raw(&endpoint, &req.tail_wav, &lexicon)
-                                .map_err(|e| e.to_string())?;
-                        if !tail_raw.is_empty() {
-                            last_raw = tail_raw;
-                        }
-                        append_transcript_chunk(&mut committed, &tail_clean);
-                        if committed.trim().is_empty() {
-                            let detail = if req.total_dur < 0.15 {
-                                format!(
-                                    "no speech detected ({:.1}s · clip too short · {})",
-                                    req.total_dur, req.capture_backend
-                                )
-                            } else if !last_raw.is_empty() {
-                                format!(
-                                    "no speech detected ({:.1}s · mic {:.0} dB · {} · stt: {})",
-                                    req.total_dur, req.peak_db, req.capture_backend, last_raw
-                                )
-                            } else {
-                                format!(
-                                    "no speech detected ({:.1}s · mic {:.0} dB · {})",
-                                    req.total_dur, req.peak_db, req.capture_backend
-                                )
-                            };
-                            return Err(detail);
-                        }
-                        let intent = snap_and_parse_intent(&committed, &lexicon);
-                        Ok((intent, endpoint.label))
-                    })();
+                    let res = finalize_stream(
+                        req,
+                        &mut endpoint_cache,
+                        &mut committed,
+                        &mut last_raw,
+                        &mut last_err,
+                    );
                     let _ = ev_tx.send(VoiceStreamEvent::Final(res));
                 }
                 return;
@@ -915,7 +936,7 @@ mod tests {
         };
         tx.send(VoiceStreamEvent::Partial {
             text: "fix voice streaming".into(),
-            backend: "local-whisper".into(),
+            backend: "local-tinyasr".into(),
         })
         .unwrap();
         let (dirty, auto) = overlay.poll();
@@ -923,6 +944,105 @@ mod tests {
         assert_eq!(auto, None);
         assert_eq!(overlay.phase, VoicePhase::Listening);
         assert_eq!(overlay.live_transcript, "fix voice streaming");
-        assert_eq!(overlay.backend_label, "local-whisper");
+        assert_eq!(overlay.backend_label, "local-tinyasr");
+    }
+
+    #[test]
+    fn voice_stream_worker_surfaces_segment_error_when_tail_is_silent() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        static STT_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = STT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_url = std::env::var_os("MORPHEUS_STT_URL");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stt");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = b"upstream stt failure";
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        unsafe {
+            std::env::set_var(
+                "MORPHEUS_STT_URL",
+                format!("http://{addr}/v1/audio/transcriptions"),
+            );
+        }
+
+        let (seg_tx, seg_rx) = mpsc::channel();
+        let (fin_tx, fin_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn(move || {
+            voice_stream_worker(seg_rx, fin_rx, ev_tx, cancel);
+        });
+
+        // Send an audible PCM segment that will fail with HTTP 500.
+        let mut audible_pcm = Vec::with_capacity(6_400);
+        for i in 0..3_200i32 {
+            let s = if i % 2 == 0 { 4000i16 } else { -4000i16 };
+            audible_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        seg_tx.send(audible_pcm).unwrap();
+
+        // Finalize with a silent tail WAV (so tail transcription returns Ok(("", ""))).
+        let silent_tail = pcm_s16le_to_wav(&vec![0u8; 6_400], VOICE_SAMPLE_RATE, 1);
+        fin_tx
+            .send(FinalizeReq {
+                tail_wav: silent_tail,
+                target_repo: PathBuf::from("/tmp"),
+                recent_terms: Vec::new(),
+                total_dur: 1.5,
+                peak_db: -12.0,
+                capture_backend: "mock".into(),
+            })
+            .unwrap();
+
+        let event = ev_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker should emit Final event");
+        let _ = worker.join();
+        let _ = server.join();
+
+        unsafe {
+            match prev_url {
+                Some(v) => std::env::set_var("MORPHEUS_STT_URL", v),
+                None => std::env::remove_var("MORPHEUS_STT_URL"),
+            }
+        }
+
+        match event {
+            VoiceStreamEvent::Final(Err(err)) => {
+                assert!(
+                    err.contains("HTTP 500") && err.contains("upstream stt failure"),
+                    "expected surfaced segment STT error, got: {err}"
+                );
+                assert!(
+                    !err.contains("no speech detected"),
+                    "must not mask segment STT error as no speech detected: {err}"
+                );
+            }
+            VoiceStreamEvent::Final(Ok((intent, label))) => {
+                panic!(
+                    "expected Final(Err(..)), got Final(Ok({:?}, {:?}))",
+                    intent.cleaned_text, label
+                )
+            }
+            VoiceStreamEvent::Partial { text, backend } => {
+                panic!("expected Final(Err(..)), got Partial({text:?}, {backend:?})")
+            }
+        }
     }
 }

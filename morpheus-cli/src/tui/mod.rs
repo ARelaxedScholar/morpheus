@@ -6,6 +6,7 @@
 //! seamless TOML theming (`/theme <name>`).
 
 mod ask_ui;
+mod cli_events;
 mod clipboard;
 mod emblem;
 mod failover_ui;
@@ -28,6 +29,7 @@ mod tests;
 mod triage_ui;
 mod tty_input;
 mod voice_ui;
+mod warm_session;
 mod welcome_ui;
 mod wrap;
 
@@ -72,6 +74,9 @@ use self::tty_input::TtyEventReader;
 use self::voice_ui::{
     draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
 };
+#[cfg(test)]
+use self::warm_session::missing_harness_binary_message;
+use self::warm_session::{preflight_harness_binary, program_on_path, WarmAcp, WarmCodex};
 use self::welcome_ui::*;
 
 use crate::commands::{self, CliError};
@@ -1308,6 +1313,7 @@ impl From<PlanTone> for SystemTone {
 
 #[derive(Debug, Clone)]
 struct ToolPill {
+    call_id: Option<String>,
     tool: String,
     summary: String,
     elided: Option<String>,
@@ -1478,12 +1484,20 @@ enum WorkerMsg {
     TextChunk(String),
     ThoughtChunk(String),
     ToolStart {
+        call_id: Option<String>,
+        tool: String,
+        summary: String,
+    },
+    ToolUpdate {
+        call_id: Option<String>,
         tool: String,
         summary: String,
     },
     ToolEnd {
+        call_id: Option<String>,
         tool: String,
         is_error: bool,
+        duration_ms: Option<u64>,
     },
     HarnessCommands {
         harness: String,
@@ -1525,78 +1539,6 @@ struct PendingAcpResume {
     generation: u64,
     harness: String,
     tab: String,
-}
-
-struct WarmAcp {
-    harness: String,
-    model: String,
-    /// A fresh fallback session still needs the same model selection as a
-    /// cold first turn. A loaded conversation already has its own model.
-    needs_model: bool,
-    /// Whether this warm ACP session actually holds conversation history
-    /// (loaded via `session/load` or completed at least one prompt turn).
-    has_history: bool,
-    effort: Option<String>,
-    permission: PermissionPosture,
-    auth_epoch: u64,
-    session: AcpSession,
-    last_thread_total: TokenTotals,
-}
-
-impl WarmAcp {
-    fn resume(
-        previous: Option<Self>,
-        harness: String,
-        model: String,
-        permission: PermissionPosture,
-        auth_epoch_path: Option<&Path>,
-        dir: &Path,
-        id: &str,
-    ) -> Result<(Self, AcpResume), RuntimeError> {
-        let current_epoch = read_harness_auth_epoch(auth_epoch_path, &harness);
-        if let Some(mut warm) = previous {
-            if warm.harness == harness
-                && warm.model == model
-                && warm.permission == permission
-                && warm.auth_epoch == current_epoch
-                && warm.session.is_alive()
-            {
-                let outcome = warm.session.resume_or_new(id, dir)?;
-                warm.needs_model = outcome != AcpResume::Loaded;
-                warm.has_history = outcome == AcpResume::Loaded;
-                warm.effort = None;
-                warm.last_thread_total = TokenTotals::default();
-                return Ok((warm, outcome));
-            }
-        }
-        let spawn_epoch = read_harness_auth_epoch(auth_epoch_path, &harness);
-        let (program, args) = acp_launch(&harness, permission, &model);
-        let (session, outcome) = AcpSession::spawn_resuming(program, &args, dir, id)?;
-        Ok((
-            Self {
-                harness,
-                model,
-                needs_model: outcome != AcpResume::Loaded,
-                has_history: outcome == AcpResume::Loaded,
-                effort: None,
-                permission,
-                auth_epoch: spawn_epoch,
-                session,
-                last_thread_total: TokenTotals::default(),
-            },
-            outcome,
-        ))
-    }
-}
-
-struct WarmCodex {
-    harness: String,
-    model: String,
-    effort: Option<String>,
-    permission: PermissionPosture,
-    auth_epoch: u64,
-    session: CodexSession,
-    last_thread_total: TokenTotals,
 }
 
 #[derive(Debug, Clone)]
@@ -10920,6 +10862,7 @@ impl TuiState {
                                 self.live_phase_thought = false;
                                 self.live_status = Some(format!("running {tool}"));
                                 self.live_tools.push(ToolPill {
+                                    call_id: None,
                                     tool,
                                     summary,
                                     elided: None,
@@ -11107,7 +11050,11 @@ impl TuiState {
                         }
                         changed = true;
                     }
-                    Ok(WorkerMsg::ToolStart { tool, summary }) => {
+                    Ok(WorkerMsg::ToolStart {
+                        call_id,
+                        tool,
+                        summary,
+                    }) => {
                         self.live_status = Some(decorate_incremental_status(
                             self.is_incremental_delegation_active(),
                             self.decisions.count(),
@@ -11120,27 +11067,87 @@ impl TuiState {
                             Some("tui"),
                             format!("tool {tool}"),
                         );
-                        self.live_tools.push(ToolPill {
-                            tool,
-                            summary,
-                            elided: None,
-                            is_error: false,
-                            running: true,
-                            started_at: Some(Instant::now()),
-                            duration_ms: None,
+                        let existing_idx = call_id.as_deref().and_then(|cid| {
+                            self.live_tools
+                                .iter()
+                                .rposition(|t| t.call_id.as_deref() == Some(cid))
                         });
+                        if let Some(idx) = existing_idx {
+                            let pill = &mut self.live_tools[idx];
+                            if pill.tool == "tool" && tool != "tool" {
+                                pill.tool = tool;
+                            }
+                            if !summary.is_empty() {
+                                pill.summary = summary;
+                            }
+                        } else {
+                            self.live_tools.push(ToolPill {
+                                call_id,
+                                tool,
+                                summary,
+                                elided: None,
+                                is_error: false,
+                                running: true,
+                                started_at: Some(Instant::now()),
+                                duration_ms: None,
+                            });
+                        }
                         changed = true;
                     }
-                    Ok(WorkerMsg::ToolEnd { tool, is_error }) => {
+                    Ok(WorkerMsg::ToolUpdate {
+                        call_id,
+                        tool,
+                        summary,
+                    }) => {
+                        let target_idx = call_id
+                            .as_deref()
+                            .and_then(|cid| {
+                                self.live_tools
+                                    .iter()
+                                    .rposition(|t| t.call_id.as_deref() == Some(cid))
+                            })
+                            .or_else(|| {
+                                self.live_tools
+                                    .iter()
+                                    .rposition(|t| t.tool == tool && t.running)
+                            });
+                        if let Some(idx) = target_idx {
+                            let pill = &mut self.live_tools[idx];
+                            if !summary.is_empty() {
+                                pill.summary = summary;
+                            }
+                            self.live_last_event_at = Some(Instant::now());
+                            changed = true;
+                        }
+                    }
+                    Ok(WorkerMsg::ToolEnd {
+                        call_id,
+                        tool,
+                        is_error,
+                        duration_ms,
+                    }) => {
                         diagnostics::record(
                             DiagnosticEventKind::ToolResult,
                             Some("tui"),
                             format!("tool {tool} error={is_error}"),
                         );
-                        let target_idx = self
-                            .live_tools
-                            .iter()
-                            .rposition(|t| t.tool == tool && t.running)
+                        let target_idx = call_id
+                            .as_deref()
+                            .and_then(|cid| {
+                                self.live_tools
+                                    .iter()
+                                    .rposition(|t| t.call_id.as_deref() == Some(cid) && t.running)
+                                    .or_else(|| {
+                                        self.live_tools
+                                            .iter()
+                                            .rposition(|t| t.call_id.as_deref() == Some(cid))
+                                    })
+                            })
+                            .or_else(|| {
+                                self.live_tools
+                                    .iter()
+                                    .rposition(|t| t.tool == tool && t.running)
+                            })
                             .or_else(|| {
                                 if tool == "tool" {
                                     self.live_tools.iter().position(|t| t.running)
@@ -11153,8 +11160,9 @@ impl TuiState {
                             let last = &mut self.live_tools[idx];
                             last.running = false;
                             last.is_error = is_error;
-                            last.duration_ms =
-                                last.started_at.map(|s| s.elapsed().as_millis() as u64);
+                            last.duration_ms = duration_ms.or_else(|| {
+                                last.started_at.map(|s| s.elapsed().as_millis() as u64)
+                            });
                         }
                         self.live_last_event_at = Some(Instant::now());
                         changed = true;
@@ -17262,6 +17270,7 @@ impl TuiState {
                         .tools
                         .into_iter()
                         .map(|t| ToolPill {
+                            call_id: None,
                             tool: t.tool,
                             summary: t.summary,
                             elided: None,
@@ -19745,21 +19754,17 @@ fn execute_worker(
         }
     }
 
-    // Preflight external CLI binary availability before gating/recording on the
-    // ledger so a missing binary never spams ledger errors.
-    let required_program = if review_read_only {
-        spec.cli.map(|cli| cli.program)
-    } else if spec.name == "codex" {
-        Some(spec.cli.map(|cli| cli.program).unwrap_or("codex"))
-    } else if is_acp_harness(spec.name) {
-        Some(acp_launch(spec.name, ctx.permission, &ctx.model).0)
-    } else {
-        spec.cli.map(|cli| cli.program)
-    };
-    if let Some(program) = required_program {
-        if !program_on_path(program) {
-            return WorkerResult::Error(missing_harness_binary_message(spec.name, program));
-        }
+    if let Err(msg) = preflight_harness_binary(
+        spec,
+        &ctx.model,
+        ctx.thinking_effort.as_deref(),
+        ctx.permission,
+        review_read_only,
+        &warm_codex,
+        &warm_acp,
+        auth_epoch_path.as_deref(),
+    ) {
+        return WorkerResult::Error(msg);
     }
 
     // Codex `app-server`: a real JSON-RPC approval bridge. `codex exec --json`
@@ -19792,17 +19797,15 @@ fn execute_worker(
             Err(error) => return WorkerResult::Error(format!("warm codex lock poisoned: {error}")),
         };
         let current_auth_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
-        let needs_spawn = match guard.as_mut() {
-            Some(warm) => {
-                warm.harness != spec.name
-                    || warm.model != ctx.model
-                    || warm.effort != ctx.thinking_effort
-                    || warm.permission != ctx.permission
-                    || warm.auth_epoch != current_auth_epoch
-                    || !warm.session.is_alive()
-            }
-            None => true,
-        };
+        let needs_spawn = !guard.as_mut().is_some_and(|warm| {
+            warm.matches_live(
+                spec.name,
+                &ctx.model,
+                ctx.thinking_effort.as_deref(),
+                ctx.permission,
+                current_auth_epoch,
+            )
+        });
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
             let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
@@ -19855,16 +19858,34 @@ fn execute_worker(
                 AcpEvent::Thought(chunk) => {
                     let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
                 }
-                AcpEvent::ToolStart { name, title } => {
+                AcpEvent::ToolStart {
+                    call_id,
+                    name,
+                    title,
+                } => {
                     let _ = stream_tx.send(WorkerMsg::ToolStart {
+                        call_id,
                         tool: name,
                         summary: title,
                     });
                 }
-                AcpEvent::ToolEnd { name, ok } => {
+                AcpEvent::ToolUpdate {
+                    call_id,
+                    name,
+                    title,
+                } => {
+                    let _ = stream_tx.send(WorkerMsg::ToolUpdate {
+                        call_id,
+                        tool: name,
+                        summary: title,
+                    });
+                }
+                AcpEvent::ToolEnd { call_id, name, ok } => {
                     let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                        call_id,
                         tool: name,
                         is_error: !ok,
+                        duration_ms: None,
                     });
                 }
                 AcpEvent::Commands(commands) => {
@@ -19999,16 +20020,9 @@ fn execute_worker(
             }
         };
         let current_auth_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
-        let needs_spawn = match guard.as_mut() {
-            Some(w) => {
-                w.harness != spec.name
-                    || w.model != ctx.model
-                    || w.permission != ctx.permission
-                    || w.auth_epoch != current_auth_epoch
-                    || !w.session.is_alive()
-            }
-            None => true,
-        };
+        let needs_spawn = !guard.as_mut().is_some_and(|w| {
+            w.matches_live(spec.name, &ctx.model, ctx.permission, current_auth_epoch)
+        });
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
             let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
@@ -20091,16 +20105,34 @@ fn execute_worker(
                     AcpEvent::Thought(chunk) => {
                         let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
                     }
-                    AcpEvent::ToolStart { name, title } => {
+                    AcpEvent::ToolStart {
+                        call_id,
+                        name,
+                        title,
+                    } => {
                         let _ = stream_tx.send(WorkerMsg::ToolStart {
+                            call_id,
                             tool: name,
                             summary: title,
                         });
                     }
-                    AcpEvent::ToolEnd { name, ok } => {
+                    AcpEvent::ToolUpdate {
+                        call_id,
+                        name,
+                        title,
+                    } => {
+                        let _ = stream_tx.send(WorkerMsg::ToolUpdate {
+                            call_id,
+                            tool: name,
+                            summary: title,
+                        });
+                    }
+                    AcpEvent::ToolEnd { call_id, name, ok } => {
                         let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                            call_id,
                             tool: name,
                             is_error: !ok,
+                            duration_ms: None,
                         });
                     }
                     // Slash commands advertised by the harness: not surfaced in the
@@ -20307,7 +20339,7 @@ fn execute_worker(
                             }
                         }
                     }
-                    for ev in extract_cli_live_events_val(&val) {
+                    for ev in cli_events::extract_cli_live_events_val(&val) {
                         let _ = stream_tx.send(ev);
                     }
                     if let Some(piece) = stream_norm.push_value(&val) {
@@ -20323,31 +20355,19 @@ fn execute_worker(
     ) {
         Ok(res) => {
             let stats = theme::parse_run_stats_for_harness(spec.name, &res.stdout);
-            let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
+            let normalized = theme::normalize_harness_prose(spec.name, &res.stdout);
+            let structured_error = theme::extract_structured_error(&res.stdout);
+            let stripped_stderr =
+                morpheus_runtime::advisor::strip_ansi_sequences(res.stderr.trim());
             let cli_turn_failed = res.has_turn_error()
-                || (normalized.trim().is_empty() && !res.stderr.trim().is_empty());
-            let text = if normalized.trim().is_empty() && !res.stderr.trim().is_empty() {
-                let raw = res.stderr.trim();
-                if review_read_only {
-                    morpheus_runtime::sanitize_multiline_display(
-                        raw,
-                        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
-                    )
-                } else {
-                    raw.to_string()
-                }
-            } else if normalized.trim().is_empty() {
-                "(no output)".to_string()
-            } else if review_read_only {
-                format_tui_review_verdict(&normalized).unwrap_or_else(|| {
-                    morpheus_runtime::sanitize_multiline_display(
-                        &normalized,
-                        morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
-                    )
-                })
-            } else {
-                normalized
-            };
+                || structured_error.is_some()
+                || (normalized.trim().is_empty() && !stripped_stderr.trim().is_empty());
+            let text = compose_cli_turn_text(
+                &normalized,
+                structured_error.as_deref(),
+                &stripped_stderr,
+                review_read_only,
+            );
             let seq = last_seq(&engine);
             let footer = format_footer(
                 res.status_code,
@@ -20385,6 +20405,48 @@ fn execute_worker(
         }
         Err(e) => map_runtime_error(&engine, e),
     }
+}
+
+fn compose_cli_turn_text(
+    normalized: &str,
+    structured_error: Option<&str>,
+    stripped_stderr: &str,
+    review_read_only: bool,
+) -> String {
+    let sanitize = |raw: &str| {
+        if review_read_only {
+            morpheus_runtime::sanitize_multiline_display(
+                raw,
+                morpheus_runtime::DEFAULT_REVIEW_MAX_BYTES,
+            )
+        } else {
+            raw.to_string()
+        }
+    };
+    let err_clean = structured_error.map(str::trim).filter(|s| !s.is_empty());
+    if normalized.trim().is_empty() {
+        if let Some(err) = err_clean {
+            return sanitize(err);
+        }
+        let stderr = stripped_stderr.trim();
+        if !stderr.is_empty() {
+            return sanitize(stderr);
+        }
+        return "(no output)".to_string();
+    }
+    let base = if review_read_only {
+        format_tui_review_verdict(normalized).unwrap_or_else(|| sanitize(normalized))
+    } else {
+        normalized.to_string()
+    };
+    if let Some(err) = err_clean {
+        let err_display = sanitize(err);
+        let err_trimmed = err_display.trim();
+        if !err_trimmed.is_empty() && !base.contains(err_trimmed) {
+            return format!("{base}\n\n⚠ {err_trimmed}");
+        }
+    }
+    base
 }
 
 fn map_runtime_error(engine: &MorpheusEngine, error: RuntimeError) -> WorkerResult {
@@ -24525,11 +24587,21 @@ pub(super) fn normalize_display_line(line: &mut Line<'static>) {
         .iter()
         .rposition(|span| !span.content.trim_end_matches(blanks).is_empty())
         .map_or(0, |index| index + 1);
-    line.spans.truncate(keep);
-    if let Some(span) = line.spans.last_mut() {
-        let trimmed = span.content.trim_end_matches(blanks).len();
-        if trimmed < span.content.len() {
-            span.content.to_mut().truncate(trimmed);
+    let preserve_code_markers = keep == 1
+        && line.spans.len() > 1
+        && line.spans.first().is_some_and(|s| {
+            s.content.contains('▎') && s.content.chars().all(|ch| ch == ' ' || ch == '▎')
+        })
+        && line.spans[1..]
+            .iter()
+            .all(|s| s.content.is_empty() && s.style == Style::default());
+    if !preserve_code_markers {
+        line.spans.truncate(keep);
+        if let Some(span) = line.spans.last_mut() {
+            let trimmed = span.content.trim_end_matches(blanks).len();
+            if trimmed < span.content.len() {
+                span.content.to_mut().truncate(trimmed);
+            }
         }
     }
 }
@@ -27829,16 +27901,7 @@ fn extract_cli_session_id_val(val: &serde_json::Value) -> Option<String> {
 }
 
 #[cfg(test)]
-fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    extract_cli_live_events_val(&val)
-}
+use self::cli_events::extract_cli_live_events;
 
 pub(crate) fn monitor_cli_line(
     normalizer: &mut theme::StreamNormalizer,
@@ -27846,10 +27909,10 @@ pub(crate) fn monitor_cli_line(
     mut emit: impl FnMut(DispatchEvent),
 ) {
     let text = if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-        for event in extract_cli_live_events_val(&value) {
+        for event in cli_events::extract_cli_live_events_val(&value) {
             let (tool, summary, is_error) = match event {
-                WorkerMsg::ToolStart { tool, summary } => (tool, summary, None),
-                WorkerMsg::ToolEnd { tool, is_error } => (tool, String::new(), Some(is_error)),
+                WorkerMsg::ToolStart { tool, summary, .. } => (tool, summary, None),
+                WorkerMsg::ToolEnd { tool, is_error, .. } => (tool, String::new(), Some(is_error)),
                 _ => continue,
             };
             emit(DispatchEvent::Tool {
@@ -27869,174 +27932,6 @@ pub(crate) fn monitor_cli_line(
             text,
         });
     }
-}
-
-fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
-    let mut out = Vec::new();
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "thinking" | "reasoning" => {
-            if let Some(t) = val
-                .get("text")
-                .or_else(|| val.get("delta"))
-                .and_then(|v| v.as_str())
-            {
-                if !t.is_empty() {
-                    out.push(WorkerMsg::ThoughtChunk(t.to_string()));
-                }
-            }
-        }
-        "tool_use" | "tool_call" | "tool_execution_start" => {
-            let tool = val
-                .get("toolName")
-                .or_else(|| val.get("name"))
-                .or_else(|| val.get("tool"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let summary = val
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            out.push(WorkerMsg::ToolStart { tool, summary });
-        }
-        "tool_execution_end" | "tool_result" => {
-            let tool = val
-                .get("toolName")
-                .or_else(|| val.get("name"))
-                .or_else(|| val.get("tool"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let is_error = val
-                .get("isError")
-                .or_else(|| val.get("is_error"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            out.push(WorkerMsg::ToolEnd { tool, is_error });
-        }
-        "item.started" => {
-            if let Some(item) = val.get("item") {
-                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if itype == "command_execution" {
-                    let cmd = item
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    out.push(WorkerMsg::ToolStart {
-                        tool: "bash".into(),
-                        summary: cmd,
-                    });
-                } else if itype == "reasoning" {
-                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                        if !t.is_empty() {
-                            out.push(WorkerMsg::ThoughtChunk(t.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-        "item.completed" => {
-            if let Some(item) = val.get("item") {
-                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if itype == "command_execution" {
-                    let exit = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
-                    out.push(WorkerMsg::ToolEnd {
-                        tool: "bash".into(),
-                        is_error: exit != 0,
-                    });
-                }
-            }
-        }
-        "stream_event" => {
-            if let Some(ev) = val.get("event") {
-                match ev.get("type").and_then(|v| v.as_str()) {
-                    Some("content_block_delta") => {
-                        if let Some(delta) = ev.get("delta") {
-                            if delta.get("type").and_then(|v| v.as_str()) == Some("thinking_delta")
-                            {
-                                if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
-                                    if !t.is_empty() {
-                                        out.push(WorkerMsg::ThoughtChunk(t.to_string()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some("content_block_start") => {
-                        if let Some(cb) = ev.get("content_block") {
-                            if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-                                let tool = cb
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                out.push(WorkerMsg::ToolStart {
-                                    tool,
-                                    summary: String::new(),
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "message_update" => {
-            if let Some(ev) = val.get("assistantMessageEvent") {
-                if ev.get("type").and_then(|v| v.as_str()) == Some("thinking_delta") {
-                    if let Some(t) = ev.get("delta").and_then(|v| v.as_str()) {
-                        if !t.is_empty() {
-                            out.push(WorkerMsg::ThoughtChunk(t.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    if let Some(part) = val.get("part") {
-        match part.get("type").and_then(|v| v.as_str()) {
-            Some("reasoning") => {
-                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                    if !t.is_empty() {
-                        out.push(WorkerMsg::ThoughtChunk(t.to_string()));
-                    }
-                }
-            }
-            Some("tool") => {
-                let tool = part
-                    .get("tool")
-                    .or_else(|| part.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
-                    .to_string();
-                let status = part
-                    .get("state")
-                    .and_then(|s| s.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if status == "completed" || status == "error" {
-                    out.push(WorkerMsg::ToolEnd {
-                        tool,
-                        is_error: status == "error",
-                    });
-                } else {
-                    let summary = part
-                        .get("state")
-                        .and_then(|s| s.get("title"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    out.push(WorkerMsg::ToolStart { tool, summary });
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 fn refusal_code(reason: RefusalReason) -> &'static str {
@@ -35259,23 +35154,6 @@ fn draw_model_picker(
     let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
     let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
     set_cursor_in_bounds(frame, chunks[1], cx, chunks[1].y);
-}
-
-fn program_on_path(program: &str) -> bool {
-    let path = Path::new(program);
-    if path.is_absolute() || program.contains(std::path::MAIN_SEPARATOR) {
-        return path.is_file();
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(program).is_file())
-}
-
-fn missing_harness_binary_message(harness: &str, program: &str) -> String {
-    format!(
-        "{harness} CLI (`{program}`) is not installed on PATH. Press Ctrl+P to switch to an available harness or built-in Morpheus, run /auth to configure a provider key, or install `{program}` and run `morpheus doctor`."
-    )
 }
 
 fn canonical_failover_provider(name: &str) -> String {

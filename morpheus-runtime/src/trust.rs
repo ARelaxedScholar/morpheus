@@ -141,6 +141,32 @@ fn write_trusted(paths: &[PathBuf]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Witness type proving a workspace path passed the operator trust boundary.
+///
+/// Functions that read repo-scoped executable or policy-affecting config
+/// (such as `.morpheus/tiers.toml`, `.morpheus/models.toml`, or workspace
+/// `reasonix.toml`) can accept `&TrustedWorkspace` so untrusted workspaces
+/// cannot bypass trust by accident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedWorkspace(PathBuf);
+
+impl TrustedWorkspace {
+    /// Verify that `workspace` is trusted by the operator (or `MORPHEUS_TRUST_WORKSPACE`).
+    pub fn verify(workspace: &Path) -> Option<Self> {
+        is_workspace_trusted(workspace).then(|| Self(canonical(workspace)))
+    }
+
+    /// Construct a witness when trust was already checked by an internal caller.
+    pub(crate) fn from_verified_flag(workspace: &Path, trusted: bool) -> Option<Self> {
+        trusted.then(|| Self(canonical(workspace)))
+    }
+
+    /// The verified, canonicalized workspace root path.
+    pub fn path(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
 /// True when the canonical workspace has been trusted by the operator.
 pub fn is_workspace_trusted(workspace: &Path) -> bool {
     if env_opted_in() {
@@ -352,6 +378,33 @@ mod tests {
         match prev_xdg {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trusted_workspace_witness_gates_on_operator_trust() {
+        let _guard = crate::test_support::env_lock();
+        let root = crate::test_support::temp_dir("trust-witness");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_trust_env = std::env::var_os(TRUST_ENV);
+        std::env::set_var("XDG_CONFIG_HOME", root.join("xdg"));
+        std::env::remove_var(TRUST_ENV);
+
+        assert!(TrustedWorkspace::verify(&workspace).is_none());
+        trust_workspace(&workspace).unwrap();
+        let witness = TrustedWorkspace::verify(&workspace).expect("trusted workspace witness");
+        assert_eq!(witness.path(), canonical(&workspace).as_path());
+
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_trust_env {
+            Some(value) => std::env::set_var(TRUST_ENV, value),
+            None => std::env::remove_var(TRUST_ENV),
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -85,6 +85,8 @@ enum PendingBlock {
     None,
     SpecialFence {
         kind: SpecialFenceKind,
+        fence_ch: char,
+        fence_len: usize,
         open_fence: String,
         lines: Vec<String>,
         bytes: usize,
@@ -109,7 +111,7 @@ enum PendingBlock {
 /// streaming chunks and finished entries at every byte and terminal width.
 #[derive(Debug, Clone, Default)]
 pub(super) struct MarkdownStreamState {
-    in_code: bool,
+    fence: Option<(char, usize)>,
     active_alert: Option<AlertKind>,
     last_was_blank: bool,
     pending: PendingBlock,
@@ -149,13 +151,23 @@ impl Markdown<'_> {
             PendingBlock::None => {}
             PendingBlock::SpecialFence {
                 kind,
+                fence_ch,
+                fence_len,
                 open_fence,
                 lines: mut buf,
                 mut bytes,
             } => {
                 let trimmed = raw.trim_start();
-                if trimmed.starts_with("```") {
-                    self.emit_special_fence(lines, state, kind, &open_fence, &buf);
+                if is_fence_close(trimmed, fence_ch, fence_len) {
+                    self.emit_special_fence(
+                        lines,
+                        state,
+                        kind,
+                        fence_ch,
+                        fence_len,
+                        &open_fence,
+                        &buf,
+                    );
                     return;
                 }
                 bytes += raw.len() + 1;
@@ -172,6 +184,8 @@ impl Markdown<'_> {
                 buf.push(raw.to_string());
                 state.pending = PendingBlock::SpecialFence {
                     kind,
+                    fence_ch,
+                    fence_len,
                     open_fence,
                     lines: buf,
                     bytes,
@@ -247,13 +261,12 @@ impl Markdown<'_> {
         }
 
         // Not inside a pending block. Check if `raw` opens a multi-line block.
-        if !state.in_code {
+        if state.fence.is_none() {
             let expanded = super::expand_tabs(raw);
             let trimmed = expanded.trim_start();
 
-            // 1. Special fenced blocks: ```mermaid, ```math, ```latex, ```tex
-            if let Some(rest) = trimmed.strip_prefix("```") {
-                let lang = rest.trim();
+            // 1. Special fenced blocks: ```mermaid, ```math, ```latex, ```tex (or ~~~)
+            if let Some((fence_ch, fence_len, lang)) = parse_fence_open(trimmed) {
                 let special = if lang.eq_ignore_ascii_case("mermaid") {
                     Some(SpecialFenceKind::Mermaid)
                 } else if lang.eq_ignore_ascii_case("math")
@@ -266,9 +279,12 @@ impl Markdown<'_> {
                 };
                 if let Some(kind) = special {
                     state.active_alert = None;
+                    let open_fence = format!("{}{}", fence_ch.to_string().repeat(fence_len), lang);
                     state.pending = PendingBlock::SpecialFence {
                         kind,
-                        open_fence: format!("```{}", lang),
+                        fence_ch,
+                        fence_len,
+                        open_fence,
                         lines: Vec::new(),
                         bytes: 0,
                     };
@@ -318,7 +334,7 @@ impl Markdown<'_> {
         tail: Option<&str>,
     ) {
         let mut preview = MarkdownStreamState {
-            in_code: state.in_code,
+            fence: state.fence,
             active_alert: state.active_alert,
             last_was_blank: state.last_was_blank,
             pending: PendingBlock::None,
@@ -328,7 +344,7 @@ impl Markdown<'_> {
             PendingBlock::None => {
                 if let Some(t) = tail {
                     // Single-line closed display math in the tail (e.g. `$$ E = mc^2 $$`).
-                    if !preview.in_code {
+                    if preview.fence.is_none() {
                         let expanded = super::expand_tabs(t);
                         let trimmed = expanded.trim_start();
                         if let Some((closer, after_open)) = match_display_math_open(trimmed) {
@@ -345,13 +361,23 @@ impl Markdown<'_> {
             }
             PendingBlock::SpecialFence {
                 kind,
+                fence_ch,
+                fence_len,
                 open_fence,
                 lines: buf,
                 ..
             } => {
                 if let Some(t) = tail {
-                    if t.trim_start().starts_with("```") {
-                        self.emit_special_fence(lines, &mut preview, *kind, open_fence, buf);
+                    if is_fence_close(t.trim_start(), *fence_ch, *fence_len) {
+                        self.emit_special_fence(
+                            lines,
+                            &mut preview,
+                            *kind,
+                            *fence_ch,
+                            *fence_len,
+                            open_fence,
+                            buf,
+                        );
                         return;
                     }
                 }
@@ -463,11 +489,14 @@ impl Markdown<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_special_fence(
         &self,
         lines: &mut Vec<Row>,
         state: &mut MarkdownStreamState,
         kind: SpecialFenceKind,
+        fence_ch: char,
+        fence_len: usize,
         open_fence: &str,
         buf: &[String],
     ) {
@@ -509,7 +538,8 @@ impl Markdown<'_> {
         for mline in buf {
             self.line_with_state(lines, &mut fallback, mline);
         }
-        self.line_with_state(lines, &mut fallback, "```");
+        let close_fence = fence_ch.to_string().repeat(fence_len);
+        self.line_with_state(lines, &mut fallback, &close_fence);
         state.last_was_blank = fallback.last_was_blank;
     }
 
@@ -604,13 +634,13 @@ impl Markdown<'_> {
     #[cfg(test)]
     pub fn line(&self, lines: &mut Vec<Row>, code: &mut bool, raw: &str) {
         let mut state = MarkdownStreamState {
-            in_code: *code,
+            fence: (*code).then_some(('`', 3)),
             active_alert: None,
             last_was_blank: lines.last().is_some_and(|l| l.spans.is_empty()),
             pending: PendingBlock::None,
         };
         self.line_with_state(lines, &mut state, raw);
-        *code = state.in_code;
+        *code = state.fence.is_some();
     }
 
     fn line_with_state(&self, lines: &mut Vec<Row>, state: &mut MarkdownStreamState, raw: &str) {
@@ -627,28 +657,24 @@ impl Markdown<'_> {
         let raw = raw.trim_end_matches([' ', '\r']);
         let p = self.palette;
         let trimmed = raw.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            state.active_alert = None;
-            state.in_code = !state.in_code;
-            if state.in_code {
-                let lang = rest.trim();
-                let label = if lang.is_empty() { "code" } else { lang };
-                lines.push(Line::styled(
-                    format!("  ▎ {label}"),
-                    Style::default().fg(p.muted).bg(p.surface_alt),
-                ));
-                state.last_was_blank = false;
+        if let Some((open_ch, open_len)) = state.fence {
+            if is_fence_close(trimmed, open_ch, open_len) {
+                state.active_alert = None;
+                state.fence = None;
+                return;
             }
+            wrap_code_line(lines, raw, self.width as usize, p);
+            state.last_was_blank = false;
             return;
         }
-        if state.in_code {
-            lines.push(Line::from(vec![
-                Span::styled("  ▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-                Span::styled(
-                    raw.to_owned(),
-                    Style::default().fg(p.code_fg).bg(p.surface_alt),
-                ),
-            ]));
+        if let Some((ch, len, lang)) = parse_fence_open(trimmed) {
+            state.active_alert = None;
+            state.fence = Some((ch, len));
+            let label = if lang.is_empty() { "code" } else { lang };
+            lines.push(Line::styled(
+                format!("  ▎ {label}"),
+                Style::default().fg(p.muted).bg(p.surface_alt),
+            ));
             state.last_was_blank = false;
             return;
         }
@@ -1009,6 +1035,102 @@ enum SmallSpans {
     None,
     One(Piece),
     Three(Piece, Piece, Piece),
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let ch = match trimmed.chars().next()? {
+        c @ ('`' | '~') => c,
+        _ => return None,
+    };
+    let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed[len..].trim();
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, len, info))
+}
+
+fn is_fence_close(trimmed: &str, open_ch: char, open_len: usize) -> bool {
+    let len = trimmed.bytes().take_while(|&b| b == open_ch as u8).count();
+    len >= open_len && trimmed[len..].trim().is_empty()
+}
+
+fn wrap_code_line(lines: &mut Vec<Row>, raw: &str, width: usize, p: &TuiPalette) {
+    let bar = "  ▎ ";
+    let bar_w = Span::raw(bar).width();
+    let bar_style = Style::default().fg(p.accent).bg(p.surface_alt);
+    let code_style = Style::default().fg(p.code_fg).bg(p.surface_alt);
+    if raw.is_empty() || width < bar_w + 2 || Span::raw(raw).width() <= width - bar_w {
+        let mut row = vec![Span::styled(bar, bar_style)];
+        if !raw.is_empty() {
+            row.push(Span::styled(raw.to_owned(), code_style));
+        }
+        lines.push(Line::from(row));
+        return;
+    }
+    let capacity = width - bar_w;
+    let mut start = 0usize;
+    let mut carried_spaces = 0usize;
+    while start < raw.len() {
+        let mut used = 0usize;
+        let mut end = raw.len();
+        for (offset, g) in raw[start..].grapheme_indices(true) {
+            let i = start + offset;
+            let gw = Span::raw(g).width();
+            if used + gw > capacity {
+                end = if i == start { i + g.len() } else { i };
+                break;
+            }
+            used += gw;
+        }
+        let chunk = &raw[start..end];
+        let visible = chunk.trim_end_matches(' ');
+        let trailing_spaces = chunk.len() - visible.len();
+        let mut row = vec![Span::styled(bar, bar_style)];
+        let flushed_trailing = start > 0 && visible.is_empty() && end == raw.len();
+        if start > 0 {
+            // Non-painting empty-span markers tell `selection.rs` how many
+            // spaces separate this soft-wrapped chunk from the previous one:
+            //   2 empty spans -> "" (0 spaces)
+            //   1 empty span  -> " " (1 space)
+            //   n+1 empty spans (n >= 2) -> n spaces
+            let emitted_spaces = if !visible.is_empty() {
+                let s = carried_spaces;
+                carried_spaces = 0;
+                s
+            } else if flushed_trailing {
+                // Trailing whitespace-only chunk ending the entire code line:
+                // flush all carried + trailing spaces so they are not lost.
+                let s = carried_spaces + trailing_spaces;
+                carried_spaces = 0;
+                s
+            } else {
+                // Intermediate whitespace-only continuation chunk: keep
+                // accumulating spaces for the next chunk and emit the 0-space
+                // continuation marker so no spurious `\n` is inserted on copy.
+                0
+            };
+            let markers = match emitted_spaces {
+                0 => 2,
+                1 => 1,
+                n => n + 1,
+            };
+            for _ in 0..markers {
+                row.push(Span::raw(""));
+            }
+        }
+        if !visible.is_empty() {
+            row.push(Span::styled(visible.to_owned(), code_style));
+        }
+        lines.push(Line::from(row));
+        if !flushed_trailing {
+            carried_spaces += trailing_spaces;
+        }
+        start = end;
+    }
 }
 
 fn match_display_math_open(trimmed: &str) -> Option<(DisplayMathCloser, &str)> {

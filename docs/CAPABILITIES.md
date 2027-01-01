@@ -59,6 +59,7 @@ surface the adapter can enforce.
 | claude | native | native | native | emulated | partial | native | native | native | partial | partial | partial |
 | codex | native | native | native | emulated | native | native | native | native | native | unsupported | partial |
 | pi | native | native | native | emulated | partial | native | partial | partial | partial | partial | unsupported |
+| omp | native | native | native | emulated | partial | native | partial | partial | partial | partial | unsupported |
 | opencode | native | native | native | emulated | partial | native | partial | partial | partial | partial | partial |
 | agy (ACP) | native | native | partial | emulated | native | partial | native | unsupported | partial | native | unsupported |
 | hashmal-py | partial | partial | emulated | unsupported | partial | unsupported | partial | partial | partial | unsupported | unsupported |

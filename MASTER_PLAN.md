@@ -918,7 +918,7 @@ docs/CAPABILITIES.md
 docs/PERFORMANCE.md
 docs/KNOWN_ISSUES.md
 docs/ACCEPTANCE.md
-docs/PROGRESS.md
+docs/archive/PROGRESS.md
 
 Keep them concise and useful.
 

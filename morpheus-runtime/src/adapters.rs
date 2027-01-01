@@ -2257,9 +2257,55 @@ impl NativeCliResult {
             || value.get("error").is_some_and(|e| !e.is_null())
     }
 
-    /// True when the CLI subprocess exited non-zero, emitted a structured JSONL
-    /// error event (even if the wrapper exited 0), or produced empty stdout
-    /// while reporting an error on `stderr`.
+    fn jsonl_value_clears_turn_error(value: &Value) -> bool {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "text" | "agent_message" | "assistant" | "turn.completed" => true,
+            "step_finish" => {
+                let reason = value
+                    .get("part")
+                    .and_then(|p| p.get("reason"))
+                    .or_else(|| value.get("reason"))
+                    .and_then(Value::as_str);
+                !reason.is_some_and(|r| r == "error" || r.starts_with("error"))
+            }
+            "result" => {
+                value.get("is_error").and_then(Value::as_bool) != Some(true)
+                    && !value
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s != "success")
+            }
+            "item.completed" => value
+                .get("item")
+                .and_then(|item| item.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "agent_message"),
+            "stream_event" => value
+                .get("event")
+                .and_then(|ev| {
+                    (ev.get("type").and_then(Value::as_str) == Some("content_block_delta")).then(
+                        || {
+                            ev.get("delta")
+                                .and_then(|d| d.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("text_delta")
+                        },
+                    )
+                })
+                .unwrap_or(false),
+            "message_update" => value
+                .get("assistantMessageEvent")
+                .and_then(|ev| ev.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "text_delta"),
+            _ => false,
+        }
+    }
+
+    /// True when the CLI subprocess exited non-zero, emitted a terminal
+    /// structured JSONL error event (even if the wrapper exited 0), or produced
+    /// empty stdout while reporting an error on `stderr`.
     pub fn has_turn_error(&self) -> bool {
         if self.status_code != Some(0) {
             return true;
@@ -2267,18 +2313,39 @@ impl NativeCliResult {
         if self.stdout.trim().is_empty() && !self.stderr.trim().is_empty() {
             return true;
         }
+        let mut pending_error = false;
+        let mut fence: Option<(char, usize)> = None;
         for line in self.stdout.lines() {
             let trimmed = line.trim();
+            if let Some((open_ch, open_len)) = fence {
+                let close_len = trimmed.bytes().take_while(|&b| b == open_ch as u8).count();
+                if close_len >= open_len && trimmed[close_len..].trim().is_empty() {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some(ch @ ('`' | '~')) = trimmed.chars().next() {
+                let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+                if len >= 3 {
+                    let info = &trimmed[len..];
+                    if ch == '~' || !info.contains('`') {
+                        fence = Some((ch, len));
+                        continue;
+                    }
+                }
+            }
             if !trimmed.starts_with('{') {
                 continue;
             }
             if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
                 if Self::jsonl_value_is_error_event(&value) {
-                    return true;
+                    pending_error = true;
+                } else if Self::jsonl_value_clears_turn_error(&value) {
+                    pending_error = false;
                 }
             }
         }
-        false
+        pending_error
     }
 
     /// Inspect structured error events and (when the turn failed or produced no
@@ -3203,7 +3270,11 @@ impl<'a> NativeCli<'a> {
                                     &serde_json::json!({"type":"delta","text":text}).to_string(),
                                 );
                             }
-                            crate::acp::AcpEvent::ToolStart { name, title } => {
+                            crate::acp::AcpEvent::ToolStart {
+                                call_id: _,
+                                name,
+                                title,
+                            } => {
                                 on_stdout_line(
                                     &serde_json::json!({
                                         "type":"tool_execution_start",
@@ -3213,7 +3284,11 @@ impl<'a> NativeCli<'a> {
                                     .to_string(),
                                 );
                             }
-                            crate::acp::AcpEvent::ToolEnd { name, ok } => {
+                            crate::acp::AcpEvent::ToolEnd {
+                                call_id: _,
+                                name,
+                                ok,
+                            } => {
                                 on_stdout_line(
                                     &serde_json::json!({
                                         "type":"tool_execution_end",
@@ -3223,7 +3298,8 @@ impl<'a> NativeCli<'a> {
                                     .to_string(),
                                 );
                             }
-                            crate::acp::AcpEvent::Thought(_)
+                            crate::acp::AcpEvent::ToolUpdate { .. }
+                            | crate::acp::AcpEvent::Thought(_)
                             | crate::acp::AcpEvent::Commands(_)
                             | crate::acp::AcpEvent::Usage(_)
                             | crate::acp::AcpEvent::ResetStream => {}
@@ -6685,6 +6761,71 @@ allow = ["--auto"]
             exit_zero_claude_quota.detect_failover(),
             Some(FailoverReason::QuotaExceeded)
         );
+
+        // Exit-0 plain Markdown with fenced JSON error examples (including list-indented)
+        // must NOT mark the turn as failed.
+        let fenced_md = NativeCliResult {
+            request_id: "r1c".into(),
+            status_code: Some(0),
+            stdout: concat!(
+                "1. Example error payload:\n",
+                "    ```json\n",
+                "    {\"type\":\"error\",\"message\":\"example error\"}\n",
+                "    ```\n",
+                "2. Another example:\n",
+                "~~~json\n",
+                "{\"type\":\"turn.failed\",\"message\":\"example\"}\n",
+                "~~~\n",
+                "All done."
+            )
+            .into(),
+            stderr: String::new(),
+            metrics,
+        };
+        assert!(!fenced_md.has_turn_error());
+
+        // Exit-0 transient reconnect notice recovered by agent_message + turn.completed
+        // must NOT mark the turn as failed.
+        let recovered_reconnect = NativeCliResult {
+            request_id: "r1d".into(),
+            status_code: Some(0),
+            stdout: [
+                r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Recovered answer."}}"#,
+                r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            metrics,
+        };
+        assert!(!recovered_reconnect.has_turn_error());
+
+        // Error step_finish / non-success result must NOT clear a pending error.
+        let step_finish_err = NativeCliResult {
+            request_id: "r1e".into(),
+            status_code: Some(0),
+            stdout: [
+                r#"{"type":"error","message":"Fatal API error"}"#,
+                r#"{"type":"step_finish","part":{"reason":"error"}}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            metrics,
+        };
+        assert!(step_finish_err.has_turn_error());
+
+        let max_turns_err = NativeCliResult {
+            request_id: "r1f".into(),
+            status_code: Some(0),
+            stdout: [
+                r#"{"type":"error","message":"Fatal API error"}"#,
+                r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            metrics,
+        };
+        assert!(max_turns_err.has_turn_error());
 
         // Claude JSONL error result triggers even if exit code was not captured.
         let claude_err = NativeCliResult {

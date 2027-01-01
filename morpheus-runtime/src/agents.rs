@@ -662,7 +662,7 @@ impl NativeSubagentTracker {
             return out;
         };
         let tool = raw_tool.to_ascii_lowercase();
-        if !matches!(tool.as_str(), "task" | "subtask" | "agent") {
+        if !matches!(tool.as_str(), "task" | "subtask" | "agent" | "subagent") {
             return out;
         }
         let native_id = part
@@ -3772,5 +3772,40 @@ mod tests {
         });
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_subagent_tracker_observe_opencode_recognizes_subagent_tool() {
+        let mut tracker = NativeSubagentTracker::new("opencode", "parent-1", "test-model");
+        let line = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "type": "tool",
+                "callID": "call_sub_1",
+                "tool": "subagent",
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "agent": "reviewer",
+                        "description": "Audit opencode adapter"
+                    },
+                    "output": "PASS"
+                }
+            }
+        });
+        let events = tracker.observe_opencode(&line);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev.kind, crate::tools::AgentEventKind::Spawned { .. })),
+            "expected Spawned event for opencode subagent tool: {events:?}"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                &ev.kind,
+                crate::tools::AgentEventKind::Completed { output, .. } if output == "PASS"
+            )),
+            "expected Completed event for opencode subagent tool: {events:?}"
+        );
     }
 }

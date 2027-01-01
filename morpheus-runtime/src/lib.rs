@@ -262,7 +262,7 @@ pub use sandbox::{
     wrap_bash_command_with_probe, SandboxBackend, SandboxMode, SandboxPolicy, SandboxProbe,
     SandboxedCommand,
 };
-pub use secrets::{has_key, SecretStore};
+pub use secrets::{has_key, SecretStore, SecretString};
 pub use self_exec::{
     resolve_self_executable, sanitize_deleted_exe_path, strip_deleted_exe_suffix, SelfExecutable,
 };
@@ -336,17 +336,21 @@ pub use tools::{
     ReceiptSlice, ReceiptSliceOptions, SteeringState, DEFAULT_QUIET_WATCHDOG_MS,
     DEFAULT_RECEIPT_SLICE_MAX_MATCHES, MAX_RECEIPT_SLICE_MATCHES, MIN_QUIET_WATCHDOG_MS,
 };
-pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
+pub use trust::{
+    is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace, TrustedWorkspace,
+};
 pub use usage::{
     format_compact_tokens, format_grouped, input_accounting_for_harness, thread_total_delta,
     HandoffAccountingRecord, HarnessUsageBucket, InputTokenAccounting, SessionUsageLedger,
     TokenTotals, TurnUsage, TurnUsageAccumulator,
 };
 pub use voice::{
-    analyze_pcm_frame, discover_local_whisper_model, normalize_pcm_s16le, pcm_s16le_to_wav,
-    prewarm_local_stt, resolve_stt_endpoint, snap_and_parse_intent, transcribe_wav,
-    transcribe_wav_with_raw, wav_stats, AtomicVoiceMetrics, AudioCapture, RepoLexicon, SttEndpoint,
-    VoiceDeform, VoiceIntent, MAX_CAPTURE_PCM_BYTES, VOICE_SAMPLE_RATE,
+    analyze_pcm_frame, discover_local_tinyasr_models, discover_local_whisper_model,
+    normalize_pcm_s16le, pcm_s16le_to_wav, prewarm_local_stt, resolve_stt_endpoint,
+    snap_and_parse_intent, tinyasr_status_hint, transcribe_wav, transcribe_wav_with_raw,
+    wav_s16le_to_f32, wav_stats, AtomicVoiceMetrics, AudioCapture, LocalTinyAsrFiles, RepoLexicon,
+    SttEndpoint, VoiceDeform, VoiceIntent, DEFAULT_TINYASR_PACK, MAX_CAPTURE_PCM_BYTES,
+    TINYASR_ENDPOINT_LABEL, TINYASR_ENDPOINT_URL, TINYASR_SILERO_VAD_FILE, VOICE_SAMPLE_RATE,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -46,7 +46,8 @@ stated.
   fixture scenario above; live vendor CLIs were unavailable in this
   environment.
 - **Tested through the user's interface?** CLI (`morpheus run`, `morpheus
-  plan`) black-box; TUI state machine/unit tests; no PTY-driven TUI run.
+  plan`) black-box and TUI state machine/unit tests in Phase One; PTY-driven
+  TUI acceptance was added in Phase Two below.
 - **Default settings?** Yes: default profiles now resolve to the target
   adapter; no hidden flags are needed by the operator.
 - **Real subprocesses?** Yes: fake harnesses are executed as real child
@@ -63,9 +64,10 @@ stated.
 - **Guarantee weakened?** Explicit CLI axes still refuse; the barricade still
   refuses prose; a plan-declared `read_only` external reviewer is serialized
   but not physically enforced (KI-9, pre-existing documented compromise).
-- **What remains unverified?** Live Claude/Codex/Pi/OpenCode/ACP runs; a
-  PTY-driven TUI session; multi-hour workers; real provider outages; native
-  toolset-name mapping.
+- **What remains unverified?** Live Claude/Codex/Pi/OpenCode/ACP runs;
+  multi-hour workers; real provider outages (PTY-driven TUI sessions were
+  subsequently added in Phase Two below, and native toolset-name mapping was
+  verified in fixtures in Phase Four).
 
 ## Phase Two / assurance evidence (2026-12-12)
 

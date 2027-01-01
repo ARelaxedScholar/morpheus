@@ -1995,19 +1995,27 @@ fn run_ask_worker_thread(
                 AcpEvent::Thought(chunk) => {
                     let _ = stream_tx.send(AskWorkerMsg::ThoughtChunk(chunk));
                 }
-                AcpEvent::ToolStart { name, title } => {
+                AcpEvent::ToolStart {
+                    call_id: _,
+                    name,
+                    title,
+                } => {
                     let _ = stream_tx.send(AskWorkerMsg::ToolStart {
                         name,
                         detail: title,
                     });
                 }
-                AcpEvent::ToolEnd { name, ok } => {
+                AcpEvent::ToolEnd {
+                    call_id: _,
+                    name,
+                    ok,
+                } => {
                     let _ = stream_tx.send(AskWorkerMsg::ToolEnd { name, ok });
                 }
                 AcpEvent::ResetStream => {
                     let _ = stream_tx.send(AskWorkerMsg::ResetStream);
                 }
-                AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
+                AcpEvent::ToolUpdate { .. } | AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
             },
             // Strictly read-only: explicitly reject every permission request.
             |request| {
@@ -2047,19 +2055,29 @@ fn run_ask_worker_thread(
                         AcpEvent::Thought(chunk) => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::ThoughtChunk(chunk));
                         }
-                        AcpEvent::ToolStart { name, title } => {
+                        AcpEvent::ToolStart {
+                            call_id: _,
+                            name,
+                            title,
+                        } => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::ToolStart {
                                 name,
                                 detail: title,
                             });
                         }
-                        AcpEvent::ToolEnd { name, ok } => {
+                        AcpEvent::ToolEnd {
+                            call_id: _,
+                            name,
+                            ok,
+                        } => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::ToolEnd { name, ok });
                         }
                         AcpEvent::ResetStream => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::ResetStream);
                         }
-                        AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
+                        AcpEvent::ToolUpdate { .. }
+                        | AcpEvent::Commands(_)
+                        | AcpEvent::Usage(_) => {}
                     },
                     |request| {
                         let label = request
@@ -2216,6 +2234,26 @@ fn run_ask_worker_thread(
             }
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    for ev in super::cli_events::extract_cli_live_events_val(&val) {
+                        match ev {
+                            super::WorkerMsg::ThoughtChunk(chunk) => {
+                                let _ = stream_tx.send(AskWorkerMsg::ThoughtChunk(chunk));
+                            }
+                            super::WorkerMsg::ToolStart { tool, summary, .. } => {
+                                let _ = stream_tx.send(AskWorkerMsg::ToolStart {
+                                    name: tool,
+                                    detail: summary,
+                                });
+                            }
+                            super::WorkerMsg::ToolEnd { tool, is_error, .. } => {
+                                let _ = stream_tx.send(AskWorkerMsg::ToolEnd {
+                                    name: tool,
+                                    ok: !is_error,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(piece) = stream_norm.push_value(&val) {
                         let _ = stream_tx.send(AskWorkerMsg::TextChunk(piece));
                     }
@@ -2228,18 +2266,7 @@ fn run_ask_worker_thread(
         },
     ) {
         Ok(res) => {
-            let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
-            let answer = if normalized.trim().is_empty() && !res.stderr.trim().is_empty() {
-                res.stderr.trim().to_string()
-            } else {
-                normalized
-            };
-            let note = format!(
-                "{} · read-only · {:.1}s",
-                spec.name,
-                started.elapsed().as_secs_f64()
-            );
-            let _ = tx.send(AskWorkerMsg::Done { answer, note });
+            let _ = tx.send(finalize_ask_cli_result(spec.name, &res, started.elapsed()));
         }
         Err(RuntimeError::Cancelled) => {
             let _ = tx.send(AskWorkerMsg::Cancelled);
@@ -2248,6 +2275,45 @@ fn run_ask_worker_thread(
             let _ = tx.send(AskWorkerMsg::Error(e.to_string()));
         }
     }
+}
+
+fn finalize_ask_cli_result(
+    harness: &str,
+    res: &morpheus_runtime::NativeCliResult,
+    elapsed: std::time::Duration,
+) -> AskWorkerMsg {
+    let normalized = theme::normalize_harness_prose(harness, &res.stdout);
+    let structured_error = theme::extract_structured_error(&res.stdout);
+    let stripped_stderr = morpheus_runtime::advisor::strip_ansi_sequences(res.stderr.trim());
+    let stderr_clean = stripped_stderr.trim();
+    let failed = structured_error.is_some() || res.status_code != Some(0) || res.has_turn_error();
+    if failed {
+        let err_detail = structured_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!stderr_clean.is_empty()).then_some(stderr_clean))
+            .map(str::to_string)
+            .unwrap_or_else(|| match res.status_code {
+                Some(code) => format!("{harness} exited with status {code}"),
+                None => format!("{harness} failed"),
+            });
+        let msg = if normalized.trim().is_empty() {
+            err_detail
+        } else if normalized.contains(&err_detail) {
+            normalized
+        } else {
+            format!("{normalized}\n\n⚠ {err_detail}")
+        };
+        return AskWorkerMsg::Error(msg);
+    }
+    let answer = if normalized.trim().is_empty() && !stderr_clean.is_empty() {
+        stderr_clean.to_string()
+    } else {
+        normalized
+    };
+    let note = format!("{harness} · read-only · {:.1}s", elapsed.as_secs_f64());
+    AskWorkerMsg::Done { answer, note }
 }
 
 struct AskBuiltinSink {
@@ -4077,5 +4143,130 @@ for raw in sys.stdin:
             .unwrap();
         assert!(overlay.poll());
         assert_eq!(overlay.live_text, "clean attempt 2 output");
+    }
+
+    #[test]
+    fn finalize_ask_cli_result_emits_error_on_structured_error_even_with_partial_prose() {
+        let zero_metrics = morpheus_core::ShapedMetrics {
+            output_prefix_tokens: 0,
+            elided_tokens: 0,
+        };
+        let multistep_err = morpheus_runtime::NativeCliResult {
+            request_id: "req-1".into(),
+            stdout: [
+                r#"{"type":"text","part":{"type":"text","text":"Step 1 partial analysis."}}"#,
+                r#"{"type":"error","error":{"message":"429 Rate limit exceeded"}}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            status_code: Some(0),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result(
+            "opencode",
+            &multistep_err,
+            std::time::Duration::from_millis(500),
+        ) {
+            AskWorkerMsg::Error(msg) => {
+                assert_eq!(msg, "Step 1 partial analysis.\n\n⚠ 429 Rate limit exceeded");
+            }
+            _ => panic!("expected AskWorkerMsg::Error"),
+        }
+
+        // Non-zero exit with stderr also emits AskWorkerMsg::Error, never Done.
+        let failed_exit = morpheus_runtime::NativeCliResult {
+            request_id: "req-2".into(),
+            stdout: String::new(),
+            stderr: "invalid API key".into(),
+            status_code: Some(1),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result(
+            "claude",
+            &failed_exit,
+            std::time::Duration::from_millis(200),
+        ) {
+            AskWorkerMsg::Error(msg) => assert_eq!(msg, "invalid API key"),
+            _ => panic!("expected AskWorkerMsg::Error"),
+        }
+
+        // Clean success still emits AskWorkerMsg::Done.
+        let ok_res = morpheus_runtime::NativeCliResult {
+            request_id: "req-3".into(),
+            stdout: r#"{"type":"text","part":{"type":"text","text":"Clean answer."}}"#.into(),
+            stderr: String::new(),
+            status_code: Some(0),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result("opencode", &ok_res, std::time::Duration::from_secs(1)) {
+            AskWorkerMsg::Done { answer, note } => {
+                assert_eq!(answer, "Clean answer.");
+                assert!(note.contains("opencode · read-only"));
+            }
+            _ => panic!("expected AskWorkerMsg::Done"),
+        }
+
+        // Exit-0 plain Markdown with fenced JSON error example (including list-indented) emits Done.
+        let fenced_md_res = morpheus_runtime::NativeCliResult {
+            request_id: "req-4".into(),
+            stdout: concat!(
+                "1. Example:\n",
+                "    ```json\n",
+                "    {\"type\":\"error\",\"message\":\"example\"}\n",
+                "    ```\n",
+                "That is the error format."
+            )
+            .into(),
+            stderr: String::new(),
+            status_code: Some(0),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result("codex", &fenced_md_res, std::time::Duration::from_secs(1)) {
+            AskWorkerMsg::Done { answer, .. } => {
+                assert!(answer.contains("That is the error format."));
+            }
+            _ => panic!("expected AskWorkerMsg::Done"),
+        }
+
+        // Exit-0 recovered transient reconnect notice + agent_message + turn.completed emits Done.
+        let recovered_res = morpheus_runtime::NativeCliResult {
+            request_id: "req-5".into(),
+            stdout: [
+                r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Recovered answer."}}"#,
+                r#"{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":4}}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            status_code: Some(0),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result("codex", &recovered_res, std::time::Duration::from_secs(1)) {
+            AskWorkerMsg::Done { answer, .. } => {
+                assert_eq!(answer, "Recovered answer.");
+            }
+            _ => panic!("expected AskWorkerMsg::Done"),
+        }
+
+        // Claude multi-step prose + terminal error `result` envelope emits Error with detail.
+        let claude_err_res = morpheus_runtime::NativeCliResult {
+            request_id: "req-6".into(),
+            stdout: [
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Partial analysis."}]}}"#,
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 Overloaded"}"#,
+            ]
+            .join("\n"),
+            stderr: String::new(),
+            status_code: Some(0),
+            metrics: zero_metrics,
+        };
+        match finalize_ask_cli_result("claude", &claude_err_res, std::time::Duration::from_secs(1))
+        {
+            AskWorkerMsg::Error(msg) => {
+                assert!(msg.contains("Partial analysis."), "msg={msg:?}");
+                assert!(msg.contains("API Error: 529 Overloaded"), "msg={msg:?}");
+            }
+            _ => panic!("expected AskWorkerMsg::Error"),
+        }
     }
 }

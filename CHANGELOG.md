@@ -256,7 +256,7 @@
 ### Verification
 
 - `cancel_cleanup` passed five consecutive local runs after the fix.
-- Full release gates are rerun for this build; see `docs/PROGRESS.md`.
+- Full release gates are rerun for this build; see `docs/archive/PROGRESS.md`.
 
 ## 0.2.0-beta.1 — 2026-12-12
 
@@ -285,7 +285,7 @@ is still in progress, so this release is explicitly **beta**.
     and explicitly confirmed commenting.
   - Reporting remains usable while an agent is running.
 - Acceptance registry entry `CAP-17` and `REPORT-001` evidence in
-  `docs/PROGRESS.md`.
+  `docs/archive/PROGRESS.md`.
 
 ### Verification
 

@@ -26,7 +26,7 @@ pub enum InputTokenAccounting {
 /// Canonical input-token accounting semantics for a known harness name.
 pub fn input_accounting_for_harness(harness: &str) -> InputTokenAccounting {
     match harness.trim().to_ascii_lowercase().as_str() {
-        "claude" | "anthropic" => InputTokenAccounting::UncachedOnly,
+        "claude" | "anthropic" | "opencode" => InputTokenAccounting::UncachedOnly,
         _ => InputTokenAccounting::CacheInclusive,
     }
 }
@@ -164,6 +164,7 @@ pub struct TurnUsageAccumulator {
     latest_context_used: Option<u64>,
     latest_window_tokens: Option<u64>,
     latest_raw: Option<ContextUsage>,
+    provably_uncached_only: bool,
 }
 
 impl TurnUsageAccumulator {
@@ -179,6 +180,14 @@ impl TurnUsageAccumulator {
         if let Some(total) = usage.thread_total {
             self.latest_thread_total = Some(total);
         } else {
+            if usage.cached_input_tokens > 0 && usage.total_tokens > 0 {
+                let uncached_sum = (usage.input_tokens as u128)
+                    + (usage.output_tokens as u128)
+                    + (usage.cached_input_tokens as u128);
+                if (usage.total_tokens as u128) >= uncached_sum {
+                    self.provably_uncached_only = true;
+                }
+            }
             self.step_tokens = self.step_tokens.saturating_add(TokenTotals {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -224,15 +233,20 @@ impl TurnUsageAccumulator {
             (Some(total), None) => total,
             (None, _) => self.step_tokens,
         };
+        let effective_accounting = if self.provably_uncached_only {
+            InputTokenAccounting::UncachedOnly
+        } else {
+            accounting
+        };
         let context_used = self
             .latest_raw
-            .map(|u| u.used_tokens_with(accounting))
+            .map(|u| u.used_tokens_with(effective_accounting))
             .or(self.latest_context_used);
         Some(TurnUsage {
             tokens,
             context_used,
             window_tokens: self.latest_window_tokens,
-            accounting: Some(accounting),
+            accounting: Some(effective_accounting),
         })
     }
 }
@@ -1210,5 +1224,65 @@ mod tests {
         assert_eq!(turn2.tokens.output_tokens, 200);
         assert_eq!(turn2.tokens.cached_input_tokens, 1_000);
         assert_eq!(baseline.cached_input_tokens, 5_000);
+    }
+
+    #[test]
+    fn acp_turn_usage_accumulator_handles_uncached_only_and_cache_inclusive_payloads() {
+        // Provably UncachedOnly ACP payload (e.g. opencode acp): total_tokens (4200)
+        // >= input (3000) + output (200) + cached (1000). Even when finish() is called
+        // with CacheInclusive default, effective_input must be 4000 and total 4200.
+        let mut uncached_acc = TurnUsageAccumulator::default();
+        uncached_acc.push(ContextUsage {
+            input_tokens: 3_000,
+            output_tokens: 200,
+            cached_input_tokens: 1_000,
+            cache_creation_input_tokens: 0,
+            total_tokens: 4_200,
+            window_tokens: Some(200_000),
+            thread_total: None,
+        });
+        let uncached_turn = uncached_acc
+            .finish(None, InputTokenAccounting::CacheInclusive)
+            .unwrap();
+        assert_eq!(
+            uncached_turn.accounting,
+            Some(InputTokenAccounting::UncachedOnly)
+        );
+        assert_eq!(uncached_turn.context_used, Some(4_200));
+        let mut ledger = SessionUsageLedger::new();
+        ledger.record_turn("opencode", "gpt-5", Some(uncached_turn));
+        assert_eq!(ledger.total_effective_input_tokens(), 4_000);
+        assert_eq!(ledger.total_tokens(), 4_200);
+        assert_eq!(
+            input_accounting_for_harness("opencode"),
+            InputTokenAccounting::UncachedOnly
+        );
+
+        // Cache-inclusive ACP payload without total_tokens (total_tokens == 0) and
+        // with total_tokens == 7322 must both yield used == 7322 and effective_input == 7319.
+        for total_tokens in [0u64, 7_322] {
+            let mut inc_acc = TurnUsageAccumulator::default();
+            inc_acc.push(ContextUsage {
+                input_tokens: 7_319,
+                output_tokens: 3,
+                cached_input_tokens: 7_026,
+                cache_creation_input_tokens: 0,
+                total_tokens,
+                window_tokens: Some(200_000),
+                thread_total: None,
+            });
+            let inc_turn = inc_acc
+                .finish(None, InputTokenAccounting::CacheInclusive)
+                .unwrap();
+            assert_eq!(
+                inc_turn.accounting,
+                Some(InputTokenAccounting::CacheInclusive)
+            );
+            assert_eq!(inc_turn.context_used, Some(7_322));
+            let mut inc_ledger = SessionUsageLedger::new();
+            inc_ledger.record_turn("reasonix", "deepseek", Some(inc_turn));
+            assert_eq!(inc_ledger.total_effective_input_tokens(), 7_319);
+            assert_eq!(inc_ledger.total_tokens(), 7_322);
+        }
     }
 }

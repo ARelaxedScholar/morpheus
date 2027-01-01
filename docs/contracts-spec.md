@@ -1,6 +1,6 @@
 # Morpheus — contract spec (v0)
 
-Status: design draft. Derived from a structural comparison of three systems that
+Status: active v0 contract (core gates verified in `morpheus-core`; imperative shell in `morpheus-runtime`). Derived from a structural comparison of three systems that
 must stay separate. Nothing here is code shared with Hashmal or Octopus.
 
 ## 0. Three domains, three ledgers, no sharing
@@ -265,7 +265,7 @@ chosen is fixed for v0 and never mixed.
     "request_sha256": "…"
   },
   "elided": [
-    { "receipt_id": "r_0091", "handle": "blake3:…", "bytes": 48120, "retrievable_by": "read_handle" }
+    { "receipt_id": "r_0091", "handle": "sha256:…", "bytes": 48120, "retrievable_by": "read_handle" }
   ],
   "refusals": []
 }

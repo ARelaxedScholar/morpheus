@@ -98,10 +98,17 @@ pub enum AcpEvent {
     Text(String),
     Thought(String),
     ToolStart {
+        call_id: Option<String>,
+        name: String,
+        title: String,
+    },
+    ToolUpdate {
+        call_id: Option<String>,
         name: String,
         title: String,
     },
     ToolEnd {
+        call_id: Option<String>,
         name: String,
         ok: bool,
     },
@@ -500,33 +507,104 @@ pub(crate) fn run_acp_prompt_streaming_with_images(
         }
         // Forward updates while the one-shot child is alive. Keep the final
         // assistant text separate from the transport events used by the monitor.
-        let mut active = HashMap::new();
-        let prompt_response = wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
-            if extract_session_update_error(params).is_some() {
-                return;
-            }
-            if let Some(update) = params.get("update") {
-                let kind = update["sessionUpdate"].as_str();
-                if matches!(kind, Some("tool_call" | "tool_call_update")) {
-                    let id = tool_call_id(update, params);
-                    let name = tool_field(update, params, "name").or_else(|| tool_field(update, params, "kind")).unwrap_or_else(|| "tool".into());
-                    if kind == Some("tool_call") {
-                        if let Some(key) = &id { active.insert(key.clone(), name.clone()); }
-                        emit(&json!({"type":"tool_execution_start","name":name,"title":tool_field(update, params, "title")}).to_string());
-                    }
-                    if let Some(ok) = tool_terminal_status(update) {
-                        let name = id.and_then(|key| active.remove(&key)).unwrap_or(name);
-                        emit(&json!({"type":"tool_execution_end","name":name,"is_error":!ok}).to_string());
-                    }
+        let mut active: HashMap<String, String> = HashMap::new();
+        let prompt_response =
+            wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
+                if extract_session_update_error(params).is_some() {
                     return;
                 }
-            }
-            if let Some(text) = extract_update_text(params) {
-                if detect_acp_executor_error(&text).is_none() {
-                    emit(&json!({"type":"delta","text":text}).to_string());
+                if let Some(update) = params.get("update") {
+                    match update["sessionUpdate"].as_str() {
+                        Some("tool_call") => {
+                            let call_id = tool_call_id(update, params);
+                            let name = tool_field(update, params, "name")
+                                .or_else(|| tool_field(update, params, "kind"))
+                                .unwrap_or_else(|| "tool".into());
+                            let title = tool_display_title(update, params, &name);
+                            let terminal_ok = tool_terminal_status(update);
+                            let already_started = call_id
+                                .as_deref()
+                                .is_some_and(|cid| active.contains_key(cid));
+                            if !already_started {
+                                if let Some(cid) = call_id.clone() {
+                                    active.insert(cid, name.clone());
+                                }
+                                emit(
+                                    &json!({
+                                        "type": "tool_execution_start",
+                                        "toolCallId": call_id,
+                                        "name": name,
+                                        "title": title,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            if let Some(ok) = terminal_ok {
+                                let resolved = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active.remove(cid))
+                                    .unwrap_or(name);
+                                emit(
+                                    &json!({
+                                        "type": "tool_execution_end",
+                                        "toolCallId": call_id,
+                                        "name": resolved,
+                                        "is_error": !ok,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            return;
+                        }
+                        Some("tool_call_update") => {
+                            let call_id = tool_call_id(update, params);
+                            if let Some(ok) = tool_terminal_status(update) {
+                                let name = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active.remove(cid))
+                                    .or_else(|| tool_field(update, params, "name"))
+                                    .or_else(|| tool_field(update, params, "kind"))
+                                    .unwrap_or_else(|| "tool".into());
+                                emit(
+                                    &json!({
+                                        "type": "tool_execution_end",
+                                        "toolCallId": call_id,
+                                        "name": name,
+                                        "is_error": !ok,
+                                    })
+                                    .to_string(),
+                                );
+                            } else {
+                                let name = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active.get(cid).cloned())
+                                    .or_else(|| tool_field(update, params, "name"))
+                                    .or_else(|| tool_field(update, params, "kind"))
+                                    .unwrap_or_else(|| "tool".into());
+                                let title = tool_display_title(update, params, &name);
+                                if !title.is_empty() && !title.eq_ignore_ascii_case(&name) {
+                                    emit(
+                                        &json!({
+                                            "type": "tool_execution_update",
+                                            "toolCallId": call_id,
+                                            "name": name,
+                                            "title": title,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
-            }
-        })?;
+                if let Some(text) = extract_update_text(params) {
+                    if detect_acp_executor_error(&text).is_none() {
+                        emit(&json!({"type":"delta","text":text}).to_string());
+                    }
+                }
+            })?;
 
         // Most ACP agents stream every token as `session/update`; a few return the
         // final text only in the response. Prefer what was streamed, then fall
@@ -1205,6 +1283,9 @@ impl AcpSession {
                     )));
                 }
                 if let Some(result) = event.get("result") {
+                    if let Some(usage) = result.get("usage").and_then(extract_acp_usage) {
+                        on_event(AcpEvent::Usage(usage));
+                    }
                     // A few agents return the final text only in the response.
                     if text.is_empty() && turn_error.is_none() {
                         if let Some(final_text) = extract_final_text(result) {
@@ -1266,6 +1347,7 @@ impl AcpSession {
                                     active_tools.insert(cid, name.clone());
                                 }
                                 on_event(AcpEvent::ToolStart {
+                                    call_id: call_id.clone(),
                                     name: name.clone(),
                                     title,
                                 });
@@ -1275,20 +1357,45 @@ impl AcpSession {
                                     .as_deref()
                                     .and_then(|cid| active_tools.remove(cid))
                                     .unwrap_or(name);
-                                on_event(AcpEvent::ToolEnd { name: resolved, ok });
+                                on_event(AcpEvent::ToolEnd {
+                                    call_id,
+                                    name: resolved,
+                                    ok,
+                                });
                             }
                             continue;
                         }
                         Some("tool_call_update") => {
+                            let call_id = tool_call_id(update, params);
                             if let Some(ok) = tool_terminal_status(update) {
-                                let call_id = tool_call_id(update, params);
                                 let name = call_id
                                     .as_deref()
                                     .and_then(|cid| active_tools.remove(cid))
                                     .or_else(|| tool_field(update, params, "name"))
                                     .or_else(|| tool_field(update, params, "kind"))
                                     .unwrap_or_else(|| "tool".to_string());
-                                on_event(AcpEvent::ToolEnd { name, ok });
+                                on_event(AcpEvent::ToolEnd { call_id, name, ok });
+                            } else {
+                                let name = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active_tools.get(cid).cloned())
+                                    .or_else(|| tool_field(update, params, "name"))
+                                    .or_else(|| tool_field(update, params, "kind"))
+                                    .unwrap_or_else(|| "tool".to_string());
+                                let title = tool_display_title(update, params, &name);
+                                if !title.is_empty() && !title.eq_ignore_ascii_case(&name) {
+                                    on_event(AcpEvent::ToolUpdate {
+                                        call_id,
+                                        name,
+                                        title,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        Some("usage_update") => {
+                            if let Some(usage) = extract_acp_usage(update) {
+                                on_event(AcpEvent::Usage(usage));
                             }
                             continue;
                         }
@@ -2068,6 +2175,7 @@ pub fn acp_target_harness_from_program(program: &str) -> Option<&'static str> {
     match stem {
         "agy" | "antigravity" => Some("agy"),
         "reasonix" => Some("reasonix"),
+        "opencode" => Some("opencode"),
         _ => None,
     }
 }
@@ -2082,6 +2190,7 @@ fn server_owned_by_target_harness(
     let workspace_source = match harness {
         "agy" => "agy-workspace",
         "reasonix" => "reasonix-workspace",
+        "opencode" => "opencode-workspace",
         _ => return false,
     };
     let matches_source = |s: &str| s == harness || s == workspace_source;
@@ -2323,7 +2432,88 @@ fn extract_line_number_hint(obj: &Value) -> Option<u64> {
     None
 }
 
-fn tool_target_hint(update: &Value, params: &Value) -> Option<String> {
+fn extract_patch_target_file(patch: &str) -> Option<String> {
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "+++ b/",
+            "--- a/",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let path = rest.trim().trim_matches('"');
+                if !path.is_empty() && path != "/dev/null" {
+                    return Some(compact_tool_path(path));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clamp_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    let single_line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    if single_line.is_empty() {
+        return None;
+    }
+    let mut clamped: String = single_line.chars().take(max_chars).collect();
+    if single_line.chars().count() > max_chars {
+        clamped.push_str("...");
+    }
+    Some(clamped)
+}
+
+fn extract_input_object<'a>(val: &'a Value, owned: &'a mut Option<Value>) -> Option<&'a Value> {
+    match val {
+        Value::Object(_) => Some(val),
+        Value::String(raw) => {
+            *owned = serde_json::from_str::<Value>(raw).ok();
+            owned.as_ref().filter(|v| v.is_object())
+        }
+        _ => None,
+    }
+}
+
+fn tool_target_hint(update: &Value, params: &Value, name: &str) -> Option<String> {
+    let is_shell_tool = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash"
+            | "shell"
+            | "sh"
+            | "zsh"
+            | "execute"
+            | "exec"
+            | "terminal"
+            | "run_command"
+            | "command"
+    ) || tool_field(update, params, "kind").is_some_and(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "execute" | "shell" | "bash" | "terminal"
+        )
+    });
+
+    if is_shell_tool {
+        for key in ["rawInput", "raw_input", "input", "arguments", "args"] {
+            let Some(val) = update.get(key).or_else(|| params.get(key)) else {
+                continue;
+            };
+            let mut owned = None;
+            let Some(obj) = extract_input_object(val, &mut owned) else {
+                continue;
+            };
+            for cmd_key in ["command", "CommandLine", "cmd"] {
+                if let Some(raw_cmd) = obj.get(cmd_key).and_then(Value::as_str) {
+                    if let Some(clamped) = clamp_single_line(raw_cmd, 72) {
+                        return Some(clamped);
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(locs) = update
         .get("locations")
         .or_else(|| params.get("locations"))
@@ -2346,19 +2536,18 @@ fn tool_target_hint(update: &Value, params: &Value) -> Option<String> {
         let Some(val) = update.get(key).or_else(|| params.get(key)) else {
             continue;
         };
-        let parsed_owned;
-        let obj = match val {
-            Value::Object(_) => val,
-            Value::String(raw) => {
-                let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
-                    continue;
-                };
-                parsed_owned = parsed;
-                &parsed_owned
-            }
-            _ => continue,
+        let mut owned = None;
+        let Some(obj) = extract_input_object(val, &mut owned) else {
+            continue;
         };
-        for path_key in ["Path", "path", "file_path", "file", "TargetFile"] {
+        for path_key in [
+            "Path",
+            "path",
+            "file_path",
+            "filePath",
+            "file",
+            "TargetFile",
+        ] {
             if let Some(raw_path) = obj.get(path_key).and_then(Value::as_str) {
                 let cleaned = raw_path.trim().trim_matches('"');
                 if !cleaned.is_empty() {
@@ -2370,20 +2559,120 @@ fn tool_target_hint(update: &Value, params: &Value) -> Option<String> {
                 }
             }
         }
-        for query_key in ["pattern", "query", "url", "command", "CommandLine"] {
+        if let Some(patch) = obj.get("patchText").and_then(Value::as_str) {
+            if let Some(target) = extract_patch_target_file(patch) {
+                return Some(target);
+            }
+        }
+        for query_key in [
+            "command",
+            "CommandLine",
+            "cmd",
+            "pattern",
+            "query",
+            "url",
+            "code",
+            "description",
+            "prompt",
+        ] {
             if let Some(raw_q) = obj.get(query_key).and_then(Value::as_str) {
-                let single_line = raw_q.lines().next().unwrap_or("").trim();
-                if !single_line.is_empty() {
-                    let mut clamped: String = single_line.chars().take(72).collect();
-                    if single_line.chars().count() > 72 {
-                        clamped.push_str("...");
-                    }
+                if let Some(clamped) = clamp_single_line(raw_q, 72) {
                     return Some(clamped);
                 }
             }
         }
     }
     None
+}
+
+/// Parse ACP `result.usage` or `session/update` `usage_update` objects into a
+/// [`ContextUsage`] snapshot.
+fn extract_acp_usage(val: &Value) -> Option<ContextUsage> {
+    let obj = val.as_object()?;
+    let inner = obj.get("usage").and_then(Value::as_object).unwrap_or(obj);
+
+    let pick = |map: &serde_json::Map<String, Value>, keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_u64))
+    };
+
+    let input_tokens = pick(inner, &["inputTokens", "input_tokens", "input"]).unwrap_or(0);
+    let output_base = pick(inner, &["outputTokens", "output_tokens", "output"]).unwrap_or(0);
+    let thought_tokens = pick(
+        inner,
+        &[
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let output_tokens = output_base.saturating_add(thought_tokens);
+    let cached_input_tokens = pick(
+        inner,
+        &[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cacheReadTokens",
+            "cache_read_input_tokens",
+            "cached_input_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_creation_input_tokens = pick(
+        inner,
+        &[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheWriteTokens",
+            "cache_creation_input_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let window_tokens = pick(
+        obj,
+        &[
+            "size",
+            "contextWindow",
+            "windowTokens",
+            "window_tokens",
+            "maxTokens",
+        ],
+    )
+    .or_else(|| {
+        pick(
+            inner,
+            &[
+                "size",
+                "contextWindow",
+                "windowTokens",
+                "window_tokens",
+                "maxTokens",
+            ],
+        )
+    });
+    let explicit_total = pick(obj, &["used", "contextUsed", "totalTokens", "total_tokens"])
+        .or_else(|| pick(inner, &["totalTokens", "total_tokens", "used"]));
+    let has_components = input_tokens > 0
+        || output_tokens > 0
+        || cached_input_tokens > 0
+        || cache_creation_input_tokens > 0;
+    let total_tokens = explicit_total.unwrap_or(0);
+
+    if total_tokens == 0 && !has_components && window_tokens.is_none() {
+        return None;
+    }
+
+    Some(ContextUsage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cache_creation_input_tokens,
+        total_tokens,
+        window_tokens,
+        thread_total: None,
+    })
 }
 
 /// Human-informative tool title for ACP `tool_call` notifications, preserving
@@ -2398,7 +2687,7 @@ fn tool_display_title(update: &Value, params: &Value, name: &str) -> String {
             return trimmed.to_string();
         }
     }
-    if let Some(hint) = tool_target_hint(update, params) {
+    if let Some(hint) = tool_target_hint(update, params, name) {
         return hint;
     }
     raw_title.unwrap_or_else(|| name.to_string())
@@ -4231,21 +4520,25 @@ for raw in sys.stdin:
             vec![
                 AcpEvent::Thought("thinking...".into()),
                 AcpEvent::ToolStart {
+                    call_id: Some("call_read_file".into()),
                     name: "read_file".into(),
                     title: "Reading acp.rs".into(),
                 },
                 AcpEvent::ToolEnd {
+                    call_id: Some("call_read_file".into()),
                     name: "read_file".into(),
                     ok: true,
                 },
                 AcpEvent::Text("Hello".into()),
                 AcpEvent::Text(", world".into()),
                 AcpEvent::ToolStart {
+                    call_id: Some("call_write_file".into()),
                     name: "write_file".into(),
                     // No title in the update: it falls back to the name.
                     title: "write_file".into(),
                 },
                 AcpEvent::ToolEnd {
+                    call_id: Some("call_write_file".into()),
                     name: "write_file".into(),
                     ok: false,
                 },
@@ -4470,18 +4763,22 @@ for line in sys.stdin:
             events,
             vec![
                 AcpEvent::ToolStart {
+                    call_id: Some("tc_1".into()),
                     name: "read_file".into(),
                     title: "a.rs".into(),
                 },
                 AcpEvent::ToolStart {
+                    call_id: Some("tc_2".into()),
                     name: "read_file".into(),
                     title: "b.rs".into(),
                 },
                 AcpEvent::ToolEnd {
+                    call_id: Some("tc_1".into()),
                     name: "read_file".into(),
                     ok: true,
                 },
                 AcpEvent::ToolEnd {
+                    call_id: Some("tc_2".into()),
                     name: "read_file".into(),
                     ok: false,
                 },
@@ -6492,5 +6789,331 @@ for line in sys.stdin:
         );
         drop(session_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_tool_call_progressive_update_call_id_correlation_and_result_usage() {
+        assert_eq!(
+            acp_target_harness_from_program("opencode"),
+            Some("opencode")
+        );
+        assert_eq!(
+            acp_target_harness_from_program("/usr/local/bin/opencode"),
+            Some("opencode")
+        );
+        let oc_server = crate::mcp::McpServer {
+            name: "local".into(),
+            transport: None,
+            command: Some("node".into()),
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "opencode-workspace".into(),
+            sources: vec![],
+            source_path: PathBuf::new(),
+        };
+        assert!(server_owned_by_target_harness(&oc_server, Some("opencode")));
+
+        let dir = crate::test_support::temp_dir("acp-tool-update-usage");
+        let script = dir.join("mock_acp_prog.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ses_prog"}}
+    elif m == "session/prompt":
+        def send_u(u):
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_prog","update":u}}) + "\n")
+            sys.stdout.flush()
+        send_u({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_sh",
+            "name": "bash",
+            "kind": "execute",
+            "status": "pending",
+            "locations": [{"path": "/tmp/workdir"}],
+            "rawInput": {"command": "git status --short"}
+        })
+        send_u({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_sh",
+            "status": "in_progress",
+            "title": "Running git status --short"
+        })
+        send_u({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_sh",
+            "status": "completed"
+        })
+        send_u({
+            "sessionUpdate": "usage_update",
+            "used": 4200,
+            "size": 200000
+        })
+        send_u({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "clean"}
+        })
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 3000,
+                    "outputTokens": 120,
+                    "thoughtTokens": 80,
+                    "cachedReadTokens": 1000,
+                    "totalTokens": 4200
+                }
+            }
+        }
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let args = [script.to_string_lossy().into_owned()];
+        let mut session = AcpSession::spawn_without_mcp("python3", &args, &dir).unwrap();
+        let mut events = Vec::new();
+        let reply = session
+            .prompt_events("check", |ev| events.push(ev))
+            .unwrap();
+        assert_eq!(reply, "clean");
+        assert_eq!(
+            events,
+            vec![
+                AcpEvent::ToolStart {
+                    call_id: Some("tc_sh".into()),
+                    name: "bash".into(),
+                    title: "git status --short".into(),
+                },
+                AcpEvent::ToolUpdate {
+                    call_id: Some("tc_sh".into()),
+                    name: "bash".into(),
+                    title: "Running git status --short".into(),
+                },
+                AcpEvent::ToolEnd {
+                    call_id: Some("tc_sh".into()),
+                    name: "bash".into(),
+                    ok: true,
+                },
+                AcpEvent::Usage(ContextUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    total_tokens: 4200,
+                    window_tokens: Some(200_000),
+                    thread_total: None,
+                }),
+                AcpEvent::Text("clean".into()),
+                AcpEvent::Usage(ContextUsage {
+                    input_tokens: 3000,
+                    output_tokens: 200,
+                    cached_input_tokens: 1000,
+                    cache_creation_input_tokens: 0,
+                    total_tokens: 4200,
+                    window_tokens: None,
+                    thread_total: None,
+                }),
+            ]
+        );
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oneshot_acp_streaming_dedupes_overlapping_tool_calls_emits_updates_and_call_ids() {
+        let dir =
+            std::env::temp_dir().join(format!("morpheus-acp-oneshot-tools-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("mock_oneshot_tools.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+
+def send_u(u):
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":u}}) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    meth = req.get("method")
+    if meth == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}
+    elif meth == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s_oneshot"}}
+    elif meth == "session/prompt":
+        # Two overlapping tool calls, duplicate tool_call for tc_1, and progressive update for tc_2.
+        send_u({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_1",
+            "name": "read_file",
+            "title": "read_file",
+            "locations": [{"path": "morpheus-runtime/src/acp.rs"}]
+        })
+        send_u({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_1",
+            "name": "read_file",
+            "title": "read_file"
+        })
+        send_u({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_2",
+            "name": "bash",
+            "rawInput": {"command": "cargo test -p morpheus-runtime"}
+        })
+        send_u({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_2",
+            "status": "in_progress",
+            "title": "Running cargo test -p morpheus-runtime"
+        })
+        send_u({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_1",
+            "status": "completed"
+        })
+        send_u({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_2",
+            "status": "failed"
+        })
+        send_u({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "done"}
+        })
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let args = [script.to_string_lossy().into_owned()];
+        let mut emitted: Vec<Value> = Vec::new();
+        let res = run_acp_prompt_streaming_with_images(
+            "python3",
+            &args,
+            &dir,
+            "run",
+            &[],
+            "req-1",
+            ShapedMetrics {
+                output_prefix_tokens: 0,
+                elided_tokens: 0,
+            },
+            PermissionPosture::Allow,
+            &[],
+            None,
+            |line| {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    emitted.push(v);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res.text, "done");
+        let tool_events: Vec<&Value> = emitted
+            .iter()
+            .filter(|v| v["type"].as_str() != Some("delta"))
+            .collect();
+        assert_eq!(tool_events.len(), 5, "tool events: {tool_events:?}");
+        assert_eq!(tool_events[0]["type"], "tool_execution_start");
+        assert_eq!(tool_events[0]["toolCallId"], "tc_1");
+        assert_eq!(tool_events[0]["name"], "read_file");
+        assert_eq!(tool_events[0]["title"], "morpheus-runtime/src/acp.rs");
+
+        assert_eq!(tool_events[1]["type"], "tool_execution_start");
+        assert_eq!(tool_events[1]["toolCallId"], "tc_2");
+        assert_eq!(tool_events[1]["name"], "bash");
+        assert_eq!(tool_events[1]["title"], "cargo test -p morpheus-runtime");
+
+        assert_eq!(tool_events[2]["type"], "tool_execution_update");
+        assert_eq!(tool_events[2]["toolCallId"], "tc_2");
+        assert_eq!(tool_events[2]["name"], "bash");
+        assert_eq!(
+            tool_events[2]["title"],
+            "Running cargo test -p morpheus-runtime"
+        );
+
+        assert_eq!(tool_events[3]["type"], "tool_execution_end");
+        assert_eq!(tool_events[3]["toolCallId"], "tc_1");
+        assert_eq!(tool_events[3]["name"], "read_file");
+        assert_eq!(tool_events[3]["is_error"], false);
+
+        assert_eq!(tool_events[4]["type"], "tool_execution_end");
+        assert_eq!(tool_events[4]["toolCallId"], "tc_2");
+        assert_eq!(tool_events[4]["name"], "bash");
+        assert_eq!(tool_events[4]["is_error"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_acp_usage_does_not_double_count_cache_inclusive_or_drop_uncached_only() {
+        // Cache-inclusive payload WITHOUT totalTokens must leave total_tokens == 0
+        // so used_tokens_with(CacheInclusive) returns 7322 (not 14348).
+        let no_total = extract_acp_usage(&json!({
+            "inputTokens": 7319,
+            "outputTokens": 3,
+            "cachedReadTokens": 7026
+        }))
+        .expect("cache-inclusive usage without totalTokens");
+        assert_eq!(no_total.total_tokens, 0);
+        assert_eq!(
+            no_total.used_tokens_with(crate::usage::InputTokenAccounting::CacheInclusive),
+            7322
+        );
+
+        // Cache-inclusive payload WITH explicit totalTokens == 7322.
+        let with_total = extract_acp_usage(&json!({
+            "inputTokens": 7319,
+            "outputTokens": 3,
+            "cachedReadTokens": 7026,
+            "totalTokens": 7322
+        }))
+        .expect("cache-inclusive usage with totalTokens");
+        assert_eq!(with_total.total_tokens, 7322);
+        assert_eq!(
+            with_total.used_tokens_with(crate::usage::InputTokenAccounting::CacheInclusive),
+            7322
+        );
+
+        // Uncached-only payload (opencode acp style) with explicit totalTokens == 4200.
+        let uncached = extract_acp_usage(&json!({
+            "inputTokens": 3000,
+            "outputTokens": 120,
+            "thoughtTokens": 80,
+            "cachedReadTokens": 1000,
+            "totalTokens": 4200
+        }))
+        .expect("uncached-only usage");
+        assert_eq!(uncached.input_tokens, 3000);
+        assert_eq!(uncached.output_tokens, 200);
+        assert_eq!(uncached.cached_input_tokens, 1000);
+        assert_eq!(uncached.total_tokens, 4200);
     }
 }
