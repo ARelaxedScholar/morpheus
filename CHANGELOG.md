@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0-beta.8 (2027-01-01)
+
+### Added
+
+- **In-process pure-Rust local voice STT (`tinyasr`).**
+  Added `tinyasr` as the default local speech-to-text backend in `morpheus-runtime` so voice input runs in-process without external STT daemons or Python runtimes.
+- **OpenCode harness absorption.**
+  Absorbed OpenCode tool-call, output-block, ACP, subagent, and Markdown code-fence/wrap behavior across the runtime and TUI.
+- **Memory v2 with Verus-verified epistemic kernel (`morpheus-core/src/memory.rs`).**
+  Added `memory_v2` and `memory_deriver` with hardened SQLite concurrency, freshness ranking, manifest locking, and `morpheus memory` CLI subcommands, backed by a formally verified epistemic kernel in `morpheus-core`.
+- **At-a-glance Session Focus UI (`focus_bar`) and Herdr/OSC 2 title sync.**
+  Added the Session Focus bar for live multi-session visibility in the TUI alongside terminal title synchronization for Herdr and OSC 2 terminals.
+
+### Changed
+
+- **Removed the fuel mechanic across the workspace (`6d74b04`).**
+  Removed fuel accounting and limits across `morpheus-core` (including the Verus/Edelweiss spec lockfile), `morpheus-runtime`, `morpheus-cli`, tests, and docs.
+- **Removed the 4-action delegation cap in plan turns.**
+  Plan turns now allow unbounded delegation actions while keeping collected evidence bounded.
+
+### Fixed
+
+- **Kitty/DA1 keyboard probe written to the active PTY instead of `/dev/tty` (`cdff6c8`).**
+  Fixed terminal capability probing in `tty_input.rs` so non-controlling-TTY and multiplexer/harness PTY sessions receive Kitty/DA1 probes cleanly.
+- **ACP MCP forwarding and offending-server isolation.**
+  Fixed ACP MCP server forwarding, deduplication, and automatic exclusion/hinting when an MCP server fails.
+- **Warm-session binary preflight on CI hosts without `agy`.**
+  Fixed `warm_session.rs` binary preflight so warm-session tests and startup paths do not fail when optional external CLIs such as `agy` are absent.
+- **Wave-1 workspace trust, secrets, docs, and verification hardening.**
+  Hardened workspace trust checks (`trust.rs`), model/instruction/secret handling (`models.rs`, `instructions.rs`, `secrets.rs`), fail-closed `SkillGrantDecl` wire deserialization, `builtin_loop` TTSR and truncation termination handling, SQLite WAL concurrent initialization in session recall (with session recall/resume UI and diagnostics updates), and `registry` / `scripts/verify.sh` gates.
+
 ## 0.2.0-beta.7 (2026-12-27)
 
 ### Fixed
